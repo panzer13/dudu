@@ -276,8 +276,11 @@ export function createDshSessions(ctx, { hidden = () => false, nativeDefaults, c
      * Claude; so the default is put back. A session that is on the model already is left alone.
      */
     async selectModel(sessionId, { provider, model, reasoningEffort }) {
-      const options = optional('agents')?.get(sessionId)?.options;
-      if (options?.provider === provider && options?.model === model && (reasoningEffort === undefined || options.reasoningEffort === reasoningEffort)) return;
+      // What the session is on now (its recorded selection), not what it was created with: a conversation switched to another
+      // agent and back to its first model would otherwise be told it is there already.
+      const agent = optional('agents')?.get(sessionId);
+      const current = typeof agent?.model?.current === 'function' ? agent.model.current() : agent?.options;
+      if (current?.provider === provider && current?.model === model && (reasoningEffort === undefined || current.reasoningEffort === reasoningEffort)) return;
       const defaults = optional('agentDefaultModel');
       const previous = defaults?.currentSelection?.();
       try {

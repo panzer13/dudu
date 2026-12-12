@@ -1,0 +1,43 @@
+# Dudu Relay on bookprd (/opt/dudu-relay). It joins the audiobook stack's network so that the nginx container there reaches it by name
+# (http://dudu-relay:8080); nothing is published on the host. The admin listener (counters, no authentication) stays inside the container:
+#   docker exec dudu-relay /dudu-relay stats        (commands that use the data directory)
+name: dudu-relay
+services:
+  relay:
+    build:
+      context: .
+      dockerfile: Dockerfile.prebuilt
+    image: dudu-relay:prebuilt
+    container_name: dudu-relay
+    restart: unless-stopped
+    environment:
+      RELAY_DOMAIN: dudu-relay.nature-lang.cn
+      RELAY_MODE: text
+      RELAY_RATE_HOST: 256Kbit
+      RELAY_RATE_PHONE: 256Kbit
+      RELAY_IMAGE_HOSTS: "${RELAY_IMAGE_HOSTS:-}"
+      RELAY_LISTEN: 0.0.0.0:8080
+      RELAY_ADMIN: 127.0.0.1:8081
+      RELAY_DATA: /data
+      # nginx is on audiobook-net (172.18.0.0/16); only its X-Forwarded-For is believed.
+      RELAY_TRUSTED_PROXIES: 172.16.0.0/12
+      # The server's 3 Mbit/s and 300 GB are shared with frp and the audiobook app: the defaults (2 Mbit/s, 250 GB a month) leave room.
+    volumes:
+      - ./data:/data
+    networks: [audiobook-net]
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    logging:
+      driver: json-file
+      options:
+        max-size: 20m
+        max-file: "7"
+
+networks:
+  audiobook-net:
+    external: true

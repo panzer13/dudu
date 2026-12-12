@@ -82,7 +82,7 @@ internal class TurnFilePreview {
                     if (delivered.has("callSeq") && !delivered.isNull("callSeq")) put("callSeq", delivered.getLong("callSeq"))
                     if (delivered.has("index") && !delivered.isNull("index")) put("index", delivered.getInt("index"))
                 }
-                val (payload, written) = retryConnectionRead(isCurrent = { computer == model.state.value.computerId }) {
+                val (payload, written) = retryConnectionRead(isCurrent = { computer == model.state.value.computerId && !model.state.value.textOnly }) {
                     val payload = model.attachment("session.file", params)
                     payload to withContext(Dispatchers.IO) { writePreview(context, payload) }
                 }
@@ -145,9 +145,11 @@ internal fun DeliveredFileRow(file: JSONObject, title: String, preview: TurnFile
     var menu by remember { mutableStateOf(false) }
     val id = file.optString("id", file.optString("path"))
     val enabled = preview.loadingId == null && connected
+    // Text mode (Relay): a file is not read from the computer, so a tap shows nothing; its path can still be copied.
+    val textOnly = LocalTextOnly.current
     Box {
         Row(Modifier.fillMaxWidth().notePress(press)
-            .combinedClickable(enabled = enabled, onClick = { preview.open(file, sessionId, model, context, scope) },
+            .combinedClickable(enabled = enabled, onClick = { if (!textOnly) preview.open(file, sessionId, model, context, scope) },
                 onLongClick = { menu = true })
             .heightIn(min = 52.dp).padding(horizontal = 14.dp, vertical = 12.dp).testTag("chat-file-$id"),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {

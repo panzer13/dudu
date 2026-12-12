@@ -2,10 +2,90 @@ package app.dudu.android
 
 import app.dudu.android.data.*
 import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
 class TranscriptTest {
+    @Test fun compactLiveToolChangesMergeByCallId() {
+        fun call(id: String, status: String) = json(
+            "id" to id, "name" to "bash", "activity" to "commands", "status" to status,
+        )
+        fun transcript(live: JSONObject, incremental: Boolean = false) = json(
+            "entries" to JSONArray(), "turns" to JSONArray(), "tools" to json(),
+            "beforeSeq" to 0, "throughSeq" to 0, "synchronized" to true,
+            "incremental" to incremental, "live" to live,
+        )
+
+        val first = call("first", "running")
+        val next = call("next", "running")
+        val held = transcript(json("id" to "live", "text" to "Checking", "calls" to JSONArray(listOf(first))))
+        val appended = transcript(json("id" to "live", "callsDelta" to json(
+            "upsert" to JSONArray(listOf(next)), "removed" to JSONArray(),
+        )), incremental = true)
+        val merged = mergeTranscript(held, appended)
+        assertEquals(listOf("first", "next"), merged.getJSONObject("live").rows("calls").map { it.getString("id") })
+        assertFalse(merged.getJSONObject("live").has("callsDelta"))
+
+        val textOnly = transcript(json("id" to "live", "callsDelta" to json(
+            "upsert" to JSONArray(), "removed" to JSONArray(),
+        )), incremental = true)
+        assertEquals(listOf("first", "next"), mergeTranscript(merged, textOnly)
+            .getJSONObject("live").rows("calls").map { it.getString("id") })
+
+        val updated = transcript(json("id" to "live", "callsDelta" to json(
+            "upsert" to JSONArray(listOf(call("first", "done"))), "removed" to JSONArray(listOf("next")),
+        )), incremental = true)
+        val final = mergeTranscript(merged, updated).getJSONObject("live").rows("calls")
+        assertEquals(listOf("first"), final.map { it.getString("id") })
+        assertEquals("done", final.single().getString("status"))
+    }
+
+    @Test fun watchedChangesMergeWithLateOlderPagesAndReplaceDisjointWindows() {
+        fun entry(id: String, seq: Int) = json("id" to id, "seq" to seq, "type" to "user", "text" to id)
+        val held = json("entries" to JSONArray(listOf(entry("first", 8))),
+            "beforeSeq" to 5, "throughSeq" to 10, "hasMore" to true, "synchronized" to true,
+            "live" to json("id" to "live", "text" to "Writing"))
+        val streamed = json("beforeSeq" to 5, "throughSeq" to 10, "synchronized" to true, "incremental" to true,
+            "live" to json("id" to "live", "textAppend" to " more"))
+        assertEquals("Writing more", mergeTranscript(held, streamed).getJSONObject("live").getString("text"))
+        val reply = entry("reply", 12)
+        val update = json("entries" to JSONArray(listOf(reply)), "beforeSeq" to 5, "throughSeq" to 12,
+            "synchronized" to true, "incremental" to true)
+        val earlier = json("entries" to JSONArray(listOf(entry("earlier", 1), reply)),
+            "beforeSeq" to 1, "throughSeq" to 10, "synchronized" to true)
+        val merged = mergeTranscript(earlier, mergeTranscript(held, update))
+        fun ids(transcript: JSONObject) = transcript.rows("entries").map { it.getString("id") }
+        assertEquals(listOf("earlier", "first", "reply"), ids(merged))
+        assertEquals(listOf("earlier", "first", "reply"), ids(mergeTranscript(merged, update)))
+        assertEquals(1, merged.getInt("beforeSeq"))
+        assertFalse(merged.has("live"))
+        val position = BoardMessagePosition("session", 12, null)
+        fun session(transcript: JSONObject) = Session.parse(json("session" to json("id" to "session"), "transcript" to transcript), "watch")
+        assertFalse(position.isCoveredBy(session(held)))
+        assertTrue(position.isCoveredBy(session(merged)))
+
+        val fresh = json("entries" to JSONArray(listOf(entry("latest", 29))), "beforeSeq" to 25,
+            "throughSeq" to 30, "hasMore" to true, "synchronized" to true)
+        assertEquals(listOf("latest"), ids(mergeTranscript(merged, fresh)))
+        assertEquals(25, mergeTranscript(merged, fresh).getInt("beforeSeq"))
+    }
+
+    @Test fun compactToolStatusPatchUpdatesCachedReferences() {
+        val call = json("id" to "call", "seq" to 3, "name" to "bash", "status" to "running")
+        val cached = json("entries" to JSONArray(listOf(json(
+            "id" to "message", "seq" to 2, "type" to "assistant", "calls" to JSONArray(listOf(call)),
+        ))), "turns" to JSONArray(), "beforeSeq" to 0, "throughSeq" to 8, "synchronized" to true)
+        val update = json("entries" to JSONArray(), "turns" to JSONArray(), "beforeSeq" to 8, "throughSeq" to 10,
+            "synchronized" to true, "incremental" to true,
+            "tools" to json("call" to json("seq" to 3, "resultSeq" to 10, "status" to "error")))
+
+        val merged = mergeTranscript(cached, update)
+        assertEquals("error", merged.getJSONObject("tools").getJSONObject("call").getString("status"))
+        assertEquals("running", merged.getJSONArray("entries").getJSONObject(0)
+            .getJSONArray("calls").getJSONObject(0).getString("status"))
+    }
+
     @Test fun changeCountsSurviveExpiryAndCacheRestoreButNeverFollowAnotherComparison() {
         val counts = json("total" to 2, "added" to 8, "deleted" to 3)
         fun transcript(seq: Int) = json("turns" to JSONArray(listOf(json("turn" to 1, "changesSeq" to seq))))
@@ -108,5 +188,22 @@ class TranscriptTest {
         val notices = turnNotices(json("notices" to JSONArray(listOf(json("id" to "r1", "kind" to "retry", "retryId" to "x"),
             json("id" to "e", "kind" to "error"), json("id" to "r2", "kind" to "retry", "retryId" to "x")))))
         assertEquals(listOf("e", "r2"), notices.map { it.getString("id") })
+    }
+
+    /** `conversation.handoff`: the switch is read from an owner's message only, and anything but two named agents is none: an older computer or cache sends no field, a malformed one draws no line. */
+    @Test fun handoffIsReadFromAnOwnersMessageAndAMalformedOneDrawsNoLine() {
+        fun side(agent: Any?, name: Any?) = json("agent" to agent, "name" to name)
+        fun row(role: String, handoff: Any?) = TranscriptRow.Entry(Message("m", role, "hi", false,
+            raw = json("type" to role).apply { if (handoff != null) put("handoff", handoff) }))
+        val sent = json("from" to side("codex", "ChatGPT"), "to" to side("claude", "Claude"))
+        assertEquals(Handoff(HandoffSide("codex", "ChatGPT"), HandoffSide("claude", "Claude")), row("user", sent).handoff)
+        assertNull(row("user", null).handoff)
+        assertNull(row("assistant", sent).handoff)
+        listOf<Any>("claude", JSONArray(), json("from" to side("codex", "ChatGPT")),
+            json("from" to side("codex", "ChatGPT"), "to" to "Claude"),
+            json("from" to side("codex", ""), "to" to side("claude", "Claude")),
+            json("from" to side("codex", "ChatGPT"), "to" to side("claude", JSONObject.NULL)),
+            json("from" to side(7, "ChatGPT"), "to" to side("claude", "Claude")),
+        ).forEach { assertNull(row("user", it).handoff) }
     }
 }

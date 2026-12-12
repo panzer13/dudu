@@ -215,11 +215,16 @@ export function createGroup({ file = null, sessions = () => null, say = async ()
     command, pend, take, put, get,
     revision: () => revision,
     /** The owner's latest `@` line, as the thread shows it (`@DUD-18 …`): `{ text, at }`, or null. The conversation list shows it as what the owner said last to 嘟嘟 (owner, 2026-11-22). */
-    ownLine() {
+    ownLine({ position = false } = {}) {
       let found = null;
-      for (const record of kept.values()) if (record?.kind === 'at' && Number.isFinite(record.at) && (!found || record.at >= found.at)) found = record;
+      let entryId;
+      for (const [id, record] of kept) {
+        if (record?.kind !== 'at' || !Number.isFinite(record.at) || found && record.at < found.at) continue;
+        found = record;
+        entryId = `command:${id}`;
+      }
       const text = found ? sayText(found) : '';
-      return text ? { text, at: found.at } : null;
+      return text ? { text, at: found.at, ...(position ? { entryId } : {}) } : null;
     },
     onChange(callback) { listeners.add(callback); return () => listeners.delete(callback); },
     many(ids) {

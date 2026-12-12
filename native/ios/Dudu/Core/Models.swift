@@ -257,6 +257,12 @@ struct SessionReadPosition: Codable, Sendable, Equatable, Hashable {
     var stream: Stream?
 }
 
+struct CodexSpeed: Codable, Sendable, Equatable {
+    let modelId: String
+    let tiers: [String]
+    var tier: String
+}
+
 struct SessionDetail: Codable, Sendable, Equatable {
     var session: SessionSummary
     var messages: [ChatMessage]
@@ -276,14 +282,16 @@ struct SessionDetail: Codable, Sendable, Equatable {
     var planMode: Bool
     /// Reasoning level in use and the agent preset ("mode") the session started with.
     var reasoningEffort: String?
+    var codexSpeed: CodexSpeed?
     var agentPreset: String?
     var canceledRequestIds: [String]
     var readPosition: SessionReadPosition?
+    var conversationCursor: String? = nil
 
     private enum CodingKeys: String, CodingKey {
         case session, messages, modelId, permissionId, context, trace, team, approvals
         case transcript, goal, todos, queuedMessages, questions, planMode, reasoningEffort, agentPreset
-        case canceledRequestIds, readPosition
+        case canceledRequestIds, readPosition, codexSpeed, conversationCursor
     }
 
     init(
@@ -302,6 +310,7 @@ struct SessionDetail: Codable, Sendable, Equatable {
         questions: [ConversationQuestions] = [],
         planMode: Bool = false,
         reasoningEffort: String? = nil,
+        codexSpeed: CodexSpeed? = nil,
         agentPreset: String? = nil,
         canceledRequestIds: [String] = [],
         readPosition: SessionReadPosition? = nil
@@ -321,6 +330,7 @@ struct SessionDetail: Codable, Sendable, Equatable {
         self.questions = questions
         self.planMode = planMode
         self.reasoningEffort = reasoningEffort
+        self.codexSpeed = codexSpeed
         self.agentPreset = agentPreset
         self.canceledRequestIds = canceledRequestIds
         self.readPosition = readPosition
@@ -342,10 +352,12 @@ struct SessionDetail: Codable, Sendable, Equatable {
         queuedMessages = try container.decodeIfPresent([QueuedMessage].self, forKey: .queuedMessages) ?? []
         questions = try container.decodeIfPresent([ConversationQuestions].self, forKey: .questions) ?? []
         planMode = try container.decodeIfPresent(Bool.self, forKey: .planMode) ?? false
+        codexSpeed = try container.decodeIfPresent(CodexSpeed.self, forKey: .codexSpeed)
         reasoningEffort = try container.decodeIfPresent(String.self, forKey: .reasoningEffort)
         agentPreset = try container.decodeIfPresent(String.self, forKey: .agentPreset)
         canceledRequestIds = try container.decodeIfPresent([String].self, forKey: .canceledRequestIds) ?? []
         readPosition = try container.decodeIfPresent(SessionReadPosition.self, forKey: .readPosition)
+        conversationCursor = try container.decodeIfPresent(String.self, forKey: .conversationCursor)
     }
 }
 

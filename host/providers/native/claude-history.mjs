@@ -119,13 +119,19 @@ export function turnsOf(records) {
  * keeps them (as `parts` of the turn, with their bytes). They are big, so only a load asks for them: a list, a search or a
  * preview leaves them out.
  */
-export async function readClaudeHistory({ file, id, results = true, images = false }) {
+// `from` (2026-12-11): a byte position where a line starts, from which the transcript is read to its end, as the end of a conversation whose beginning is not read
+// (`partial`). The turn that starts there is complete as it stands; a prompt that rewinds to a message before that point cannot be placed, and is refused.
+export async function readClaudeHistory({ file, id, results = true, images = false, from = 0 }) {
   const budget = { left: SESSION_IMAGE_BUDGET };
   const kept = [];
   const positions = new Map();
+  const segment = from > 0;
+  // Every uuid of the part that is read, whatever its record: a prompt's parent must be one of them, or the rewind goes past what was read.
+  const seen = new Set();
   let customTitle = ''; let aiTitle = ''; let cwd = null; let branch = null; let createdAt = null; let model = null;
-  const lines = createInterface({ input: createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
+  const lines = createInterface({ input: createReadStream(file, { encoding: 'utf8', ...(segment ? { start: from } : {}) }), crlfDelay: Infinity });
   for await (const line of lines) {
+    if (segment) { const match = /"uuid":"([^"]+)"/.exec(line); if (match) seen.add(match[1]); }
     const start = line.slice(0, 40);
     if (start.startsWith('{"type":"')) {
       if (start.startsWith('{"type":"ai-title"')) aiTitle = parse(line)?.aiTitle ?? aiTitle;
@@ -161,6 +167,9 @@ export async function readClaudeHistory({ file, id, results = true, images = fal
     if (createdAt === null && !Number.isNaN(at)) createdAt = at;
     if (record.isMeta || record.isCompactSummary) continue;
     const human = isHumanPrompt(record);
+    if (segment && human && kept.length > 0 && typeof record.parentUuid === 'string' && !seen.has(record.parentUuid)) {
+      throw Object.assign(new Error('The conversation rewinds to a message before the part that was read.'), { code: 'CLAUDE_REWIND_OUTSIDE' });
+    }
     // A prompt written after a rewind continues from an earlier message: what came after that message is another branch.
     if (human && typeof record.parentUuid === 'string' && positions.has(record.parentUuid)) {
       const keep = positions.get(record.parentUuid) + 1;
@@ -189,5 +198,5 @@ export async function readClaudeHistory({ file, id, results = true, images = fal
   }
   const turns = settled(turnsOf(kept));
   const first = turns[0]?.prompt ?? '';
-  return { provider: 'claude', id, cwd, branch, createdAt, model, title: oneLine(customTitle || aiTitle || first), turns };
+  return { provider: 'claude', id, cwd, branch, createdAt, model, title: oneLine(customTitle || aiTitle || first), turns, ...(segment ? { partial: true, from } : {}) };
 }

@@ -34,6 +34,7 @@ export function createReadReceipts({ file, now = Date.now }) {
   const clearManual = db.prepare('DELETE FROM manual_unread WHERE session = ? AND seq <= ?');
   return {
     get,
+    manual: (key) => Boolean(manual.get(key)),
     unread: (key, attention) => Boolean(manual.get(key)) || hasUnread(attention, get(key)),
     markUnread(key, position) {
       if (typeof key !== 'string' || !key || key.length > 600 || !validReadPosition(position)) throw new TypeError('Invalid read position');

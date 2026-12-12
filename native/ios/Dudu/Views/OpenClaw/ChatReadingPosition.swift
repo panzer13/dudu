@@ -496,6 +496,9 @@ final class ChatReadingPosition {
 
     // MARK: Scroller
 
+    /// iOS 17 only: told which collection view the transcript is, when it is found.
+    var scrollerObserver: ((UICollectionView) -> Void)?
+
     func attach(from view: UIView) {
         var parent = view.superview
         while let current = parent, !(current is UICollectionView) {
@@ -504,6 +507,7 @@ final class ChatReadingPosition {
         guard let collection = parent as? UICollectionView, collection !== self.scroller else { return }
         ChatScrollWriter.watch(collection)
         self.scroller = collection
+        self.scrollerObserver?(collection)
         // A horizontal-dominant swipe (drawer, back-swipe, sideways) must not scroll the transcript vertically.
         collection.isDirectionalLockEnabled = true
         self.sentinel?.removeFromSuperview()

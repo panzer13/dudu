@@ -1,5 +1,17 @@
 import { mirrorNativeSlot } from './native-slots.js';
 
+// DSH uses the sentinel to avoid compacting its display history for an external harness.
+// Hide it only from the native meter, so Dudu can show the harness's own measurements.
+function composerProjection(useProjection) {
+  return (key, select, ...options) => {
+    if (key !== 'contextPressure') return useProjection(key, select, ...options);
+    return useProjection(key, (value) => {
+      const pressure = value?.contextWindow === Number.MAX_SAFE_INTEGER ? undefined : value;
+      return select ? select(pressure) : pressure;
+    }, ...options);
+  };
+}
+
 /** Keep native sending/queuing intact while an empty composer reflects the idle native foreground. */
 export function installHarnessForeground(ctx, { createElement: h, useEffect, useState }, request) {
   const slot = 'conversation.composer.bar';
@@ -44,7 +56,7 @@ export function installHarnessForeground(ctx, { createElement: h, useEffect, use
       (state) => select(idleComposer ? { ...state, running: false } : state), ...options,
     );
     return h('div', { style: { display: 'contents' }, 'data-dudu-harness-background': backgroundOnly ? '' : undefined },
-      h(NativeComposer, { ...props, useSession }));
+      h(NativeComposer, { ...props, useSession, useProjection: composerProjection(props.useProjection) }));
   }
   return mirrorNativeSlot(ctx, h, slot, slot,
     (NativeComposer, props) => h(Foreground, { ...props, NativeComposer }),

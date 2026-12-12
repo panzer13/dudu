@@ -1,6 +1,7 @@
 // The board and the Collector as the phone asks for them (host/native-board.mjs), over the real issues store and the real inbox API: the rows are plain and small, a record
 // made into an issue is linked to it, the owner's marks work in bulk, and a badly formed request is refused the way the bridge refuses it.
 import assert from 'node:assert/strict';
+import { applyListDelta } from '../host/native-list-delta.mjs';
 import { test } from 'node:test';
 import { createInboxApi } from '../host/assistant/inbox/api.mjs';
 import { normalizeRecords } from '../host/assistant/inbox/records.mjs';
@@ -64,6 +65,72 @@ test('the native board reads the computer color with its ordinary list request, 
   color = '#007aff';
   assert.equal((await bridge.dispatch('board.list', {}, connection) as any).needsYouColor, color);
   assert.equal(reads, 2);
+});
+
+test('a phone that declared board.version is told the version of the board and is not sent the same board twice; any other phone is answered as before', async () => {
+  let color = '#6486b8';
+  const bridge = createNativeBridge({
+    rpc: { async call() { return {}; }, async open() { throw new Error('no streams'); } } as any,
+    board: { getNeedsYouColor: () => color, issues: () => ({ outcome: 'success', groups: [], total: 0 }) },
+  });
+  const modern = { authenticated: true, deviceId: 'd', closed: false, client: { platform: 'ios', capabilities: ['board.version'] } } as any;
+  const baseline = { authenticated: true, deviceId: 'old', closed: false } as any;
+
+  const first: any = await bridge.dispatch('board.list', {}, modern);
+  assert.match(first.version, /^[0-9a-f]{16}$/);
+  const { version, ...board } = first;
+  // A phone that declared nothing (App Store build 143) gets the board as it always was, with no new field, whatever it sends.
+  const plain: any = await bridge.dispatch('board.list', { known: version }, baseline);
+  assert.deepEqual(plain, board);
+  assert.equal(Object.hasOwn(plain, 'version'), false);
+  // The same board, with its version sent back: only that nothing changed. A version the computer does not have, or no version, gets the board again.
+  assert.deepEqual(await bridge.dispatch('board.list', { known: version }, modern), { unchanged: true, version });
+  assert.deepEqual(await bridge.dispatch('board.list', { known: '0000000000000000' }, modern), first);
+  assert.deepEqual(await bridge.dispatch('board.list', { known: 7 as any }, modern), first);
+  // A board that changed has another version, and is sent whole.
+  color = '#007aff';
+  const changed: any = await bridge.dispatch('board.list', { known: version }, modern);
+  assert.notEqual(changed.version, version);
+  assert.equal(changed.unchanged, undefined);
+  assert.equal(changed.needsYouColor, '#007aff');
+});
+
+test('a phone that declared board.delta and holds a remembered version is sent only the conversations that changed since; any other phone is sent the board', async () => {
+  let rows: any[] = [
+    { id: 'issue:1', receivedAt: 5, title: '甲', preview: '一', unread: false },
+    { id: 'issue:2', receivedAt: 4, title: '乙', preview: '二', unread: false },
+    { id: 'assistant', receivedAt: 3, title: '嘟嘟', preview: '', unread: false },
+  ];
+  let unread = 0;
+  const bridge = createNativeBridge({
+    rpc: { async call() { return {}; }, async open() { throw new Error('no streams'); } } as any,
+    board: {
+      getNeedsYouColor: () => '#6486b8', issues: () => ({ outcome: 'success', groups: [], total: 0 }),
+      home: { list: async () => ({ outcome: 'success', tab: 'all', conversations: rows, unreadCount: unread, pins: ['assistant'] }) } as any,
+    },
+  });
+  const phone = (...capabilities: string[]) => ({ authenticated: true, deviceId: 'd', closed: false, client: { platform: 'ios', capabilities: ['board.version', ...capabilities] } }) as any;
+  const ask = (known: string | undefined, ...capabilities: string[]) => bridge.dispatch('board.list', { tab: 'all', layout: 'chat', ...(known ? { known } : {}) }, phone(...capabilities)) as Promise<any>;
+
+  const first = await ask(undefined, 'board.delta');
+  assert.equal(first.conversations.length, 3);
+  // 乙 got a message (and goes to the top, unread), and a conversation is new.
+  unread = 1;
+  rows = [{ ...rows[1], receivedAt: 9, preview: '新消息', unread: true }, rows[0], rows[2], { id: 'issue:3', receivedAt: 1, title: '丙', preview: '', unread: false }];
+  const delta = await ask(first.version, 'board.delta');
+  assert.equal(delta.conversations, undefined, 'the board itself is not sent again');
+  assert.equal(delta.delta.base, first.version);
+  assert.deepEqual(delta.delta.upserts.map((item: any) => [item.row.id, item.after]), [['issue:2', null], ['issue:3', 'assistant']]);
+  assert.deepEqual(delta.delta.removed, []);
+  // What is small comes as it is, and what the phone holds after applying the delta is the board.
+  assert.equal(delta.unreadCount, 1);
+  assert.deepEqual(delta.pins, ['assistant']);
+  assert.deepEqual(applyListDelta(first.conversations, delta.delta), rows);
+  // A phone that did not declare it, and one that holds a version the computer does not remember, are sent the board.
+  assert.deepEqual((await ask(first.version) as any).conversations, rows);
+  assert.deepEqual((await ask('0000000000000000', 'board.delta') as any).conversations, rows);
+  // The version the delta came with is the board's, so the phone's next question is answered `unchanged`.
+  assert.deepEqual(await ask(delta.version, 'board.delta'), { unchanged: true, version: delta.version });
 });
 
 test('phone issue deletion uses the current preview and session cleanup, preserving the issue on stale tokens or cleanup failure', async (t) => {
@@ -408,11 +475,40 @@ test('the native bridge wires only explicit project creation, stripping unrelate
   assert.equal(seen.length, 1);
 });
 
+test('a phone that declared inbox.version is not sent the same page of a tab twice; any other phone gets the page as always', async (t) => {
+  const { call, ingest, inbox } = world(t);
+  ingest('lark', [raw('l1', { title: '飞书来的', from: 'Finance' })]);
+  const modern = { client: { capabilities: ['inbox.version'] } };
+
+  // An app that declared nothing gets the page, whatever it sends.
+  const plain: any = await call('inbox.list', { tab: 'todo', known: 'whatever' });
+  assert.equal(plain.outcome, 'success');
+  assert.equal(plain.version, undefined);
+  // The first answer carries its version; sent back as `known`, the same page is answered "unchanged" and nothing else.
+  const first: any = await call('inbox.list', { tab: 'todo' }, modern);
+  assert.match(first.version, /^[0-9a-f]{16}$/);
+  assert.equal(first.items.length, 1);
+  assert.deepEqual(await call('inbox.list', { tab: 'todo', known: first.version }, modern), { unchanged: true, version: first.version });
+  // The other tab is another page with another version; a version of one tab is not "unchanged" for the other.
+  const done: any = await call('inbox.list', { tab: 'done' }, modern);
+  assert.notEqual(done.version, first.version);
+  assert.deepEqual(await call('inbox.list', { tab: 'done', known: first.version }, modern), done);
+  // A record that arrives changes the page, so the old version gets the new page and its new version.
+  ingest('mail', [raw('m1', { title: '邮箱来的' })]);
+  const next: any = await call('inbox.list', { tab: 'todo', known: first.version }, modern);
+  assert.equal(next.items.length, 2);
+  assert.notEqual(next.version, first.version);
+  void inbox;
+});
+
 test('the Collector: the cards of a tab with the connector\'s icon, a total, a cursor; one record in full with the draft of an issue; a filter by collector', async (t) => {
   const { call, ingest } = world(t);
   ingest('lark', [raw('l1', { title: '飞书来的', from: 'Finance' })]);
   ingest('mail', [raw('m1', { title: '邮箱来的' })]);
   const todo: any = await call('inbox.list', { tab: 'todo' });
+  const badge = await call('inbox.list', { tab: 'todo', summary: true }, { client: { capabilities: ['board.sync'] } });
+  assert.deepEqual(badge, { outcome: 'success', tab: 'todo', total: todo.total, unreadCount: todo.unreadCount });
+  assert.deepEqual(await call('inbox.list', { tab: 'todo', summary: true }), todo);
   assert.equal(todo.total, 2);
   assert.equal(todo.nextCursor, null);
   assert.deepEqual(todo.names, { lark: '飞书', mail: '邮箱' });

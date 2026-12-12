@@ -1,5 +1,5 @@
 import { createNativeSessionActivity } from '../../native-session-activity.mjs';
-import { mapPresets, streamHandle, summaryFrom } from '../../native-bridge.mjs';
+import { mapPresets, respondToPlanReview, streamHandle, summaryFrom } from '../../native-bridge.mjs';
 import { validateAnswers } from '../../native-conversation.mjs';
 
 const fail = (code) => { throw Object.assign(new Error(code), { code }); };
@@ -77,6 +77,11 @@ export function createAssistantSessionOperations({ rpc, dsh, controller, questio
           const accepted = await remote.call('userQuestions/answer', id, args.callId, answer);
           return { outcome: accepted === true ? 'success' : 'error', ...(accepted === true ? {} : { code: 'stale_question' }) };
         }
+        case 'plan-review':
+          await respondToPlanReview({ remote, questionBridge, watch: (sessionId) => questionBridge.watch(sessionId) }, {
+            sessionId: id, id: args.callId, decision: args.decision,
+          });
+          return { outcome: 'success' };
         case 'rename':
           await dsh.renameTitle(id, args.title);
           return { outcome: 'success' };

@@ -157,9 +157,9 @@ export function IssuesWidget({ request, onOpen, onOpenSession, onPreviewSession 
     ...(issue.parent ? { parent: { id: issue.parent.id, ref: issue.parent.ref, title: issue.parent.title, status: issue.parent.status } } : {}),
     initial: { title: issue.title, brief: issue.brief ?? '' },
   }), [startCreating]);
-  const assignCard = useCallback(async (issue, agent, project) => {
+  const assignCard = useCallback(async (issue, agent, project, selection) => {
     try {
-      const result = await request('issues/assign', { id: issue.id, agent, project });
+      const result = await request('issues/assign', { id: issue.id, agent, project, ...(selection ? { selection } : {}) });
       if (result.outcome === 'success') toast({ message: T.toast.assigned(AGENT_NAMES[agent]) });
       else if (result.outcome !== 'no_op') toast({ message: T.toast.failed });
     } catch { toast({ message: T.toast.failed }); } finally { refresh(); }

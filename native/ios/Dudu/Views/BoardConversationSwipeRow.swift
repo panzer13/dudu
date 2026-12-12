@@ -58,7 +58,7 @@ struct BoardConversationSwipeRow<Content: View>: View {
                 content()
                     .compositingGroup()
                     .offset(x: offset)
-                    .gesture(SwipeRowPanGesture(enabled: enabled && !isCompleting, allowsCompletion: canComplete || isRevealed,
+                    .swipeRowPanGesture(enabled: enabled && !isCompleting, allowsCompletion: canComplete || isRevealed,
                         onBegan: { start = offset; onSwipe(true) }, onChanged: { translation in
                             offset = min(geometry.size.width, max(-trailingWidth, start + translation))
                             if !canComplete { offset = min(0, offset) }
@@ -73,7 +73,7 @@ struct BoardConversationSwipeRow<Content: View>: View {
                                 settle(end)
                                 onReveal(end != 0)
                             }
-                        }))
+                        })
             }
             .buttonStyle(.plain)
             .frame(width: geometry.size.width, height: BoardHomeLayout.rowHeight)
@@ -141,7 +141,106 @@ struct BoardConversationSwipeRow<Content: View>: View {
 }
 
 /// Reject vertical movement before recognition so the list keeps its ordinary scroll gesture. The board list's rows and the inbox's (`RevealSwipeRow`) share it.
+/// On iOS 18 the recognizer representable below; on iOS 17 the same recognizer and rules on the list's scroll view (`LegacyPanGesture`). Callers use this, not the struct.
+extension View {
+    @ViewBuilder
+    func swipeRowPanGesture(
+        event: String = "board.row.swipe", enabled: Bool, allowsCompletion: Bool,
+        onBegan: @escaping () -> Void, onChanged: @escaping (CGFloat) -> Void, onEnded: @escaping (Bool, CGFloat) -> Void
+    ) -> some View {
+        if #available(iOS 18.0, *), !DuduCompat.usesLegacyPaths {
+            gesture(SwipeRowPanGesture(
+                event: event, enabled: enabled, allowsCompletion: allowsCompletion,
+                onBegan: onBegan, onChanged: onChanged, onEnded: onEnded
+            ))
+        } else {
+            background(LegacyPanGesture(
+                enabled: enabled,
+                makeRules: { SwipeRowPanRules(allowsCompletion: allowsCompletion) },
+                update: { $0.allowsCompletion = allowsCompletion },
+                handle: { pan, rules in
+                    SwipeRowPanHandling(event: event, onBegan: onBegan, onChanged: onChanged, onEnded: onEnded, recognizerIsOnScrollView: true).handle(pan, rules: rules)
+                }
+            ))
+        }
+    }
+}
+
+/// The swipe's rules, a class of its own so that iOS 17 uses the same ones as iOS 18's recognizer representable.
+final class SwipeRowPanRules: NSObject, UIGestureRecognizerDelegate {
+    var tracking = false
+    var allowsCompletion: Bool
+    /// The list the row is in: the nearest scroll view around the row.
+    private weak var list: UIScrollView?
+    /// Where the list stood when the swipe began.
+    private var heldOffset: CGPoint?
+    init(allowsCompletion: Bool) { self.allowsCompletion = allowsCompletion }
+
+    /// Once a row is being swiped the list stays still until the finger lifts, as Mail and WeChat do (owner, 2026-11-23: the inbox list was pulled down while a row was
+    /// swiped, its top bounce showing a gap above the rows: 「为什么这里有个向下的滚动？」). Whatever the list had moved in the few points before the swipe was recognised is undone.
+    /// `startingAtView`: the recognizer is on the scroll view itself (iOS 17), not on a view inside it.
+    func holdList(around view: UIView?, startingAtView: Bool = false) {
+        guard heldOffset == nil else { return }
+        var ancestor = startingAtView ? view : view?.superview
+        while let current = ancestor, !(current is UIScrollView) { ancestor = current.superview }
+        guard let list = ancestor as? UIScrollView else { return }
+        self.list = list
+        let offset = list.contentOffset
+        let top = -list.adjustedContentInset.top
+        heldOffset = CGPoint(x: offset.x, y: max(top, offset.y))
+        list.isScrollEnabled = false
+        if let heldOffset, heldOffset != offset { list.setContentOffset(heldOffset, animated: true) }
+    }
+
+    func releaseList() {
+        guard heldOffset != nil else { return }
+        heldOffset = nil
+        list?.isScrollEnabled = true
+    }
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return false }
+        let velocity = pan.velocity(in: nil)
+        return abs(velocity.x) > abs(velocity.y) * 1.5 && (allowsCompletion || velocity.x < 0)
+    }
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        other.view is UIScrollView
+    }
+}
+
+struct SwipeRowPanHandling {
+    /// The name its diagnostics are recorded under.
+    var event = "board.row.swipe"
+    let onBegan: () -> Void
+    let onChanged: (CGFloat) -> Void
+    let onEnded: (Bool, CGFloat) -> Void
+    var recognizerIsOnScrollView = false
+
+    func handle(_ pan: UIPanGestureRecognizer, rules: SwipeRowPanRules) {
+        switch pan.state {
+        case .began:
+            rules.tracking = true
+            rules.holdList(around: pan.view, startingAtView: recognizerIsOnScrollView)
+            DuduLog.record(event, state: "begin")
+            onBegan()
+            onChanged(pan.translation(in: nil).x)
+        case .changed: onChanged(pan.translation(in: nil).x)
+        case .ended, .cancelled, .failed:
+            guard rules.tracking else { return }
+            rules.tracking = false
+            rules.releaseList()
+            DuduLog.record(event, geometry: ["dragX": pan.translation(in: nil).x],
+                            state: pan.state == .ended ? "ended" : "cancelled")
+            if pan.state == .ended { onChanged(pan.translation(in: nil).x) }
+            onEnded(pan.state == .ended, pan.velocity(in: nil).x)
+        default: break
+        }
+    }
+}
+
+@available(iOS 18.0, *)
 struct SwipeRowPanGesture: UIGestureRecognizerRepresentable {
+    typealias Coordinator = SwipeRowPanRules
+
     /// The name its diagnostics are recorded under.
     var event = "board.row.swipe"
     let enabled: Bool
@@ -150,7 +249,7 @@ struct SwipeRowPanGesture: UIGestureRecognizerRepresentable {
     let onChanged: (CGFloat) -> Void
     let onEnded: (Bool, CGFloat) -> Void
 
-    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator { Coordinator(allowsCompletion: allowsCompletion) }
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> SwipeRowPanRules { SwipeRowPanRules(allowsCompletion: allowsCompletion) }
     func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
         let pan = UIPanGestureRecognizer()
         pan.maximumNumberOfTouches = 1
@@ -165,61 +264,6 @@ struct SwipeRowPanGesture: UIGestureRecognizerRepresentable {
         context.coordinator.allowsCompletion = allowsCompletion
     }
     func handleUIGestureRecognizerAction(_ pan: UIPanGestureRecognizer, context: Context) {
-        switch pan.state {
-        case .began:
-            context.coordinator.tracking = true
-            context.coordinator.holdList(around: pan.view)
-            DuduLog.record(event, state: "begin")
-            onBegan()
-            onChanged(pan.translation(in: nil).x)
-        case .changed: onChanged(pan.translation(in: nil).x)
-        case .ended, .cancelled, .failed:
-            guard context.coordinator.tracking else { return }
-            context.coordinator.tracking = false
-            context.coordinator.releaseList()
-            DuduLog.record(event, geometry: ["dragX": pan.translation(in: nil).x],
-                            state: pan.state == .ended ? "ended" : "cancelled")
-            if pan.state == .ended { onChanged(pan.translation(in: nil).x) }
-            onEnded(pan.state == .ended, pan.velocity(in: nil).x)
-        default: break
-        }
-    }
-    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
-        var tracking = false
-        var allowsCompletion: Bool
-        /// The list the row is in: the nearest scroll view around the row.
-        private weak var list: UIScrollView?
-        /// Where the list stood when the swipe began.
-        private var heldOffset: CGPoint?
-        init(allowsCompletion: Bool) { self.allowsCompletion = allowsCompletion }
-
-        /// Once a row is being swiped the list stays still until the finger lifts, as Mail and WeChat do (owner, 2026-11-23: the inbox list was pulled down while a row was
-        /// swiped, its top bounce showing a gap above the rows: 「为什么这里有个向下的滚动？」). Whatever the list had moved in the few points before the swipe was recognised is undone.
-        func holdList(around view: UIView?) {
-            guard heldOffset == nil else { return }
-            var ancestor = view?.superview
-            while let current = ancestor, !(current is UIScrollView) { ancestor = current.superview }
-            guard let list = ancestor as? UIScrollView else { return }
-            self.list = list
-            let offset = list.contentOffset
-            let top = -list.adjustedContentInset.top
-            heldOffset = CGPoint(x: offset.x, y: max(top, offset.y))
-            list.isScrollEnabled = false
-            if let heldOffset, heldOffset != offset { list.setContentOffset(heldOffset, animated: true) }
-        }
-
-        func releaseList() {
-            guard heldOffset != nil else { return }
-            heldOffset = nil
-            list?.isScrollEnabled = true
-        }
-        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return false }
-            let velocity = pan.velocity(in: nil)
-            return abs(velocity.x) > abs(velocity.y) * 1.5 && (allowsCompletion || velocity.x < 0)
-        }
-        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
-            other.view is UIScrollView
-        }
+        SwipeRowPanHandling(event: event, onBegan: onBegan, onChanged: onChanged, onEnded: onEnded).handle(pan, rules: context.coordinator)
     }
 }

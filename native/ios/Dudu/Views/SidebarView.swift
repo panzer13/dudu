@@ -93,11 +93,20 @@ struct SidebarView: View {
         }
         .background(DuduStyle.canvas)
         .accessibilityElement(children: .contain)
+        // What the drawer has to draw, each time that changes (2026-12-10, for 「侧边栏的那几个 tab 没有了」): how many entries the list holds and how many of them are DSH's own to show. Counts only.
+        .onChange(of: store.activeNavigation.sidebar.count, initial: true) { _, count in
+            DuduLog.record("sidebar.entries", counts: ["itemCount": count, "visibleCount": drawerEntries.count], state: "\(store.navigationAvailability)")
+        }
+        // The archived conversations are not in the list the computer sends by default (`sessions.archived`): they are read when the person asks the sidebar to show them, and kept on the phone (2026-12-10).
+        .task(id: ArchivedNeed(archive: options.archive, connected: store.status == .connected, active: isActive, revision: store.archiveRevision)) {
+            guard isActive, options.archive != .hide, store.status == .connected else { return }
+            await store.loadArchivedSessions()
+        }
         .task(id: SidebarLoad(active: isActive, connected: store.status == .connected)) {
             guard isActive, store.status == .connected else { return }
             await store.refreshSessions(quiet: !store.sessions.isEmpty || !store.workspaces.isEmpty)
             while !Task.isCancelled && store.status == .connected {
-                do { try await Task.sleep(for: .seconds(5)) }
+                do { try await Task.sleep(for: .seconds(store.supportsListUpdates ? 30 : 5)) }
                 catch { return }
                 if !Task.isCancelled { await store.refreshSessions(quiet: true) }
             }
@@ -130,6 +139,13 @@ struct SidebarView: View {
         } message: {
             Text(L10n.text("取消归档后才能打开。"))
         }
+    }
+
+    private struct ArchivedNeed: Equatable {
+        let archive: SidebarArchiveFilter
+        let connected: Bool
+        let active: Bool
+        let revision: Int
     }
 
     private struct SidebarLoad: Equatable {

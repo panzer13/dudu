@@ -8,7 +8,7 @@ internal object DuduGlyphs {
     val panel = R.drawable.ic_panel_right
     val camera = R.drawable.ic_camera
     val image = R.drawable.ic_image
-    val video = R.drawable.ic_film
+    val video = R.drawable.ic_circle_play
     val keyboard = R.drawable.ic_keyboard
     val microphone = R.drawable.ic_mic
     val voice = R.drawable.ic_audio_lines

@@ -41,12 +41,31 @@ fun IssuePropertySheet(panel: Panel.EditIssue, state: UiState, model: DuduViewMo
     var issue by remember(panel.issue.id) { mutableStateOf<Issue?>(null) }
     var options by remember { mutableStateOf<Options?>(null) }
     var pickerBusy by remember { mutableStateOf(false) }
+    // The agent chosen on the 智能体 page, while its 模型 and 推理等级 pages are open (the new-issue sheet's pickers).
+    var handing by remember { mutableStateOf<Pair<String, Project>?>(null) }
+    var modelOptions by remember { mutableStateOf<IssueModelOptions?>(null) }
+    var modelChoice by remember { mutableStateOf<IssueModelSelection?>(null) }
     LaunchedEffect(actions.revision) {
         actions.run {
             val full = Issue.parse(model.request("issue.get", json("id" to panel.issue.id)).getJSONObject("issue"))
             val choices = model.issueOptions()
             issue = full; options = choices
         }
+    }
+    LaunchedEffect(handing) {
+        val (agent, project) = handing ?: return@LaunchedEffect
+        val full = issue ?: return@LaunchedEffect
+        modelOptions = null
+        val loaded = try {
+            IssueModelOptions.parse(model.request("issue.models", json("agent" to agent, "project" to project.json())))
+        } catch (error: Exception) {
+            if (error is CancellationException) throw error
+            null
+        }
+        // A computer that cannot list the agent's models still takes the agent, on its default model.
+        if (loaded == null || loaded.models.isEmpty()) { handing = null; model.assign(full, project, agent); return@LaunchedEffect }
+        modelOptions = loaded
+        modelChoice = loaded.selection
     }
     DuduSheet(model::dismissPanel, canDismiss = !state.busy && !pickerBusy) {
         Column(Modifier.fillMaxWidth().height(680.dp).testTag("bottom-sheet")) {
@@ -59,15 +78,25 @@ fun IssuePropertySheet(panel: Panel.EditIssue, state: UiState, model: DuduViewMo
                     Text(w("事项没能加载"), Modifier.padding(20.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
                     TextButton(onClick = actions::refresh) { Text(stringResource(R.string.retry)) }
                 }
+            } else if (handing != null) {
+                val (agent, project) = handing!!
+                if (modelOptions == null) {
+                    SheetHeader(w("模型"), { handing = null })
+                    Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) { DeliveryLoadingMark(modifier = Modifier.size(24.dp)) }
+                } else IssueCreationModelPicker(IssueDraft(selection = modelChoice), modelOptions,
+                    changed = { modelChoice = it }, dismiss = { handing = null; modelOptions = null },
+                    finish = { modelChoice?.let { model.assign(full, project, agent, it) } })
             } else {
-                val allowed = full.agent == null || panel.property !in listOf(IssueProperty.Agent, IssueProperty.Project)
+                val allowed = full.agent == null || panel.property != IssueProperty.Project
                 IssuePickerFlow(IssuePicker.valueOf(panel.property.name),
                     IssueDraft(title = full.title, project = full.project, agent = full.agent, status = full.status,
                         priority = full.priority, labels = full.labelIds, dueAt = full.dueAt),
                     options, model, { options = it }, onSelect = { draft ->
                         when (panel.property) {
                             IssueProperty.Agent -> draft.project?.let { project ->
-                                draft.agent?.let { model.assign(full, project, it) }
+                                draft.agent?.let { agent ->
+                                    if (options?.modelSelection == true) handing = agent to project else model.assign(full, project, agent)
+                                }
                             }
                             else -> model.updateIssue(full, when (panel.property) {
                                 IssueProperty.Status -> json("status" to draft.status)
@@ -239,9 +268,14 @@ fun IssuePickerFlow(root: IssuePicker, draft: IssueDraft, options: Options?, mod
                             selected = draft.agent == null, enabled = editable, icon = { Glyph(DuduGlyphs.stateUnassigned, size = 18) }) {
                             onSelect(draft.copy(agent = null))
                         }
+                        // An issue's own agent picker goes on to the agent's models when the computer offers them.
+                        val leadsToModels = root == IssuePicker.Agent && !nestedRoot && options?.modelSelection == true
                         options?.agents.orEmpty().forEach { agent ->
                             IssueChoiceRow(agentName(agent), selected = draft.agent == agent, enabled = editable,
-                                icon = { AgentLogo(agent, 20) }) { onSelect(draft.copy(project = assignmentProject, agent = agent)) }
+                                icon = { AgentLogo(agent, 20) },
+                                trailing = if (leadsToModels) ({ Glyph(DuduGlyphs.right, size = 16) }) else null) {
+                                onSelect(draft.copy(project = assignmentProject, agent = agent))
+                            }
                         }
                     }
                     IssuePicker.Labels -> {

@@ -5,19 +5,18 @@
 //   the turn command are left out (Dudu's jump button keeps its own rule, `ChatScrollPosition.isAwayFromEnd`).
 // - `ScrollFollowTarget.turn` takes our row id (`String`), and `.rowTop` is added.
 // - `stableViewportHeight` is added (2026-12-01): the last `ChatScrollPosition.visibleHeight` measured with no keyboard up.
+// - the phase is Dudu's `ChatScrollPhase` (iOS 18's `ScrollPhase` as a value of our own, so that iOS 17 can tell it too: `LegacyScroll.swift`), and `legacyScroll` is the hub iOS 17 reads the scroll view with.
 
 import SwiftUI
 
 /// Reader navigation releases following; keyboard avoidance alone keeps the live-edge pin.
-func chatReaderScrollReleasesFollow(_ phase: ScrollPhase, keyboardTransition: Bool = false) -> Bool {
+func chatReaderScrollReleasesFollow(_ phase: ChatScrollPhase, keyboardTransition: Bool = false) -> Bool {
     switch phase {
     case .interacting:
         true
     case .animating:
         !keyboardTransition
     case .idle, .tracking, .decelerating:
-        false
-    @unknown default:
         false
     }
 }
@@ -37,6 +36,8 @@ final class ChatScrollFollowState {
     #if os(iOS)
     /// The iOS transcript's only offset writer. It owns the mode; reads here are not observed.
     @ObservationIgnored let readingPosition = ChatReadingPosition()
+    /// iOS 17 only: reads the transcript's collection view in place of `onScrollGeometryChange` and `onScrollPhaseChange`.
+    @ObservationIgnored let legacyScroll = LegacyScrollHub()
     var followTarget: ScrollFollowTarget? {
         get { self.readingPosition.mode }
         set { self.readingPosition.setMode(newValue) }
@@ -58,6 +59,9 @@ final class ChatScrollFollowState {
     init() {
         #if os(iOS)
         self.readingPosition.follow = self
+        if DuduCompat.usesLegacyPaths {
+            self.readingPosition.scrollerObserver = { [legacyScroll] collection in legacyScroll.attach(collection) }
+        }
         #endif
     }
 }

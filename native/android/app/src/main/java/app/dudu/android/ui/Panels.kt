@@ -238,7 +238,7 @@ private fun ColumnScope.IssueForm(state: UiState, model: DuduViewModel, models: 
         model.editDraft(draft.copy(description = it.take(20000)))
     }
     if (draft.photos.isNotEmpty()) AttachmentTiles(draft.photos, !state.busy,
-        add = if (draft.photos.size < PHOTO_LIMIT) ({ photoComputer = state.computerId; picker() }) else null) { index ->
+        add = if (draft.photos.size < PHOTO_LIMIT && state.allowsImages) ({ photoComputer = state.computerId; picker() }) else null) { index ->
         model.editDraft(draft.copy(photos = draft.photos.filterIndexed { i, _ -> i != index }))
     }
     if (photos.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -286,7 +286,7 @@ private fun ColumnScope.IssueForm(state: UiState, model: DuduViewModel, models: 
                 DropdownMenuItem(text = { Text(w("设置父事项…")) }, leadingIcon = { MenuInkGlyph(DuduGlyphs.open) },
                     onClick = { more = false; choose(IssuePicker.Parent) })
                 if (options?.attachments == true) DropdownMenuItem(text = { Text(w("添加图片")) },
-                    leadingIcon = { MenuInkGlyph(DuduGlyphs.plus) }, enabled = draft.photos.size < 9 && !photos.busy,
+                    leadingIcon = { MenuInkGlyph(DuduGlyphs.plus) }, enabled = draft.photos.size < 9 && !photos.busy && state.allowsImages,
                     onClick = { more = false; photoComputer = state.computerId; picker() })
             }
         }

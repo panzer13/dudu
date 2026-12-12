@@ -3,7 +3,12 @@ import { randomUUID } from 'node:crypto';
 import { HARNESS_IDS } from './providers/catalog.mjs';
 import { createWithAttachments } from './assistant/issues/create-with-attachments.mjs';
 import { validIssueSelection } from './assistant/issues/models.mjs';
+import { statusChoices } from './assistant/issues/workflow.mjs';
 import { understands } from './native-client.mjs';
+import { CONFIG_VERSION } from './native-config.mjs';
+import { versionedList, createListHistory } from './native-list-delta.mjs';
+import { BOARD_MESSAGES, BOARD_SYNC } from './native-board-sync.mjs';
+import { CONVERSATION_SYNC } from './native-conversation-sync.mjs';
 import { SEARCH_SCOPES } from './assistant/home/search.mjs';
 import { validSearchFilters } from './assistant/home/search-filters.mjs';
 
@@ -14,6 +19,7 @@ import { validSearchFilters } from './assistant/home/search-filters.mjs';
 export const OWN_MESSAGES = 'board.latest';
 const SEARCH_FILTERS = 'search.filters';
 const FORWARD_NOTE = 'inbox.forward-note';
+const INBOX_VERSION = 'inbox.version';
 // The board and the Collector for the phone (docs/assistant.md 4.2). The owner is the one asking, here as on the desktop, and the commands are the desktop
 // interface's own: `issues/list`, `issues/add`, `inbox/*` (host/assistant/issues/api.mjs, host/assistant/inbox/api.mjs). What changes is the answer: plain,
 // small rows (no description, no activity), so that the app draws its lists itself.
@@ -25,7 +31,7 @@ const FORWARD_NOTE = 'inbox.forward-note';
 //   issue.get     { id }                                     -> { issue }                          one issue, with its description
 //   issue.delete  { id, token? }                             -> { preview, token, issue } or { forgotten, id }; the desktop's preview and deletion
 //   issue.update  { id, patch: { status?, priority?, dueAt?, labels?, project? } } -> { issue }
-//   issue.assign  { id, agent, project: { name, path } }       -> { issue }; the same locked assignment as Desktop
+//   issue.assign  { id, agent, project: { name, path }, selection? } -> { issue }; with selection, the model and reasoning level too
 //   issue.open    { id }                                     -> { sessionId | null }               the session of the issue, put back in DSH's sidebar if it was folded away
 //   issue.pick    { withSession? }                           -> { items: [row] }                   the open issues, the one touched last first (what a record is shared to)
 //   issue.options {}                                        -> { statuses, labels, projects, attachments? }   the desktop's creation choices, including its configured default status; `attachments: true`
@@ -131,6 +137,13 @@ export function createNativeBoard({ issues, inbox, projects, getNeedsYouColor, h
   const askIssues = async (action, body) => (issues ? issues(action, body) : unavailable());
   const askInbox = async (action, body) => (inbox ? inbox(action, body) : unavailable());
   const shortText = (value, max) => typeof value === 'string' && value.trim().length > 0 && value.length <= max;
+  const inboxHistories = { todo: createListHistory(), done: createListHistory() };
+
+  async function statusConfig() {
+    const result = await askIssues('statuses', {});
+    if (!succeeded(result) || !Array.isArray(result.statuses)) return unavailable();
+    return statusChoices(result.statuses);
+  }
 
   async function options(_params, context) {
     const [statuses, labels, folders] = await Promise.all([
@@ -140,7 +153,7 @@ export function createNativeBoard({ issues, inbox, projects, getNeedsYouColor, h
     if (bad) return problem(bad);
     return {
       outcome: 'success',
-      statuses: (statuses.statuses ?? []).filter((status) => !status.archived).map(({ id, type, name, color, iconProgress, isDefault }) => ({ id, type, name, color, iconProgress, isDefault })),
+      statuses: statusChoices(statuses.statuses ?? []),
       labels: (labels.labels ?? []).map(({ id, name, color }) => ({ id, name, color })),
       projects: (folders.projects ?? []).map(({ name, path }) => ({ name, path })),
       ...(pictures?.available() ? { attachments: true } : {}),
@@ -192,8 +205,12 @@ export function createNativeBoard({ issues, inbox, projects, getNeedsYouColor, h
     if (params.layout === 'chat') {
       if (!home) return unavailable();
       const ownMessages = understands(context?.client, OWN_MESSAGES);
-      if (params.filterData === true) return home.list(tab, filterRow, undefined, { includeStatuses: true, ownMessages });
-      return home.list(tab, row, undefined, { ownMessages });
+      const messagePositions = understands(context?.client, CONVERSATION_SYNC);
+      if (params.filterData === true) return home.list(tab, filterRow, undefined, {
+        includeStatuses: !issues || !understands(context?.client, CONFIG_VERSION), ownMessages, messagePositions, messageRecords: context?.boardSync === true
+          && understands(context.client, BOARD_MESSAGES),
+      });
+      return home.list(tab, row, undefined, { ownMessages, messagePositions });
     }
     const request = { tab, group: 'sessionState', limit: PAGE };
     if (params.groupKey !== undefined || params.cursor !== undefined) {
@@ -264,9 +281,13 @@ export function createNativeBoard({ issues, inbox, projects, getNeedsYouColor, h
 
   async function assign(params) {
     if (!positive(params.id) || ![...HARNESS_IDS, 'deepseek'].includes(params.agent)
-      || !isRecord(params.project) || !shortText(params.project.name, 200) || !shortText(params.project.path, 1000)) fail('BAD_REQUEST');
+      || !isRecord(params.project) || !shortText(params.project.name, 200) || !shortText(params.project.path, 1000)
+      || params.selection !== undefined && !validIssueSelection(params.selection, params.agent)) fail('BAD_REQUEST');
+    // A selection (newer apps) picks the model and reasoning level too: another agent hands the running session over, the same agent
+    // changes the model of its session.
     const result = await askIssues('assign', {
       id: params.id, agent: params.agent, project: { name: params.project.name.trim(), path: params.project.path.trim() },
+      ...(params.selection ? { selection: params.selection } : {}),
     });
     return ['success', 'no_op'].includes(result?.outcome) && result.issue
       ? { outcome: 'success', issue: detail(result.issue) } : problem(result);
@@ -370,19 +391,28 @@ export function createNativeBoard({ issues, inbox, projects, getNeedsYouColor, h
     return { outcome: 'success', issue: row(made.issue), ...(made.attachmentsFailed ? { attachmentsFailed: true } : {}) };
   }
 
-  async function inboxList(params) {
+  async function inboxList(params, context) {
     const tab = params.tab ?? 'todo';
     if (!INBOX_TABS.has(tab)) fail('BAD_REQUEST');
+    if (params.summary === true && understands(context?.client, BOARD_SYNC)) {
+      const result = await askInbox('list', { tab, summary: true });
+      return succeeded(result) ? { outcome: 'success', tab, total: result.total, unreadCount: result.unreadCount } : problem(result);
+    }
     if (params.cursor !== undefined && (typeof params.cursor !== 'string' || params.cursor.length > 100)) fail('BAD_REQUEST');
     const connector = Array.isArray(params.connector) ? params.connector.filter((id) => typeof id === 'string' && id.length <= 80).slice(0, 20) : undefined;
     const result = await askInbox('list', { tab, limit: PAGE, ...(params.cursor ? { cursor: params.cursor } : {}), ...(connector?.length ? { filter: { connector } } : {}) });
     if (!succeeded(result)) return { tab, ...problem(result) };
-    return {
+    const answer = {
       outcome: 'success', tab, items: result.items, nextCursor: result.nextCursor ?? null, names: result.names ?? {},
       unreadCount: result.unreadCount,
       // What the tab holds in all, whatever is on this page: the sum of its collectors' counts.
       total: (result.facets?.connector ?? []).reduce((sum, facet) => sum + facet.count, 0),
     };
+    // The phone reads the first page of a tab about every 5 seconds for the count on the sidebar. A phone that declared `inbox.version` sends back the version of the page it holds (`known`) and, when
+    // nothing changed, is answered `{ unchanged: true, version }` instead of the page; any other phone gets the page as always (2026-12-10).
+    if (!understands(context?.client, INBOX_VERSION)) return answer;
+    const history = understands(context.client, 'lists.push') && !params.cursor && !connector?.length ? inboxHistories[tab] : undefined;
+    return versionedList(answer, 'items', params.known, history);
   }
 
   async function inboxGet(params) {
@@ -449,7 +479,10 @@ export function createNativeBoard({ issues, inbox, projects, getNeedsYouColor, h
       q: params.q, ...(params.scope ? { scope: params.scope } : {}), ...(params.state ? { state: params.state } : {}),
       ...(params.connector?.length ? { connector: params.connector.slice(0, 20) } : {}), ...(params.limit ? { limit: params.limit } : {}),
       ...(filters === undefined ? {} : { filters }),
-    }, { row, ownMessages: understands(context?.client, OWN_MESSAGES), includeAssistant: false });
+    }, {
+      row, ownMessages: understands(context?.client, OWN_MESSAGES), includeAssistant: false,
+      messagePositions: understands(context?.client, CONVERSATION_SYNC),
+    });
     return succeeded(result) ? result : problem(result);
   }
 
@@ -464,6 +497,7 @@ export function createNativeBoard({ issues, inbox, projects, getNeedsYouColor, h
     'search.query': searchQuery,
   };
   return {
+    statusConfig,
     async dispatch(method, params, context) {
       if (!Object.hasOwn(METHODS, method)) fail('UNSUPPORTED');
       if (!isRecord(params)) fail('BAD_REQUEST');

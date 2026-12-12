@@ -169,6 +169,14 @@ const view = (row) => row ? ({
 
 export function createInbox(db, { now = Date.now } = {}) {
   const statements = new Map();
+  const listeners = new Set();
+  const track = (write, changed = Boolean) => (...args) => {
+    const result = write(...args);
+    if (listeners.size && changed(result)) for (const listener of listeners) {
+      try { listener(); } catch { /* A notification cannot fail a committed inbox write. */ }
+    }
+    return result;
+  };
   const sql = (text) => {
     let statement = statements.get(text);
     if (!statement) statements.set(text, statement = db.prepare(text));
@@ -466,6 +474,7 @@ export function createInbox(db, { now = Date.now } = {}) {
     WHERE id = ? AND deleted_at IS NULL AND read_revision < ? AND revision >= ?`)
     .run(revision, id, revision, revision).changes === 1;
   const unreadCount = () => sql(`SELECT COUNT(*) AS n FROM inbox_records WHERE ${UNREAD}`).get().n;
+  const tabCount = (tab) => sql(`SELECT COUNT(*) AS n FROM inbox_records WHERE ${Object.hasOwn(TABS, tab) ? TABS[tab] : TABS.todo}`).get().n;
 
   function prune() {
     const at = now();
@@ -548,5 +557,18 @@ export function createInbox(db, { now = Date.now } = {}) {
   const lastMe = (connector) => meOf(sql("SELECT me FROM collect_runs WHERE connector = ? AND me IS NOT NULL ORDER BY id DESC LIMIT 1").get(connector)?.me);
   const lastStarted = (connector) => sql('SELECT MAX(started_at) AS at FROM collect_runs WHERE connector = ?').get(connector)?.at ?? null;
 
-  return { ingest, addContext, repairTitles, update, pending, waiting, judge, fail, issueFor, list, search, countMatches, get, forIssue, read, unreadCount, prune, dropUntouched, browse, done, remove, restore, link, startRun, finishRun, lastRun, lastFinished, lastGood, lastStarted, lastMe };
+  return {
+    onChange(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    ingest: track(ingest, ({ added, updated }) => added.length + updated.length > 0),
+    repairTitles: track(repairTitles),
+    update: track(update, (result) => result.outcome === 'success'),
+    judge: track(judge), fail: track(fail), read: track(read),
+    prune: track(prune, (result) => result.deleted > 0), dropUntouched: track(dropUntouched),
+    done: track(done), remove: track(remove), restore: track(restore), link: track(link),
+    addContext, pending, waiting, issueFor, list, search, countMatches, get, forIssue, unreadCount, tabCount, browse,
+    startRun, finishRun, lastRun, lastFinished, lastGood, lastStarted, lastMe,
+  };
 }

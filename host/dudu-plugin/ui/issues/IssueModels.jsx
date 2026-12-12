@@ -3,10 +3,16 @@ import { Bot, Check, LoaderCircle, Search } from 'lucide-react';
 import { Command, CommandEmpty, CommandInput, CommandItem, CommandList, CommandSeparator } from '../components/command.jsx';
 import { Popover, PopoverContent, PopoverTrigger } from '../components/popover.jsx';
 import { T } from '../strings.js';
+import { cachedModels, loadModels, modelsKey } from './model-cache.js';
+
+const stateOf = (key, result) => ({ key, ...result, defaultSelection: result.selection });
 
 export function useIssueModels(request, agent, project, initial = null) {
-  const key = JSON.stringify([agent, project?.path]);
+  const key = modelsKey(agent, project);
   const [loaded, setLoaded] = useState(initial);
+  // What was read before (by this form or another) is there at once; what the person chose in this one is kept apart from it.
+  const kept = agent && project?.path ? cachedModels(key) : undefined;
+  const current = loaded?.key === key ? loaded : kept ? stateOf(key, kept) : null;
   useEffect(() => {
     if (!agent || !project?.path) return;
     let active = true;
@@ -14,30 +20,32 @@ export function useIssueModels(request, agent, project, initial = null) {
     let attempts = 0;
     const load = async () => {
       try {
-        const result = await request('issues/models', { agent, project: { name: project.name, path: project.path } });
-        if (result?.outcome !== 'success' || !result.models?.length) throw new Error('Models unavailable');
+        const result = await loadModels(key, async () => {
+          const answer = await request('issues/models', { agent, project: { name: project.name, path: project.path } });
+          if (answer?.outcome !== 'success' || !answer.models?.length) throw new Error('Models unavailable');
+          return answer;
+        });
         if (active) setLoaded((previous) => {
           const selection = previous?.key === key && result.models.some((item) =>
             item.provider === previous.selection?.provider && item.model === previous.selection?.model)
             ? previous.selection : result.selection;
-          return { key, ...result, selection, defaultSelection: result.selection };
+          return { ...stateOf(key, result), selection };
         });
       } catch {
-        if (active) timer = setTimeout(load, Math.min(30_000, 1000 * 2 ** Math.min(attempts++, 5)));
+        if (active && !cachedModels(key)) timer = setTimeout(load, Math.min(30_000, 1000 * 2 ** Math.min(attempts++, 5)));
       }
     };
     void load();
     return () => { active = false; clearTimeout(timer); };
   }, [request, key, agent, project?.path, project?.name]);
-  const current = loaded?.key === key ? loaded : null;
   return {
     models: current?.models ?? [], selection: current?.selection,
     loading: Boolean(agent && project?.path && !current),
     ready: !agent || !project?.path || Boolean(current?.models.some((item) =>
       item.provider === current.selection?.provider && item.model === current.selection?.model)),
-    select: (selection) => setLoaded((value) => value?.key === key ? { ...value, selection } : value),
+    select: (selection) => current && setLoaded({ ...current, selection }),
     snapshot: current,
-    reset: () => setLoaded((value) => value ? { ...value, selection: value.defaultSelection } : value),
+    reset: () => current && setLoaded({ ...current, selection: current.defaultSelection }),
   };
 }
 

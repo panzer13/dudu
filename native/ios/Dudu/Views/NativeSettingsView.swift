@@ -33,9 +33,9 @@ struct NativeSettingsToolbarActions: View {
     var body: some View {
         if let model = displayedModel ?? navigator.current, model.hasToolbarActions {
             HStack(spacing: 8) {
-                if let save = model.page?.save, model.page?.saveWhenChanged != true || model.isChanged || model.busy {
+                if let save = model.page?.save {
                     if usesGlass {
-                        saveButton(save, model: model).buttonStyle(DuduGlassCapsuleButtonStyle())
+                        saveButton(save, model: model).buttonStyle(DuduGlassButtonStyle())
                     } else {
                         saveButton(save, model: model)
                     }
@@ -55,7 +55,8 @@ struct NativeSettingsToolbarActions: View {
     }
 
     private func saveButton(_ save: SettingsButton, model: SettingsPageModel) -> some View {
-        Button {
+        let size = usesGlass ? DuduLayout.toolbarButtonSize : 20
+        return Button {
             Task {
                 if await model.act(save.act, form: true, using: store, report: report),
                    navigator.current?.id == model.id {
@@ -67,12 +68,16 @@ struct NativeSettingsToolbarActions: View {
                 if model.busy || model.isPreviewing {
                     DuduLoadingRing(color: DuduStyle.ink)
                 } else {
-                    Text(save.title).font(.system(size: 15, weight: .medium))
+                    DuduBarGlyph(.check).frame(width: 20, height: 20)
                 }
             }
-            .frame(minWidth: 44, minHeight: 44)
+            .frame(width: size, height: size)
+            .contentShape(Circle())
         }
-        .disabled(!model.canSave || store.status != .connected)
+        .controlSize(.small)
+        .buttonBorderShape(.circle)
+        .disabled(!model.canSave || store.status != .connected
+                  || model.page?.saveWhenChanged == true && !model.isChanged)
         .accessibilityLabel(save.title)
         .accessibilityIdentifier("settings.save")
     }

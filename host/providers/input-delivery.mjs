@@ -48,8 +48,11 @@ export function createInputJournal(folder) {
           await file.close();
           file = undefined;
           await rename(temporary, path);
-          const directory = await open(folder, 'r');
-          try { await directory.sync(); } finally { await directory.close(); }
+          // Windows does not support syncing directory handles.
+          if (process.platform !== 'win32') {
+            const directory = await open(folder, 'r');
+            try { await directory.sync(); } finally { await directory.close(); }
+          }
           cached.set(key, Promise.resolve(next));
         } finally {
           await file?.close();

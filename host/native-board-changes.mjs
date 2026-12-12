@@ -9,8 +9,15 @@
 // hour), and the App read the whole board each time it woke for nothing.
 
 import { activityRevision } from './assistant/sessions/session-state.mjs';
+import { understands } from './native-client.mjs';
 
-export function createBoardChanges({ send, delayMs = 120, minGapMs = 400, now = Date.now, shown = () => true }) {
+// A phone that comes through Relay pays for every read of the board (it is about 85 KB, read again at each change: 250 times on the first busy day, half of all the traffic of the month, docs/relay.md,
+// 「流量」), so it is told in a rhythm of its own: the first change at once, and what changes meanwhile as one more event at the end of this gap. The phones on the ordinary addresses keep the 0.4 s.
+export const RELAY_BOARD_GAP_MS = 5_000;
+export const pushesDirectly = (connection) => understands(connection.client, 'board.push') && connection.viaRelay !== true;
+export const pushesThroughRelay = (connection) => understands(connection.client, 'board.push') && connection.viaRelay === true;
+
+export function createBoardChanges({ send, invalidate, delayMs = 120, minGapMs = 400, now = Date.now, shown = () => true }) {
   let timer;
   let lastSentAt = -Infinity;
   let revision = 0;
@@ -18,7 +25,9 @@ export function createBoardChanges({ send, delayMs = 120, minGapMs = 400, now = 
   const seen = new Map();
 
   function changed() {
-    if (closed || timer) return;
+    if (closed) return;
+    invalidate?.();
+    if (timer) return;
     const wait = Math.max(delayMs, lastSentAt + minGapMs - now());
     timer = setTimeout(() => {
       timer = undefined;

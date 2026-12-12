@@ -598,6 +598,10 @@ private actor ReviewTransport: DuduTransport {
             guard !ProcessInfo.processInfo.arguments.contains("-dudu-review-no-navigation") else {
                 throw DuduFailure.remote("UNSUPPORTED")
             }
+            // `-dudu-review-navigation-delay <seconds>`: the list comes after the sidebar has been drawn without it, as it does on a phone that starts before it reaches the computer (2026-12-10).
+            if let seconds = Self.reviewArgument("-dudu-review-navigation-delay").flatMap(Double.init), seconds > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            }
             if let file = Self.navigationFile, let data = try? Data(contentsOf: URL(fileURLWithPath: file)) {
                 return try JSONDecoder().decode(JSONValue.self, from: data)
             }

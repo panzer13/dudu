@@ -159,6 +159,7 @@ export async function createProviders({ host, providers, folder, log = console }
     const driver = provider.create({ installation: detection.installation, env: () => envOf(provider), modelsChanged: () => host.emit?.('llm/models-updated', provider.route), listingFolder: join(folder, 'model-listing'), modelCache });
     const bridge = new HarnessBridge({
       driver, agentOf: (id) => host.agents.get(id), permissionOf: (agent) => host.permissionOf?.(agent), onLink: host.onLink,
+      serviceTierOf: provider.id === 'codex' ? host.serviceTierOf : undefined,
       eventsOf: host.eventsOf, flushSession: host.flushSession, inputJournal,
       onForeground: (id) => {
         foreground.changed(id);

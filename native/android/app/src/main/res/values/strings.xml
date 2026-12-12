@@ -49,6 +49,8 @@
     <string name="yesterday">Yesterday</string>
     <string name="image">Image</string>
     <string name="save">Save</string>
+    <string name="handoff">Context handoff</string>
+    <string name="handoff_description">Context handoff, from %1$s to %2$s</string>
     <string name="workflow_backlog">Backlog</string>
     <string name="workflow_todo">Todo</string>
     <string name="workflow_in_progress">In Progress</string>

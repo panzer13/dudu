@@ -145,6 +145,7 @@ internal fun BoardFilterSheet(
     toggle: (BoardFilterField, String?) -> Unit,
     only: BoardFilterField? = null,
     counts: Map<String?, Int>? = null,
+    configStatuses: List<Status>? = null,
 ) {
     var category by remember { mutableStateOf<FilterCategory?>(null) }
     var search by remember { mutableStateOf("") }
@@ -158,10 +159,10 @@ internal fun BoardFilterSheet(
     val labels = remember(home) {
         home?.rows.orEmpty().flatMap { it.issue?.labels.orEmpty() }.associateBy { it.id.toString() }
     }
-    val statuses = remember(home) {
+    val statuses = remember(home, configStatuses) {
         val observed = home?.rows.orEmpty().mapNotNull(Conversation::issue)
             .map { Status(it.status, name = null, type = it.statusType, isDefault = false) }
-        val configured = home?.statuses.orEmpty().ifEmpty {
+        val configured = (configStatuses ?: home?.statuses.orEmpty()).ifEmpty {
             listOf("backlog", "todo", "in_progress", "in_review", "done", "canceled")
                 .map { Status(it, name = null, type = it, isDefault = false) }
         }

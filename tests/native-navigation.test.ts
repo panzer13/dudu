@@ -314,6 +314,77 @@ test('the phone asks for navigation through the native API and gets an empty ans
   assert.deepEqual(await without.dispatch('navigation.get', {}, {}), {
     schemaVersion: 1, available: false, updatedAt: 0, sidebar: [], views: [], settings: [],
   });
+  assert.deepEqual(await without.dispatch('navigation.get', {}, { client: { capabilities: ['config.v1'] } }), {
+    available: false, sidebar: [], views: [], settings: [],
+  });
+});
+
+test('config.v1 keeps the built-in navigation in the apps and sends only the compact dynamic DSH entries', async () => {
+  const rpc = { async call() { return {}; }, async open() { throw new Error('no streams'); } };
+  const store = await createNavigationStore({ now: () => 9 });
+  await store.ingest(snapshot);
+  const bridge = createNativeBridge({ rpc, navigation: store });
+  const connection = { client: { platform: 'ios', capabilities: ['config.v1', 'navigation.version'] } };
+
+  const first = await bridge.dispatch('navigation.get', {}, connection);
+  const { version, ...list } = first;
+  assert.match(version, /^[0-9a-f]{16}$/);
+  assert.equal(Object.hasOwn(list, 'schemaVersion'), false);
+  assert.equal(Object.hasOwn(list, 'updatedAt'), false);
+  assert.deepEqual(list.sidebar.map((item: any) => item.id), ['plugins', 'schedules', 'insight']);
+  assert.deepEqual(list.settings.map((item: any) => item.id), ['account', 'models']);
+  assert.ok([...list.sidebar, ...list.views, ...list.settings].every((item: any) => !item.id.startsWith('dudu.')));
+  const schedules = list.sidebar.find((item: any) => item.id === 'schedules');
+  assert.equal(Object.hasOwn(schedules, 'order'), false);
+  assert.equal(Object.hasOwn(schedules, 'source'), false);
+  assert.deepEqual(schedules.icon, icon);
+
+  assert.deepEqual(await bridge.dispatch('navigation.get', { known: version }, connection), { unchanged: true, version });
+
+  // A legacy app still receives everything it has always decoded, including the entries and ordering supplied by 嘟嘟.
+  const legacy = await bridge.dispatch('navigation.get', {}, {});
+  assert.equal(legacy.schemaVersion, NAVIGATION_SCHEMA_VERSION);
+  assert.equal(typeof legacy.updatedAt, 'number');
+  assert.ok(legacy.sidebar.some((item: any) => item.id === 'dudu.board'));
+  const legacySchedules = legacy.sidebar.find((item: any) => item.id === 'schedules');
+  assert.equal(legacySchedules.order, 10);
+  assert.equal(legacySchedules.source, '@deepseek-ai/dsh-client-ui-schedule');
+});
+
+test('a phone that declared navigation.version is told the version of the list and is not sent the same list twice; any other phone is answered as before', async () => {
+  const rpc = { async call() { return {}; }, async open() { throw new Error('no streams'); } };
+  let clock = 9;
+  const store = await createNavigationStore({ now: () => clock });
+  await store.ingest(snapshot);
+  const bridge = createNativeBridge({ rpc, navigation: store });
+  const modern = { client: { platform: 'ios', capabilities: ['navigation.version'] } };
+
+  // A phone that declared nothing (App Store build 143) gets the list as it always was: no new field, and `known` changes nothing.
+  const plain = await bridge.dispatch('navigation.get', {}, {});
+  assert.deepEqual(plain, store.get());
+  assert.equal(Object.hasOwn(plain, 'version'), false);
+  assert.deepEqual(await bridge.dispatch('navigation.get', { known: 'whatever' }, { client: { platform: 'ios', capabilities: ['relay'] } }), store.get());
+
+  // The first answer is the whole list with its version; sent back as `known`, the answer is "unchanged" and nothing else.
+  const first = await bridge.dispatch('navigation.get', {}, modern);
+  assert.match(first.version, /^[0-9a-f]{16}$/);
+  const { version, ...list } = first;
+  assert.deepEqual(list, store.get());
+  assert.deepEqual(await bridge.dispatch('navigation.get', { known: version }, modern), { unchanged: true, version });
+
+  // A version the plugin does not have, or a value that is no version, gets the list again.
+  for (const known of ['0000000000000000', 7, null, ['x']]) assert.deepEqual(await bridge.dispatch('navigation.get', { known }, modern), first);
+
+  // What DSH reports changes the version, and so does the language (the titles).
+  clock = 10;
+  await store.ingest({ ...snapshot, sidebar: [...snapshot.sidebar, { id: 'extra', title: '新页面', order: 30 }] });
+  const changed = await bridge.dispatch('navigation.get', { known: version }, modern);
+  assert.notEqual(changed.version, version);
+  assert.equal(changed.unchanged, undefined);
+  assert.ok(changed.sidebar.some((item: { id: string }) => item.id === 'extra'));
+  const english = await withNativeLocale('en', () => bridge.dispatch('navigation.get', { known: changed.version }, modern));
+  assert.notEqual(english.version, changed.version);
+  assert.equal(english.unchanged, undefined);
 });
 
 test('DSH reports its navigation to the plugin, which keeps only a bounded, validated copy', async (t) => {

@@ -26,6 +26,9 @@ struct TranscriptRowView: View, Equatable {
                     .padding(.bottom, 4)
                     .accessibilityIdentifier("chat.timestamp.\(row.id)")
             }
+            if case let .user(user) = row, let handoff = user.handoff {
+                HandoffStrip(handoff: handoff)
+            }
             messageRow
         }
     }
@@ -151,6 +154,16 @@ struct MessagePendingIndicator: ViewModifier {
 
 // MARK: - Turn
 
+private extension Transaction {
+    /// Process disclosures resize the same List cell. Interpolating its height
+    /// can draw existing replies outside the cell while process rows come and go.
+    static var processDisclosure: Self {
+        var transaction = Self(animation: nil)
+        transaction.disablesAnimations = true
+        return transaction
+    }
+}
+
 private struct TurnRowView: View {
     let row: TurnRow
     let showsRunningStatus: Bool
@@ -175,7 +188,7 @@ private struct TurnRowView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     if let title = row.summaryTitle {
                         ProcessHeader(title: title, isOpen: bodyVisible, isEnabled: !row.staysOpen && row.hasFoldableProcess) {
-                            withAnimation(.easeOut(duration: 0.18)) { processOpen.toggle() }
+                            withTransaction(.processDisclosure) { processOpen.toggle() }
                         }
                     }
                     // Folding hides the thinking and tool groups only; the replies between them stay (DSH's default 「全部回复」).
@@ -183,7 +196,7 @@ private struct TurnRowView: View {
                 }
             }
             if let answer = row.answer {
-                MessageMarkdown(text: answer, allowsTextSelection: false, sourceSequence: row.answerSeq)
+                MessageMarkdown(text: row.videoMarkdown[row.answerID ?? ""] ?? answer, allowsTextSelection: false, sourceSequence: row.answerSeq)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .messageActions(text: answer, seq: row.answerSeq, seqs: lineSequences)
                     .accessibilityElement(children: .contain)
@@ -213,7 +226,6 @@ private struct TurnRowView: View {
                             live: group.isRunning ? row.live : nil,
                             startsOpen: row.isLastFragment && row.outcome != .running
                         )
-                        .transition(.opacity)
                     }
                 case let .reply(id, text):
                     let isLive = id.hasPrefix("live:")
@@ -223,7 +235,7 @@ private struct TurnRowView: View {
                     } else {
                         // Text the host says is finished is a message already, though it has not recorded it yet (that can be minutes late): Markdown, not the plain streaming text.
                         // Its read receipt waits for what was drawn, as for the streaming text.
-                        MessageMarkdown(text: text, allowsTextSelection: false, sourceSequence: row.messageSequences[id],
+                        MessageMarkdown(text: row.videoMarkdown[id] ?? text, allowsTextSelection: false, sourceSequence: row.messageSequences[id],
                                         waitsForSourceSequence: isLive)
                             .preference(key: RenderedLiveReplies.self, value: isLive ? [id: text] : [:])
                             .messageActions(text: text, seq: row.messageSequences[id])
@@ -304,7 +316,7 @@ private struct ProcessGroupView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Button {
-                withAnimation(.easeOut(duration: 0.18)) { isOpen = !open }
+                withTransaction(.processDisclosure) { isOpen = !open }
             } label: {
                 HStack(spacing: 6) {
                     ZStack {
@@ -341,7 +353,6 @@ private struct ProcessGroupView: View {
                     }
                 }
                 .padding(.leading, 2)
-                .transition(.opacity)
             }
         }
     }
@@ -350,12 +361,24 @@ private struct ProcessGroupView: View {
 private struct ThoughtRow: View {
     let thought: ProcessThought
     let isStreaming: Bool
+    @Environment(\.conversationAccess) private var access
     @State private var expanded = false
+    @State private var text: String?
+    @State private var page: ConversationTextPage?
+    @State private var requestedOffset: Int?
+    @State private var loading = false
+    @State private var failure: String?
+    @State private var retryRevision = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Button {
-                withAnimation(.easeOut(duration: 0.18)) { expanded.toggle() }
+                let wasExpanded = expanded
+                withTransaction(.processDisclosure) { expanded.toggle() }
+                if !wasExpanded, thought.hasMore, access?.connected == true {
+                    requestedOffset = 0
+                    retryRevision += 1
+                }
             } label: {
                 HStack(spacing: 6) {
                     DuduIcon(.think, size: 16, scalesStroke: true)
@@ -377,15 +400,70 @@ private struct ThoughtRow: View {
             .buttonStyle(.plain)
             .accessibilityIdentifier("chat.process.thought")
             if expanded {
-                Text(thought.text)
-                    .font(.system(size: 14))
-                    .lineSpacing(3)
-                    .foregroundStyle(DuduStyle.chatSecondary)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.leading, 22)
-                    .padding(.vertical, 2)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(text ?? thought.text)
+                        .font(.system(size: 14))
+                        .lineSpacing(3)
+                        .foregroundStyle(DuduStyle.chatSecondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.leading, 22)
+                        .padding(.vertical, 2)
+                    if loading {
+                        DuduLoadingRing(size: 16)
+                            .padding(.leading, 22)
+                    }
+                    if let offset = page?.nextOffset {
+                        Button {
+                            requestedOffset = offset
+                            retryRevision += 1
+                        } label: {
+                            Group {
+                                if loading {
+                                    DuduLoadingRing(size: 16, color: DuduStyle.chatTertiary)
+                                } else {
+                                    Text(L10n.text("加载更多"))
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(DuduStyle.chatTertiary)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(DuduRowButtonStyle())
+                        .disabled(loading)
+                    }
+                    if let failure {
+                        ConversationFailureView(message: failure) { retryRevision += 1 }
+                    }
+                }
             }
+        }
+        .task(id: retryRevision) {
+            guard expanded, let offset = requestedOffset else { return }
+            await load(offset: offset)
+        }
+    }
+
+    @MainActor private func load(offset: Int) async {
+        guard let access else { return }
+        var parameters: [String: JSONValue] = [:]
+        if let seq = thought.seq { parameters["seq"] = .number(seq) }
+        else if let liveId = thought.liveId { parameters["liveId"] = .string(liveId) }
+        else { return }
+        loading = true
+        failure = nil
+        defer { loading = false }
+        do {
+            if offset > 0 { parameters["offset"] = .number(Double(offset)) }
+            let result: ConversationTextPage = try await access.read("session.thinking", parameters)
+            try Task.checkCancellation()
+            text = offset == 0 ? result.text : (text ?? "") + result.text
+            page = result
+            requestedOffset = nil
+        } catch is CancellationError {
+        } catch {
+            failure = error.localizedDescription
         }
     }
 }

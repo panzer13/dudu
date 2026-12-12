@@ -39,16 +39,21 @@ struct ComposerAttachmentSheet: View {
 
         /// Content height of the root page; the sheet adds the bottom safe area itself. `primaryRows` is the card between the
         /// tiles and the commands (goal and plan); a page without one goes from the tiles straight to the commands.
-        static func height(commandRows: Int, primaryRows: Int = 2) -> CGFloat {
+        static func height(commandRows: Int, primaryRows: Int = 2, relayHint: Bool = false) -> CGFloat {
             let primary = primaryRows > 0 ? tileGap + CGFloat(primaryRows) * rowHeight : 0
             let content = titleBlock + tileSize + primary + sectionGap
                 + sectionHeader + CGFloat(commandRows) * rowHeight + bottomInset
-            return min(content, maximumHeight)
+            return min(content + (relayHint ? 28 : 0), maximumHeight)
         }
     }
 
     static let background = Color(white: 244.0 / 255)
     static let card = Color(white: 252.0 / 255)
+
+    static func primaryRowCount(isAssistant: Bool, supportsPlanMode: Bool) -> Int {
+        if isAssistant { return 0 }
+        return supportsPlanMode ? 2 : 1
+    }
 
     @ObservedObject var store: DuduStore
     let canAddPhotos: Bool
@@ -205,6 +210,15 @@ struct ComposerAttachmentSheet: View {
         case .root:
             VStack(alignment: .leading, spacing: 0) {
                 tileRow
+                if store.isTextOnly {
+                    HStack(spacing: 6) {
+                        RelayLimitBadge()
+                        Text(store.allowsImages ? L10n.text("Relay 连接无法传输视频和文件") : L10n.text("Relay 连接无法传输图片、视频等文件"))
+                            .font(.system(size: 13))
+                            .foregroundStyle(DuduStyle.chatSecondary)
+                    }
+                    .padding(.top, 8)
+                }
                 // 嘟嘟's own conversation has no goal or plan, so its sheet goes from the tiles straight to the commands.
                 if !store.isAssistantConversation {
                     goalAndPlanCard.padding(.top, Layout.tileGap)
@@ -232,15 +246,20 @@ struct ComposerAttachmentSheet: View {
                 }
             }
         case .efforts:
-            choiceList(
-                store.currentEfforts.map { ($0.id, $0.name) },
-                selected: store.effectiveEffort,
-                pending: store.pendingSessionConfiguration?.reasoningEffort,
-                empty: L10n.text("当前模型未提供推理等级"),
-                identifierPrefix: "composer.effort."
-            ) { id in
-                DuduLog.record("effort.select")
-                configure(reasoningEffort: id)
+            VStack(spacing: 16) {
+                if let speed = store.currentCodexSpeed { speedPicker(speed) }
+                if !store.currentEfforts.isEmpty || store.currentCodexSpeed == nil {
+                    choiceList(
+                        store.currentEfforts.map { ($0.id, $0.name) },
+                        selected: store.effectiveEffort,
+                        pending: store.pendingSessionConfiguration?.reasoningEffort,
+                        empty: L10n.text("当前模型未提供推理等级"),
+                        identifierPrefix: "composer.effort."
+                    ) { id in
+                        DuduLog.record("effort.select")
+                        configure(reasoningEffort: id)
+                    }
+                }
             }
         case .permissions:
             choiceList(
@@ -296,12 +315,14 @@ struct ComposerAttachmentSheet: View {
                 icon: .goal, title: L10n.text("目标"),
                 showsChevron: false, identifier: "composer.goal", isEnabled: true
             ) { onGoal() }
-            separator
-            commandRow(
-                icon: .plan, title: store.planMode ? L10n.text("退出计划模式") : L10n.text("计划"),
-                showsChevron: false, isSelected: store.planMode,
-                identifier: "composer.plan", isEnabled: !store.isChangingPlanMode
-            ) { onPlan() }
+            if store.supportsPlanMode {
+                separator
+                commandRow(
+                    icon: .plan, title: store.planMode ? L10n.text("退出计划模式") : L10n.text("计划"),
+                    showsChevron: false, isSelected: store.planMode,
+                    identifier: "composer.plan", isEnabled: !store.isChangingPlanMode
+                ) { onPlan() }
+            }
         }
         .background(Self.card, in: RoundedRectangle(cornerRadius: Layout.cardRadius, style: .continuous))
     }
@@ -324,11 +345,11 @@ struct ComposerAttachmentSheet: View {
                 value: store.currentModelName,
                 identifier: "composer.menu.model", isEnabled: !store.models.isEmpty
             ) { page = .models }
-            if !store.currentEfforts.isEmpty {
+            if !store.currentEfforts.isEmpty || store.currentCodexSpeed != nil {
                 separator
                 commandRow(
                     icon: .think, title: L10n.text("推理等级"),
-                    value: store.effortName,
+                    value: store.effortName, speedTier: store.currentCodexSpeed?.tier,
                     identifier: "composer.menu.effort", isEnabled: true
                 ) { page = .efforts }
             }
@@ -369,6 +390,7 @@ struct ComposerAttachmentSheet: View {
         icon: DuduGlyph,
         title: String,
         value: String? = nil,
+        speedTier: String? = nil,
         showsChevron: Bool = true,
         isSelected: Bool = false,
         identifier: String,
@@ -392,6 +414,9 @@ struct ComposerAttachmentSheet: View {
                         .truncationMode(.tail)
                         .frame(maxWidth: 130, alignment: .trailing)
                 }
+                if let speedTier, speedTier != "standard" {
+                    speedBolt(speedTier, height: 13).padding(.leading, 3)
+                }
                 if isSelected {
                     DuduIcon(.check, size: 20)
                         .padding(.leading, 6)
@@ -410,10 +435,55 @@ struct ComposerAttachmentSheet: View {
         .disabled(!isEnabled)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(title)
-        .accessibilityValue(value ?? "")
+        .accessibilityValue([value, speedTier.flatMap { $0 == "standard" ? nil : speedName($0) }].compactMap { $0 }.joined(separator: ", "))
         .accessibilityAddTraits(.isButton)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityIdentifier(identifier)
+    }
+
+    private func speedName(_ tier: String) -> String {
+        switch tier {
+        case "priority": "Fast"
+        case "ultrafast": "Ultrafast"
+        default: "Standard"
+        }
+    }
+
+    private func speedBolt(_ tier: String, height: CGFloat) -> some View {
+        Image("Speed-\(tier)").renderingMode(.template).resizable()
+            .frame(width: tier == "ultrafast" ? height * 1.25 : height, height: height)
+            .foregroundStyle(Color(red: 103/255, green: 105/255, blue: 116/255))
+            .accessibilityHidden(true)
+    }
+
+    private func speedPicker(_ speed: CodexSpeed) -> some View {
+        HStack(spacing: 0) {
+            ForEach(["standard"] + speed.tiers, id: \.self) { tier in
+                let selected = tier == speed.tier
+                Button {
+                    guard !selected else { return }
+                    configurationError = nil
+                    Task {
+                        await store.configure(speedTier: tier, onFailure: { configurationError = $0 })
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        if tier != "standard" { speedBolt(tier, height: 14) }
+                        Text(verbatim: speedName(tier))
+                            .font(.system(size: 14, weight: selected ? .medium : .regular))
+                    }
+                    .foregroundStyle(DuduStyle.ink)
+                    .frame(maxWidth: .infinity, minHeight: 42)
+                    .background(selected ? Self.card : .clear, in: RoundedRectangle(cornerRadius: 11))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(ComposerSheetPressStyle())
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .padding(3)
+        .background(Color(red: 233/255, green: 233/255, blue: 235/255), in: RoundedRectangle(cornerRadius: 14))
+        .disabled(store.pendingSessionConfiguration != nil)
     }
 
     // MARK: Choice pages
@@ -519,6 +589,23 @@ struct ComposerAttachmentSheet: View {
 
     private func selectedName(_ choices: [(id: String, name: String)], _ id: String?) -> String? {
         choices.first { $0.id == id }?.name
+    }
+}
+
+/// The mark before the line that says a Relay connection takes no picture, video or file: an amber circle with the forbidden slash, because it is a limit and not an error (owner, 2026-12-10: the fifth of the drawn proposals,
+/// `.local/designs/relay-add-hint-2026-12-10/`). Drawn in code, as the toast draws its own badges. 15 pt, the slash 10 x 1.6 pt at 45°.
+private struct RelayLimitBadge: View {
+    var body: some View {
+        Circle()
+            .fill(DuduStyle.chatWarning)
+            .frame(width: 15, height: 15)
+            .overlay {
+                Capsule()
+                    .fill(Color.white)
+                    .frame(width: 10, height: 1.6)
+                    .rotationEffect(.degrees(45))
+            }
+            .accessibilityHidden(true)
     }
 }
 

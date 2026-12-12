@@ -155,37 +155,48 @@ private struct DeliveredFileRow: View {
     let preview: TurnFilePreview
     @Environment(\.conversationAccess) private var access
 
-    var body: some View {
-        Button {
-            if let access { preview.open(file, access: access) }
-        } label: {
-            HStack(spacing: 12) {
-                if preview.loadingID == file.id {
-                    DuduLoadingRing(size: 16).frame(width: 22)
-                } else {
-                    DuduIcon(.file, size: 22).accessibilityHidden(true)
-                }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(DuduStyle.chatInk)
-                        .lineLimit(2)
-                        .truncationMode(.middle)
-                    if let description = file.description, !description.isEmpty {
-                        Text(description).font(.caption).lineLimit(2)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                FileDisclosure()
+    private var rowLabel: some View {
+        HStack(spacing: 12) {
+            if preview.loadingID == file.id {
+                DuduLoadingRing(size: 16).frame(width: 22)
+            } else {
+                DuduIcon(.file, size: 22).accessibilityHidden(true)
             }
-            .multilineTextAlignment(.leading)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
-            .frame(minHeight: 52)
-            .contentShape(Rectangle())
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(DuduStyle.chatInk)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+                if let description = file.description, !description.isEmpty {
+                    Text(description).font(.caption).lineLimit(2)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            FileDisclosure()
         }
-        .buttonStyle(.plain)
-        .disabled(preview.loadingID != nil || access?.connected != true)
+        .multilineTextAlignment(.leading)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(minHeight: 52)
+        .contentShape(Rectangle())
+    }
+
+    var body: some View {
+        Group {
+            if access?.isTextOnly == true {
+                // Through Relay a file is not brought from the computer (`session.file`): the row stays in the list and does nothing. What needs no request, its 复制路径, stays.
+                rowLabel
+            } else {
+                Button {
+                    if let access { preview.open(file, access: access) }
+                } label: {
+                    rowLabel
+                }
+                .buttonStyle(.plain)
+                .disabled(preview.loadingID != nil || access?.connected != true)
+            }
+        }
         .accessibilityIdentifier("chat.file.\(file.id)")
         .contextMenu {
             Button(L10n.text("复制路径")) { UIPasteboard.general.string = file.path }
@@ -213,7 +224,7 @@ private struct DeliveredFilesBrowser: View {
             }
             .listStyle(.plain)
             .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: L10n.text("搜索文件"))
-            .searchPresentationToolbarBehavior(.avoidHidingContent)
+            .modifier(AvoidHidingSearchContent())
             .navigationTitle(L10n.plural("全部 \(files.count) 个文件"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { FileBrowserClose() }
@@ -283,7 +294,7 @@ private struct ChangedFilesBrowser: View {
             }
             .listStyle(.plain)
             .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: L10n.text("搜索文件"))
-            .searchPresentationToolbarBehavior(.avoidHidingContent)
+            .modifier(AvoidHidingSearchContent())
             .overlay {
                 if changes == nil && failure == nil { DuduLoadingRing() }
             }
@@ -358,7 +369,7 @@ private struct FileBrowserClose: ToolbarContent {
     private var retryAction: (() -> Void)?
 
     func open(_ file: DeliveredFile, access: ConversationAccess) {
-        guard access.connected, loadingID == nil else { return }
+        guard access.connected, !access.isTextOnly, loadingID == nil else { return }
         let id = UUID()
         requestID = id
         loadingID = file.id

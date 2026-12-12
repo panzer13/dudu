@@ -40,7 +40,15 @@ private data class SidebarInventory(val sessions: List<JSONObject>, val workspac
 /** `search` opens the drawer's search over it (the iPhone's `ConversationSearchView`), with the conversations listed here for the titles it matches at once. */
 @Composable
 fun DuduSidebar(state: UiState, model: DuduViewModel, opened: Boolean, search: (List<JSONObject>) -> Unit = {}, close: () -> Unit) {
-    var inventory by remember(state.computerId) { mutableStateOf(SidebarInventory(emptyList(), emptyList())) }
+    val inventory = remember(state.sidebarData) {
+        val active = state.sidebarData.optJSONObject("active")
+        val sessions = active?.rows("sessions").orEmpty()
+        val ids = sessions.mapTo(mutableSetOf()) { it.optString("id") }
+        val archive = if (active?.has("archived") == true)
+            state.sidebarData.optJSONObject("archive")?.rows("sessions").orEmpty().filter { it.optString("id") !in ids }
+        else emptyList()
+        SidebarInventory(sessions + archive, state.sidebarData.rows("workspaces"))
+    }
     var viewOptionsOpen by remember(opened) { mutableStateOf(false) }
     var archivedChoice by remember(state.computerId) { mutableStateOf<JSONObject?>(null) }
     var renaming by remember(state.computerId) { mutableStateOf<JSONObject?>(null) }
@@ -54,15 +62,15 @@ fun DuduSidebar(state: UiState, model: DuduViewModel, opened: Boolean, search: (
     val collapsed = remember(state.preferences) {
         state.preferences.optJSONArray("sidebar.collapsed")?.strings()?.toSet().orEmpty()
     }
-    LaunchedEffect(opened, state.computerId, state.connected, reload) {
+    LaunchedEffect(opened, state.computerId, state.connected, reload, options.archive, state.archiveRevision) {
         if (!opened || !state.connected) return@LaunchedEffect
         var quiet = inventory.sessions.isNotEmpty() || inventory.workspaces.isNotEmpty()
+        var checkArchive = options.archive != SidebarArchiveFilter.Hide
         do {
             if (!quiet) { loading = true; loadProblem = null }
             try {
-                val sessions = (model.value("session.list") as JSONArray).objects()
-                val workspaces = (model.value("workspace.list") as JSONArray).objects()
-                inventory = SidebarInventory(sessions, workspaces)
+                model.refreshSidebar(includeArchive = checkArchive)
+                checkArchive = false
                 loadProblem = null
             } catch (error: Exception) {
                 if (error is kotlinx.coroutines.CancellationException) throw error
@@ -70,7 +78,7 @@ fun DuduSidebar(state: UiState, model: DuduViewModel, opened: Boolean, search: (
                 loadProblem = (error as? ApiFailure)?.code ?: "CONNECTION_FAILED"
             } finally { loading = false }
             quiet = true
-            delay(5000)
+            delay(if (model.state.value.supportsListUpdates) 30_000L else 5_000L)
         } while (true)
     }
     // A change of a conversation (rename, pin, archive) runs on the computer, and the list is read again; a failure is said in a toast, as the iPhone's `store.error`.
@@ -139,7 +147,7 @@ fun DuduSidebar(state: UiState, model: DuduViewModel, opened: Boolean, search: (
         }
         LazyColumn(Modifier.weight(1f).padding(top = 12.dp)) {
             items(destinations, key = { "nav:${it.optString("id")}" }) { item ->
-                SidebarDestination(item, sidebarItemSelected(item, page, conversationOpen)) { close(); model.navigateItem(item) }
+                SidebarDestination(item, sidebarItemSelected(item, page, conversationOpen)) { model.navigateItem(item, onOpen = close) }
             }
             if (hint != null) item("nav-hint") {
                 Text(hint, Modifier.fillMaxWidth().padding(horizontal = 26.dp, vertical = 6.dp).testTag("sidebar-navigation-hint"),
@@ -240,7 +248,6 @@ fun DuduSidebar(state: UiState, model: DuduViewModel, opened: Boolean, search: (
                 Glyph(R.drawable.ic_chevron_down, size = 12, tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Spacer(Modifier.width(8.dp))
-            // DSH's own settings (owner, 2026-11-21); 嘟嘟's are the bottom bar's 设置.
             val dshSettings = Route("navigation", w("DSH 设置"), "settings")
             IconButton(onClick = { route(dshSettings) }, modifier = Modifier.testTag("nav-settings")) {
                 Glyph(R.drawable.ic_settings, w("设置"), 22)
@@ -256,9 +263,7 @@ fun DuduSidebar(state: UiState, model: DuduViewModel, opened: Boolean, search: (
             } },
             confirmButton = { TextButton(onClick = { actions.run {
                 model.value("session.unarchive", json("id" to session.getString("id")))
-                inventory = inventory.copy(sessions = inventory.sessions.map {
-                    if (it.optString("id") == session.getString("id")) it.copyJson().put("archived", false) else it
-                })
+                reload++
                 archivedChoice = null
             } }, enabled = !actions.busy) { Text(w("取消归档")) } },
             dismissButton = { TextButton(onClick = { archivedChoice = null }, enabled = !actions.busy) { Text(w("取消")) } })

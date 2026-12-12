@@ -11,6 +11,10 @@ final class TopToast: ObservableObject {
     private var window: UIWindow?
     private var shownAt = Date.distantPast
 
+    func showWebPageUnavailable() {
+        show(DuduToastMessage(text: L10n.text("Relay 模式下无法打开此页面"), kind: .error, duration: .seconds(5), showsClose: false))
+    }
+
     func showConnectionFailure(_ text: String) {
         show(DuduToastMessage(text: text, kind: .error, duration: .seconds(1), showsClose: false))
     }

@@ -65,7 +65,15 @@ jobs:
         run: cp LICENSE README.md host/dudu-plugin/
 
       - name: Package the plugin
-        run: npm run package:desktop
+        env:
+          GOTOOLCHAIN: go1.26.1
+          DUDU_RELAY_RELEASE_SEED: ${{ github.ref_type == 'tag' && secrets.DUDU_RELAY_RELEASE_SEED || '' }}
+          DUDU_RELAY_REQUIRE_ENROLLMENT: '1'
+        run: |
+          if [ "$GITHUB_REF_TYPE" != tag ]; then
+            export DUDU_RELAY_RELEASE_SEED="$(openssl rand -hex 32)"
+          fi
+          node scripts/package-desktop.mjs
 
       - name: Check what npm would publish
         env:

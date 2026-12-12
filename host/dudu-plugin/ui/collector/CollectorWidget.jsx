@@ -198,7 +198,7 @@ export function CollectorWidget({ request, openIssue }) {
         ) : (
           <div
             className="mx-3 mt-1 flex min-h-0 flex-1 flex-col overflow-y-auto pb-2"
-            onScroll={(event) => { const element = event.currentTarget; if (more && element.scrollHeight - element.scrollTop - element.clientHeight < NEAR_END) wantMore(); }}
+            onScroll={(event) => { const element = event.currentTarget; if (more && !records.fetching && element.scrollHeight - element.scrollTop - element.clientHeight < NEAR_END) wantMore(); }}
           >
             {items.map((record) => (
               <RecordMenu key={record.id} record={record} tab={tab} request={request} actions={actions} selected={selected.has(record.id)}

@@ -1000,3 +1000,29 @@ Lucide `ListTodo`。复用原有导航图标的尺寸、颜色、线宽和圆角
 ## 2026-12-03 新建事项的放弃确认
 
 主人在本次设计审核中确定的中文是「放弃创建」「内容将被清空」「继续」「放弃」，均无末尾标点。Desktop、iOS 和安卓使用同一套文案。英文对应 Discard draft / This draft will be cleared / Continue / Discard。选择放弃清空草稿，下一次从同一入口打开显示空白表单。同时补齐会话搜索、置顶、颜色、状态配置、回答问题和会话菜单的英文翻译。
+
+## 2026-12-09 更换智能体与上下文交接（主人审过设计图 `.local/designs/session-handoff-2026-12-08/`；切换照搬 T3 Code，`.local/designs/agent-switch-t3-2026-12-09/flow.md`）
+
+| 位置 | 中文 | English | 来源 |
+| --- | --- | --- | --- |
+| 右键「智能体」 | 不变：原来的图标和「智能体」；分配后仍可点，子菜单是智能体 · 模型 · 推理等级三列，没有「无智能体」 | 不变 | 「搜索模型」「推理等级」是新建事项里已有的字（`newIssue2.searchModels`、`pet.effort`）。 |
+| 选好另一个智能体之后、下一句话发出之前（只在桌面，紧跟在最后一条消息后面，照 T3 Code 的待交接行） | **待交接**，后面是原模型 → 新模型 | **Context handoff pending** | 主人的话（2026-12-09：「嘟嘟也区分待交接已交接」）；英文照 T3 Code。发出下一句话后这一行消失，变成下面那一行。 |
+| 带着交接的那句话上方（只在桌面，照 T3 Code 的交接行） | **已交接**，后面是原模型 → 新模型 | **Context handoff** | 主人的话（同上）；之前草稿里的「上下文交接」「上下文交接中」不再用。手机：主人 2026-12-09 选了方案 C，只显示「已交接」，见下一行；手机没有「待交接」。 |
+| 手机（iPhone / 安卓）：带着交接的那句话上方，一行，只写两个智能体（Claude → ChatGPT），不能点 | **已交接**；读屏：**已交接，从 {0} 到 {1}** | **Context handoff**；**Context handoff, from {0} to {1}** | 主人的话「已交接」；方案 C（`.local/designs/phone-handoff-strip-2026-12-09/`，主人：「C 最合适…不需要什么点击再看详情」）；英文是我写的。智能体名由插件给（`conversation.handoff`），不翻译。 |
+
+## 2026-12-09 Relay（手机控制里的一张卡片；主人给的原文，设计图 `.local/designs/relay-desktop-2026-12-09/`，手机上没有新增文字）
+
+电脑上的词都是主人定的原文（2026-12-09：那一句话、「就叫 Relay」、正在连接… / 已连接），英文是我写的（主人只审中文）。手机（iPhone、安卓）只多「Relay」这个名字，其余沿用已有的「已连接 · {地址}」「使用中」，没有新增的字。地址在任何界面里都不显示。
+
+| 位置 | 中文 | English | 来源 |
+| --- | --- | --- | --- |
+| 手机控制里的卡片名、二维码弹窗里的行名 | **Relay** | **Relay** | 主人：「名字就叫 Relay」。 |
+| 卡片名下面单独一行（句末没有句号） | **免费中继服务器，让手机可以随时连接到这台电脑的 Dudu** | **A free relay server that lets the phone connect to Dudu on this computer at any time** | 主人的原文去掉后半句（2026-12-10 审定，`.local/designs/relay-desktop-confirm-2026-12-10/boards/board-v4.png`，`shell.relayIntro`）。 |
+| 开启确认窗标题 | **确认开启** | **Turn on Relay?** | 2026-12-10 主人定稿（由「确认」改为「确认开启」，`shell.relayConfirmTitle`）。 |
+| 开启确认窗正文（一行，窗宽 472 px） | **数据将经过 Dudu 的中继服务器，只支持文字，不支持图片和视频** | **Data goes via Dudu’s relay server. Text only, no images or videos** | 2026-12-10 主人审定（`shell.relayConfirmBody`）；英文为实现方拟定。 |
+| 开启确认窗按钮 | **取消** / **开启** | **Cancel** / **Turn on** | 「取消」沿用 `shell.cancel`；「开启」2026-12-10 主人审定（`shell.relayTurnOn`）。 |
+| 手机控制：移除手动连接地址确认窗标题 | **确认删除** | **Confirm deletion** | 2026-12-10 主人定稿（`.local/designs/public-address-delete-2026-12-10/boards/board-v1.png` 方案 B，`shell.removeRouteTitle`）。 |
+| 手机控制：移除手动连接地址确认窗正文 | **将移除 {address}** | **Remove {address}** | 2026-12-10 随方案 B 审定（`shell.removeRouteBody`）；按钮复用 `shell.cancel` 与 `settings.confirmDelete.delete`（「取消」/「删除」）。 |
+| 卡片名这一行的右边、开关旁（开启后；关闭时不显示） | **正在连接…**（转圈）/ **已连接**（绿点） | **Connecting…** / **Connected** | 主人的话（`shell.relayConnecting`、`shell.relayConnected`）；没有「连接失败」，连不上就一直重试，间隔最长 60 秒，一直是「正在连接…」。 |
+| 二维码弹窗里 Relay 那一行的值 | **已启用** | **Enabled** | 已有的字（`shell.groupOn`）；不写地址。 |
+| 连接指南最后一句 | 手机和电脑在同一个网络时，用内网地址配对；不在同一个网络，请先在「连接地址」里添加公网地址，**或开启 Relay**。 | When the phone and the computer are on the same network, pair over the LAN address; otherwise add a public address under “Connection addresses” first, **or turn on Relay**. | 只在句末加了「或开启 Relay」；这一句的前半是 2026-11-27 审过的。 |

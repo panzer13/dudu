@@ -198,6 +198,30 @@
           "after": "181da7e80245ec9f753198e30256fbe8f7e3268271ba109cae6572496e85f6b1"
         }
       }
+    },
+    {
+      "file": "patches/stream-json-stop-settlement.patch",
+      "purpose": "Wait for the native turn or process to finish after an acknowledged stream-JSON interrupt.",
+      "files": {
+        "dist/shared/stream-json/session.js": {
+          "before": "ce84d1e7d24fa74d20332000a9aef403270f7521235a939fc3caed45e3014512",
+          "after": "4e6879926eb70418f7b0e1b0c0949399b71819cb558adef4f7ddcd9c4034539f"
+        },
+        "dist/contracts/session.d.ts": {
+          "before": "8e1948b8b59675492f78851102818a3d5d2689d16b095e2ff49ec961cc8dcba3",
+          "after": "562a2d3c6e2fff462cf43c95ad9a55f1f3434095a20adc66eddb09c0c6a94f7f"
+        }
+      }
+    },
+    {
+      "file": "patches/codex-history.patch",
+      "purpose": "Codex history injection (thread/inject_items) for T3 Code-style context handoffs.",
+      "files": {
+        "dist/runtimes/codex/session.js": {
+          "before": "8de4f17ba792738e49787de43753bf47c485caf408062ef9eb725e7a1356dfaa",
+          "after": "63f8ccc64f772153b3682a24f1deac117820ffdb2a3832f7d20dba009fb72744"
+        }
+      }
     }
   ]
 }

@@ -21,10 +21,26 @@ final class DuduStore: ObservableObject {
                 resetForegroundFailureNotice()
                 loadedConversationTarget = nil
                 submissionComputerChanged()
+                // What one computer's connection said (`isTextOnly`) is not another's, and a computer that is forgotten leaves nothing behind.
+                isTextOnly = false
+                relayImages = false
+                configStatuses = nil
+                configCache.invalidate()
             }
         }
     }
-    @Published var sessions: [SessionSummary] = []
+    @Published var sessions: [SessionSummary] = [] { didSet { sessionEdits &+= 1 } }
+    /// The version the computer gave the list of sessions this phone holds (`sessions.version`), and the count of changes of `sessions` it was read at: a list the phone changed itself since (a rename, a
+    /// pin) is read whole. The list is about 225 KB on a computer with a thousand sessions, and the sidebar asks for it every 5 seconds while it is open.
+    private var sessionEdits = 0
+    private var sessionsVersion: String?
+    private var sessionsVersionEdits = -1
+    /// The version the computer gave the archived conversations when they were last read (`sessions.archived`): nil when they were never read, or changed here since.
+    private var archivedSessionsVersion: String?
+    private var archivedLoadTask: Task<Void, Never>?
+    private var archivedLoadID: UUID?
+    @Published private(set) var inboxPages: [String: CollectorPage] = [:]
+    @Published private(set) var archiveRevision = 0
     /// Who set the open session last (`select`: a row of a list, `detail`: what the computer answered, `cache`: what the app kept). The chat draws a turn as running or done by the status the session carries, so
     /// every change of it is written down with its source (owner, 2026-11-24: the phone said 已完成 while the desktop still ran the turn).
     private var sessionSource = "other"
@@ -61,6 +77,11 @@ final class DuduStore: ObservableObject {
     var deliveryFallbackSeconds: Double = 120
     /// Empty local arrays do not establish that the computer's conversation is empty.
     @Published private var loadedConversationTarget: DraftTarget?
+    @Published private var requiredPreview: BoardMessagePosition?
+    var isAwaitingPreview: Bool {
+        guard let requiredPreview, requiredPreview.sessionID == selectedSession?.id else { return false }
+        return !requiredPreview.isCovered(by: transcript)
+    }
     private var selectedDraftTarget: DraftTarget? {
         guard let computer = activeComputer?.id, let session = selectedSession?.id else { return nil }
         return DraftTarget(computerID: computer, sessionID: session)
@@ -100,6 +121,7 @@ final class DuduStore: ObservableObject {
     @Published var presets: [Choice] = []
     @Published var selectedModelId: String?
     @Published var selectedEffort: String?
+    @Published private(set) var codexSpeed: CodexSpeed?
     @Published var selectedPermissionId: String?
     @Published var selectedPresetId: String?
     @Published private(set) var pendingSessionConfiguration: SessionConfiguration?
@@ -107,6 +129,8 @@ final class DuduStore: ObservableObject {
     @Published private(set) var isChoosingWorkspace = false
     /// What DSH shows in its sidebar, conversation tabs and settings (see `Navigation.swift`).
     @Published private(set) var navigation = NavigationCatalog.empty
+    /// The list in `navigation` as the computer sent it. It is kept with the conversation cache, so that the sidebar has DSH's entries as soon as the App starts, whether or not there is a network yet.
+    private var navigationAnswer: JSONValue?
     @Published private(set) var navigationAvailability = NavigationAvailability.unknown
     @Published var context: [LibraryEntry] = []
     @Published var trace: [LibraryEntry] = []
@@ -119,6 +143,10 @@ final class DuduStore: ObservableObject {
             resumeSendConnectionWaiters()
         }
     }
+    /// The legacy Relay flag restricts videos, files, DSH pages and, unless negotiated, pictures.
+    @Published private(set) var isTextOnly = false
+    @Published private(set) var relayImages = false
+    var allowsImages: Bool { !isTextOnly || relayImages }
     @Published var isLoading = false
     @Published private(set) var isLoadingSessions = false
     @Published private(set) var sessionsError: String?
@@ -192,7 +220,7 @@ final class DuduStore: ObservableObject {
     private var submittedDrafts: [(id: UUID, target: DraftTarget, recovery: MessageDraftRecovery, requestID: String?)] = []
     var connectionRevision: Int { generation }
     var canReadConversation: Bool {
-        status == .connected && currentWatchID != nil && !isLoadingSession
+        status == .connected && currentWatchID != nil && !isLoadingSession && !isAwaitingPreview
     }
 
     private let repository: any DuduComputerStorage
@@ -234,9 +262,17 @@ final class DuduStore: ObservableObject {
     let watchedSessionActivity = PassthroughSubject<WatchedSessionActivity, Never>()
     /// The computer says what the board shows has changed (a turn ended, something was read, an issue changed): read it again now. Once one has come, the computer is
     /// known to say so, and the board's own timer only has to be a safety net (`DuduRootView`).
-    let boardChanges = PassthroughSubject<Void, Never>()
+    let boardChanges = PassthroughSubject<JSONValue?, Never>()
+    let inboxChanges = PassthroughSubject<JSONValue, Never>()
     private var boardPushGeneration = -1
-    var boardPushSeen: Bool { boardPushGeneration == generation }
+    @Published private(set) var supportsListUpdates = false
+    private(set) var supportsBoardSync = false
+    private(set) var supportsNativeConfig = false
+    @Published private(set) var configStatuses: [IssueWorkflowStatus]?
+    private let configCache = NativeConfigCache()
+    private var supportsConversationSync = false
+    private var conversationIsOpen = true
+    var boardPushSeen: Bool { supportsBoardSync || supportsListUpdates || boardPushGeneration == generation }
     private var readPositionSessionID: String?
     private var lastAcknowledgedRead: (target: DraftTarget, position: SessionReadPosition)?
     private var readVisitID = UUID()
@@ -250,6 +286,8 @@ final class DuduStore: ObservableObject {
     private var sessionsLoadTask: Task<Void, Never>?
     private var catalogLoadID: UUID?
     private var catalogLoadTask: Task<Void, Never>?
+    /// The version of the catalog this phone holds (`catalog.version`): asked back, so that an unchanged catalog is not sent again (2026-12-11).
+    private var catalogVersion: String?
 
     convenience init() {
         self.init(
@@ -318,6 +356,8 @@ final class DuduStore: ObservableObject {
             apply(library)
             guard status != .connected else {
                 isRestoring = false
+                configCache.invalidate()
+                Task { await refreshStatuses() }
                 return
             }
             guard let computer = activeComputer
@@ -380,11 +420,7 @@ final class DuduStore: ObservableObject {
             throw CancellationError()
         }
 
-        let edited = computers.first { $0.computerId == scanned.computerId && $0.addressesEdited == true }
-            .flatMap { try? ConnectionEndpoint.saved($0) }
-        let endpoint = edited.flatMap {
-            $0.token == scanned.token && $0.probeId == scanned.probeId ? $0 : nil
-        } ?? scanned
+        let endpoint = scanned
         let previous = activeComputer
         let currentGeneration = nextGeneration()
         resetForegroundFailureNotice()
@@ -414,6 +450,17 @@ final class DuduStore: ObservableObject {
             apply(library)
             await restoreConversation(for: activeComputer, generation: currentGeneration)
             guard currentGeneration == generation else { throw DuduFailure.switchedComputer }
+            isTextOnly = resolved.textOnly
+            relayImages = resolved.relayImages
+            let listUpdates = await client.supportsListUpdates()
+            let boardSync = await client.supportsBoardSync()
+            let nativeConfig = await client.supportsNativeConfig()
+            let conversationSync = await client.supportsConversationSync()
+            guard currentGeneration == generation else { throw DuduFailure.switchedComputer }
+            supportsListUpdates = listUpdates
+            supportsBoardSync = boardSync
+            useNativeConfig(nativeConfig)
+            supportsConversationSync = conversationSync
             status = .connected
             connectionFailure = nil
             error = nil
@@ -517,8 +564,15 @@ final class DuduStore: ObservableObject {
             await removeConversationCache(for: computer.id)
             do { try await FileBoardStorage.shared.remove(for: computer.id) }
             catch { DuduLog.networkFailure("board.cache.remove.fail", error: error) }
+            do {
+                let vault = KeychainVault()
+                try await vault.remove(BoardWakeRecord.key(for: computer.id, app: true))
+                try await vault.remove(BoardWakeRecord.key(for: computer.id))
+            } catch { DuduLog.networkFailure("board.wake.remove.fail", error: error) }
             BoardFilterStore().remove(for: computer.id)
             BoardDisplayStore().remove(for: computer.id)
+            do { try await configCache.remove(computer: computer.id) }
+            catch { DuduLog.networkFailure("config.cache.remove.fail", error: error) }
             await conversationImages.remove(for: computer.id)
             do { try await VideoPreviewStorage.shared.remove(for: computer.id) }
             catch { DuduLog.networkFailure("conversation.video.remove.fail", error: error) }
@@ -557,8 +611,8 @@ final class DuduStore: ObservableObject {
 
     /// Reuse the plugin's computer-scoped identity so cached history opens before any network
     /// request. Only an unknown assistant needs resolution; the ordinary watch refreshes history.
-    func assistantSession() async -> SessionSummary? {
-        guard status == .connected, !isOpeningAssistant else { return nil }
+    func assistantSession(position: BoardMessagePosition? = nil) async -> SessionSummary? {
+        guard !isOpeningAssistant else { return nil }
         if let computerID = conversationComputerID, computerID == activeComputer?.id {
             let isAssistant: (SessionSummary) -> Bool = {
                 $0.isAssistant == true && $0.id != self.unavailableSessionID
@@ -570,6 +624,11 @@ final class DuduStore: ObservableObject {
                 return cached
             }
         }
+        if let position, let time = position.entries.compactMap(\.time).max() {
+            return SessionSummary(id: position.sessionID, title: L10n.text("嘟嘟"),
+                                  updatedAt: time, status: "idle", isAssistant: true)
+        }
+        guard status == .connected else { return nil }
         let currentGeneration = generation
         let currentSelection = sessionSelectionGeneration
         isOpeningAssistant = true
@@ -718,7 +777,7 @@ final class DuduStore: ObservableObject {
         }
     }
 
-    func selectSession(_ session: SessionSummary, onPrepared: () -> Void = {}) async {
+    func selectSession(_ session: SessionSummary, position: BoardMessagePosition? = nil, onPrepared: () -> Void = {}) async {
         guard let computerID = activeComputer?.id else {
             error = DuduFailure.disconnected.localizedDescription
             return
@@ -728,13 +787,21 @@ final class DuduStore: ObservableObject {
         readVisitID = UUID()
         lastAcknowledgedRead = nil
         pendingReads = [:]
+        if let position, position.sessionID == session.id { requiredPreview = position }
+        else if selectedSession?.id != session.id { requiredPreview = nil }
         if var current = selectedSession, current.id == session.id,
            currentWatchID != nil || status != .connected {
+            let needsHistory = isAwaitingPreview
             if session.isAssistant == true, current.isAssistant != true {
                 current.isAssistant = true
                 selectedSession = current
             }
+            await showBoardMessages(position)
+            guard selectedSession?.id == session.id, activeComputer?.id == computerID else { return }
             onPrepared()
+            if needsHistory, status == .connected, !isLoadingSession {
+                await refreshSessionWatch(sessionID: session.id, generation: generation, selection: sessionSelectionGeneration)
+            }
             return
         }
         let startedAt = ProcessInfo.processInfo.systemUptime
@@ -747,6 +814,7 @@ final class DuduStore: ObservableObject {
         // Reserve this selection while local history prepares. A reconnect that
         // finishes meanwhile must not replace it with a second selection.
         currentWatchID = watchID
+        conversationCursor = nil
         let loadingToken = beginLoading()
         defer { endLoading(loadingToken) }
         isLoadingSession = true
@@ -778,6 +846,7 @@ final class DuduStore: ObservableObject {
             planMode = false
             selectedModelId = nil
             selectedEffort = nil
+            codexSpeed = nil
             selectedPermissionId = nil
             selectedPresetId = nil
         }
@@ -800,6 +869,8 @@ final class DuduStore: ObservableObject {
             await apply(cached)
             guard activeComputer?.id == computerID, currentSelection == sessionSelectionGeneration else { return }
         }
+        await showBoardMessages(position)
+        guard activeComputer?.id == computerID, currentSelection == sessionSelectionGeneration else { return }
         // Navigation may now lay out the cached history, without waiting for the remote watch.
         onPrepared()
         scheduleConversationSave()
@@ -814,10 +885,7 @@ final class DuduStore: ObservableObject {
         }
         do {
             // session.watch replaces the prior watch without waiting for its stream to close.
-            var parameters = session.historyParameters
-            parameters["watchId"] = .string(watchID)
-            parameters["transcript"] = .bool(true)
-            let result = try await request("session.watch", parameters)
+            let result = try await request("session.watch", watchParameters(session, watchID: watchID))
             guard currentGeneration == generation,
                   currentSelection == sessionSelectionGeneration,
                   currentWatchID == watchID else { return }
@@ -827,7 +895,7 @@ final class DuduStore: ObservableObject {
                   currentWatchID == watchID else { return }
             guard detail.session.id == session.id else { throw DuduFailure.protocolError }
             if snapshotVersion == openingSnapshotVersion {
-                await apply(detail)
+                await apply(detail, watched: true)
             }
             error = nil
             DuduLog.record(
@@ -847,6 +915,10 @@ final class DuduStore: ObservableObject {
                 elapsedMs: (ProcessInfo.processInfo.systemUptime - startedAt) * 1_000,
                 code: safeFailure(for: error).logCode
             )
+            let failure = safeFailure(for: error)
+            if supportsConversationSync && (failure.isConnectionInterruption || failure == .remote("UPSTREAM_UNAVAILABLE")) {
+                await handleDisconnect(generation: currentGeneration, failure: failure)
+            }
         }
     }
 
@@ -885,13 +957,10 @@ final class DuduStore: ObservableObject {
         }
         guard selectedSession != nil || !isChoosingWorkspace else { return }
         rememberCurrentConversation()
-        let previousWatchID = currentWatchID
-        let currentGeneration = generation
-        sessionSelectionGeneration &+= 1
+        stopConversationWatch()
         isStoppingSession = false
         planCommandID = nil
         isChangingPlanMode = false
-        currentWatchID = nil
         selectedSession = nil
         messages = []
         transcript = nil
@@ -906,6 +975,7 @@ final class DuduStore: ObservableObject {
         planMode = false
         selectedModelId = nil
         selectedEffort = nil
+        codexSpeed = nil
         selectedPermissionId = nil
         selectedPresetId = nil
         context = []
@@ -922,18 +992,40 @@ final class DuduStore: ObservableObject {
         error = nil
         isChoosingWorkspace = true
         scheduleConversationSave()
-        // The stream of the conversation that was open is no longer wanted.
-        if let previousWatchID {
+    }
+
+    func setConversationOpen(_ open: Bool) {
+        conversationIsOpen = open
+        guard supportsConversationSync else { return }
+        if open {
             Task { [weak self] in
-                guard let self, self.generation == currentGeneration else { return }
-                do {
-                    _ = try await self.request("session.unwatch", ["watchId": .string(previousWatchID)])
-                } catch {
-                    guard self.generation == currentGeneration else { return }
-                    DuduLog.networkFailure("session.unwatch.fail", error: error)
-                    if self.currentWatchID == nil {
-                        await self.handleDisconnect(generation: currentGeneration, failure: self.safeFailure(for: error))
-                    }
+                guard let self, self.conversationIsOpen, self.currentWatchID == nil,
+                      self.status == .connected, let session = self.selectedSession else { return }
+                await self.selectSession(session)
+            }
+        } else {
+            stopConversationWatch()
+        }
+    }
+
+    private func stopConversationWatch() {
+        sessionSelectionGeneration &+= 1
+        isLoadingSession = false
+        let previousWatchID = currentWatchID
+        let connection = generation
+        currentWatchID = nil
+        conversationCursor = nil
+        guard let previousWatchID else { return }
+        Task { [weak self] in
+            guard let self, self.generation == connection else { return }
+            if self.currentWatchID == nil { await self.client.confirmConversationCursor(nil, generation: connection) }
+            do {
+                _ = try await self.request("session.unwatch", ["watchId": .string(previousWatchID)])
+            } catch {
+                guard self.generation == connection else { return }
+                DuduLog.networkFailure("session.unwatch.fail", error: error)
+                if self.currentWatchID == nil {
+                    await self.handleDisconnect(generation: connection, failure: self.safeFailure(for: error))
                 }
             }
         }
@@ -1014,6 +1106,18 @@ final class DuduStore: ObservableObject {
     var usesAgentPresets: Bool {
         (currentProvider?.id ?? selectedSession?.agent?.rawValue ?? "deepseek") == "deepseek"
     }
+    var supportsPlanMode: Bool {
+        guard let session = selectedSession, session.isAssistant != true else { return false }
+        if let model = selectedModelId,
+           let provider = providers.first(where: { $0.modelIds.contains(model) }) {
+            return provider.id == SessionAgent.deepseek.rawValue
+        }
+        let route = selectedModelId?.split(separator: ":", maxSplits: 1).first.map(String.init) ?? session.providerId
+        if SessionAgent.listed.contains(where: { $0.id == route && $0.id != SessionAgent.deepseek.rawValue }) {
+            return false
+        }
+        return session.agent == nil || session.agent == .deepseek
+    }
     var currentProviderModels: [Choice] {
         if isAssistantConversation {
             let ids = Set(providers.filter { $0.id == "deepseek" }.flatMap(\.modelIds))
@@ -1050,6 +1154,10 @@ final class DuduStore: ObservableObject {
             }
             await configure(modelId: provider.defaultModelId)
         }
+    }
+    var currentCodexSpeed: CodexSpeed? {
+        guard !isAssistantConversation, selectedSession?.subagent == nil, codexSpeed?.modelId == selectedModelId else { return nil }
+        return codexSpeed
     }
     var currentEfforts: [Choice] { currentModel?.efforts ?? [] }
     var effectiveEffort: String? { selectedEffort ?? currentModel?.defaultEffort }
@@ -1346,6 +1454,7 @@ final class DuduStore: ObservableObject {
                       target.computerID == activeComputer?.id, target.sessionID == selectedSession?.id else { return nil }
                 return cached
             }
+            guard allowsImages else { return nil }
             guard !Task.isCancelled, canReadConversation, target.computerID == activeComputer?.id,
                   target.sessionID == selectedSession?.id else { return nil }
             var parameters: [String: JSONValue] = [
@@ -1375,7 +1484,7 @@ final class DuduStore: ObservableObject {
         _ command: SessionCommand, argument: String? = nil, onFailure: ((String) -> Void)? = nil
     ) async -> CommandOutcome? {
         guard let selectedSession else { return nil }
-        guard command != .plan || !isChangingPlanMode else { return nil }
+        guard command != .plan || (supportsPlanMode && !isChangingPlanMode) else { return nil }
         let currentGeneration = generation
         let currentSelection = sessionSelectionGeneration
         let sessionId = selectedSession.id
@@ -1426,21 +1535,59 @@ final class DuduStore: ObservableObject {
         }
     }
 
+    private var conversationCursor: String?
+
+    private func showBoardMessages(_ position: BoardMessagePosition?) async {
+        guard let position, !position.entries.isEmpty, selectedSession?.id == position.sessionID else { return }
+        let selection = sessionSelectionGeneration
+        let connection = generation
+        while selectedSession?.id == position.sessionID {
+            let revision = transcriptRevision
+            let seeded = Transcript.includingBoardMessages(position.entries, in: transcript)
+            guard seeded != transcript else { return }
+            let prepared = await conversationProjector.project(
+                current: nil, incoming: seeded, currentRows: transcriptRows,
+                isRunning: selectedSession?.status == "running",
+                hidden: selectedSession?.isAssistant == true ? hiddenSeqs : []
+            )
+            guard selection == sessionSelectionGeneration, connection == generation else { return }
+            if revision != transcriptRevision { continue }
+            apply(prepared)
+            return
+        }
+    }
+
+    private func watchParameters(_ session: SessionSummary, watchID: String) -> [String: JSONValue] {
+        var parameters = session.historyParameters
+        parameters["watchId"] = .string(watchID)
+        parameters["transcript"] = .bool(true)
+        let preview = requiredPreview.flatMap { $0.sessionID == session.id ? $0 : nil }
+        let boardSeeds = transcript?.entries.filter { $0.fromBoard == true }.compactMap(\.seq) ?? []
+        if transcript?.synchronized == true, let through = transcript?.throughSeq {
+            let earliest = boardSeeds.min().map { $0 - 1 }
+            parameters["since"] = .number(min(through, earliest ?? through))
+        }
+        if let preview, let seq = preview.seq, !preview.isCovered(by: transcript) || boardSeeds.contains(Double(seq)) {
+            parameters["anchor"] = .number(Double(seq))
+        } else if let seq = boardSeeds.max() {
+            parameters["anchor"] = .number(seq)
+        }
+        return parameters
+    }
+
     private func refreshSessionWatch(sessionID: String, generation currentGeneration: Int, selection currentSelection: Int) async {
         let watchID = UUID().uuidString
         currentWatchID = watchID
+        conversationCursor = nil
         let openingSnapshotVersion = snapshotVersion
         do {
             guard let session = selectedSession, session.id == sessionID else { return }
-            var parameters = session.historyParameters
-            parameters["watchId"] = .string(watchID)
-            parameters["transcript"] = .bool(true)
-            let result = try await request("session.watch", parameters)
+            let result = try await request("session.watch", watchParameters(session, watchID: watchID))
             let detail = try await json.decode(SessionDetail.self, from: result)
             guard currentGeneration == generation, currentSelection == sessionSelectionGeneration,
                   currentWatchID == watchID, selectedSession?.id == sessionID else { return }
             guard detail.session.id == sessionID else { throw DuduFailure.protocolError }
-            if snapshotVersion == openingSnapshotVersion { await apply(detail) }
+            if snapshotVersion == openingSnapshotVersion { await apply(detail, watched: true) }
         } catch {
             guard currentGeneration == generation, currentSelection == sessionSelectionGeneration,
                   currentWatchID == watchID, selectedSession?.id == sessionID else { return }
@@ -1452,6 +1599,8 @@ final class DuduStore: ObservableObject {
     /// Stages a file from the phone on the desktop for the next prompt of the open session.
     func uploadFile(_ file: PickedFile) async throws -> UploadedFile {
         guard let selectedSession, status == .connected else { throw DuduFailure.disconnected }
+        // The composer does not offer files through Relay; this is the computer's own answer, should one get here.
+        guard !isTextOnly else { throw DuduFailure.remote("FORBIDDEN") }
         let currentGeneration = generation
         let currentSelection = sessionSelectionGeneration
         let sessionId = selectedSession.id
@@ -1521,6 +1670,111 @@ final class DuduStore: ObservableObject {
         }
     }
 
+    /// A row of the list brought up to date from the computer's own answer (a conversation's detail, its read state) is still the computer's list, so the version the list was kept with stays good (2026-12-10).
+    /// Without this, every conversation the person opened would make the next start read the whole list again. A list edited here for any other reason, such as a conversation started on the phone, is not that list any more.
+    private func patchingSessionsFromTheComputer(_ patch: () -> Void) {
+        let held = sessionsVersionEdits == sessionEdits
+        patch()
+        if held { sessionsVersionEdits = sessionEdits }
+    }
+
+    /// The archived conversations, which a computer that knows `sessions.archived` sends only when asked: read when the person wants them in the sidebar, or when a conversation that is not in the list is
+    /// looked for, and kept on the phone with the version the computer gave them, so that the next read is only "unchanged" (2026-12-10: 744 of the 896 rows of the list were archived).
+    func loadArchivedSessions() async {
+        if let archivedLoadTask { return await archivedLoadTask.value }
+        guard status == .connected else { return }
+        let current = generation
+        let loadID = UUID()
+        archivedLoadID = loadID
+        let task = Task { @MainActor in await self.performArchivedLoad(generation: current, loadID: loadID) }
+        archivedLoadTask = task
+        await task.value
+    }
+
+    private func performArchivedLoad(generation currentGeneration: Int, loadID: UUID) async {
+        defer {
+            if archivedLoadID == loadID {
+                archivedLoadID = nil
+                archivedLoadTask = nil
+            }
+        }
+        do {
+            var parameters: [String: JSONValue] = ["archived": .bool(true)]
+            if let held = archivedSessionsVersion { parameters["known"] = .string(held) }
+            var result = try await request("session.list", parameters)
+            guard currentGeneration == generation, !Task.isCancelled else { return }
+            if result["unchanged"]?.boolValue == true { return }
+            var values: [SessionSummary]
+            if let sent = result["delta"],
+               let applied = await appliedSessionDelta(sent, base: archivedSessionsVersion, to: sessions.filter { $0.archived == true }) {
+                values = applied
+            } else {
+                if result["delta"] != nil {
+                    DuduLog.record("sessions.delta.refused", level: "warn")
+                    parameters["known"] = nil
+                    result = try await request("session.list", parameters)
+                    guard currentGeneration == generation, !Task.isCancelled else { return }
+                }
+                values = try await json.decode([SessionSummary].self, from: result["sessions"] ?? result)
+            }
+            guard currentGeneration == generation, !Task.isCancelled else { return }
+            // Only the archived rows count, whatever else a computer that does not know the split sent with them.
+            let archived = values.filter { $0.archived == true }
+            let archivedIDs = Set(archived.map(\.id))
+            let live = sessions.filter { $0.archived != true }
+            let retained = live.filter { !archivedIDs.contains($0.id) }
+            let ordered = retained + archived
+            if sessions != ordered {
+                if retained != live { sessionsVersion = nil }
+                patchingSessionsFromTheComputer { sessions = ordered }
+            }
+            archivedSessionsVersion = result["version"]?.stringValue
+            scheduleConversationSave()
+        } catch {
+            // Without them the sidebar shows what it has; the next time the person asks is another try.
+            if !Task.isCancelled, currentGeneration == generation { DuduLog.networkFailure("sessions.archived.fail", error: error) }
+        }
+    }
+
+    /// The rows a `delta` makes of the rows the phone holds, or nil when it is not relative to the version the phone holds or does not make a list of the rows it says.
+    private func appliedSessionDelta(_ value: JSONValue, base held: String?, to rows: [SessionSummary]) async -> [SessionSummary]? {
+        guard let delta = try? await json.decode(ListDelta<SessionSummary>.self, from: value), delta.base == held else { return nil }
+        return delta.applied(to: rows)
+    }
+
+    /// A linked conversation can be opened before the archived list has ever been read.
+    func findSession(_ id: String) async -> SessionSummary? {
+        if let held = sessions.first(where: { $0.id == id }) { return held }
+        let current = generation
+        do {
+            let value = try await request("session.summary", ["id": .string(id)])
+            let found = try await json.decode(SessionSummary.self, from: value)
+            return !Task.isCancelled && generation == current && found.id == id ? found : nil
+        } catch {
+            guard generation == current, !Task.isCancelled,
+                  case let .remote(code) = safeFailure(for: error),
+                  ["UNSUPPORTED", "METHOD_NOT_ALLOWED"].contains(code) else { return nil }
+            // An older plugin supplies archived sessions with its ordinary list.
+            await refreshSessions(requiringNewRequest: true)
+            guard generation == current, !Task.isCancelled else { return nil }
+            return sessions.first(where: { $0.id == id })
+        }
+    }
+
+    func cacheInboxPage(_ page: CollectorPage, tab: CollectorTab) {
+        if inboxPages[tab.rawValue] == page { return }
+        inboxPages[tab.rawValue] = page
+        scheduleConversationSave()
+    }
+
+    /// A conversation the person archived or brought back, as the computer now has it: the row is moved at once, and the archived list the phone holds is no longer the computer's.
+    private func markSession(_ id: String, archived: Bool) {
+        archivedSessionsVersion = nil
+        archiveRevision &+= 1
+        guard let index = sessions.firstIndex(where: { $0.id == id }) else { return }
+        sessions[index].archived = archived ? true : nil
+    }
+
     func refreshSessions(requiringNewRequest: Bool = false, quiet: Bool = false) async {
         let currentGeneration = generation
         if let sessionsLoadTask {
@@ -1551,20 +1805,36 @@ final class DuduStore: ObservableObject {
             }
         }
         do {
-            let result = try await request("session.list")
+            // The conversations that are not archived: all the sidebar shows unless the person asks for the archived ones (`sessions.archived`, 2026-12-10). A computer that does not know it ignores
+            // `archived` and sends every row, which is handled below.
+            var parameters: [String: JSONValue] = ["archived": .bool(false)]
+            if let held = sessionsVersion, sessionsVersionEdits == sessionEdits { parameters["known"] = .string(held) }
+            var result = try await request("session.list", parameters)
             guard currentGeneration == generation,
                   sessionsLoadID == loadID,
                   !Task.isCancelled else { return }
-            let values = try await json.decode([SessionSummary].self, from: result)
-            guard currentGeneration == generation,
-                  sessionsLoadID == loadID,
-                  !Task.isCancelled else { return }
-            let ordered = values.sorted { $0.updatedAt > $1.updatedAt }
-            if sessions != ordered {
-                sessions = ordered
-                scheduleConversationSave()
+            // `unchanged`: the computer's list is the one this phone holds. A computer that knows `sessions.version` answers an object with the list in it, any other the array itself.
+            if result["unchanged"]?.boolValue == true { sessionsError = nil; return }
+            // `delta` (`sessions.delta`): only what changed since the list this phone holds. When it does not make a list out of the rows the phone holds, the whole list is read.
+            var values: [SessionSummary]
+            if let sent = result["delta"], sessionsVersionEdits == sessionEdits,
+               let applied = await appliedSessionDelta(sent, base: sessionsVersion, to: sessions.filter { $0.archived != true }) {
+                values = applied
+            } else {
+                if result["delta"] != nil {
+                    DuduLog.record("sessions.delta.refused", level: "warn")
+                    parameters["known"] = nil
+                    result = try await request("session.list", parameters)
+                    guard currentGeneration == generation,
+                          sessionsLoadID == loadID,
+                          !Task.isCancelled else { return }
+                }
+                values = try await json.decode([SessionSummary].self, from: result["sessions"] ?? result)
             }
-            sessionsError = nil
+            guard currentGeneration == generation,
+                  sessionsLoadID == loadID,
+                  !Task.isCancelled else { return }
+            installSessionList(values, answer: result)
         } catch is CancellationError {
             return
         } catch {
@@ -1574,6 +1844,42 @@ final class DuduStore: ObservableObject {
                 sessionsError = safeMessage(for: error)
             }
         }
+    }
+
+    private func installSessionList(_ rows: [SessionSummary], answer: JSONValue) {
+        let live = rows.filter { $0.archived != true }
+        let previousArchive = sessions.filter { $0.archived == true }
+        let liveIDs = Set(live.map(\.id))
+        let split = answer["archived"]?.boolValue == false || answer["delta"] != nil
+        if split, sessions.contains(where: { $0.archived != true && !liveIDs.contains($0.id) }) {
+            archiveRevision &+= 1
+        }
+        let archive = split ? previousArchive.filter { !liveIDs.contains($0.id) } : rows.filter { $0.archived == true }
+        let version = answer["version"]?.stringValue
+        // Preserve the computer's ordering within each feed for the anchors in the next delta.
+        let combined = live + archive
+        let changed = sessions != combined || sessionsVersion != version
+        if sessions != combined { sessions = combined }
+        if !split || archive != previousArchive { archivedSessionsVersion = nil }
+        sessionsVersion = version
+        sessionsVersionEdits = sessionEdits
+        sessionsError = nil
+        if changed { scheduleConversationSave() }
+    }
+
+    private func applyPushedSessions(_ update: JSONValue, generation current: Int) async {
+        guard status == .connected else { return }
+        if let held = sessionsVersion, sessionsVersionEdits == sessionEdits, update["version"]?.stringValue == held { return }
+        let version = sessionsVersion
+        let edits = sessionEdits
+        if sessionsLoadTask == nil, sessionsVersionEdits == edits, let version,
+           update["version"]?.stringValue != nil, let delta = update["delta"],
+           let rows = await appliedSessionDelta(delta, base: version, to: sessions.filter { $0.archived != true }),
+           generation == current, sessionsLoadTask == nil, sessionEdits == edits, sessionsVersion == version {
+            installSessionList(rows, answer: update)
+            return
+        }
+        if generation == current { await refreshSessions(requiringNewRequest: true, quiet: true) }
     }
 
     func conversationRequest(
@@ -1593,20 +1899,46 @@ final class DuduStore: ObservableObject {
         return result
     }
 
-    func downloadConversationVideo(_ parameters: [String: JSONValue], target: DraftTarget) async throws -> URL {
+    private func conversationVideo<Value>(
+        _ parameters: [String: JSONValue], target: DraftTarget,
+        cleanup: (Value) async -> Void = { _ in },
+        request: ([String: JSONValue]) async throws -> Value
+    ) async throws -> Value {
         guard activeComputer?.id == target.computerID, selectedSession?.id == target.sessionID,
               status == .connected else { throw DuduFailure.disconnected }
+        // Videos, and their covers, do not go through Relay either; the thumbnail shows its empty tile instead of asking.
+        guard !isTextOnly else { throw DuduFailure.remote("FORBIDDEN") }
         let requestGeneration = generation
         let selection = sessionSelectionGeneration
         var params = parameters
         params["id"] = .string(target.sessionID)
-        let url = try await client.downloadVideo(params)
+        let result = try await request(params)
         guard requestGeneration == generation, selection == sessionSelectionGeneration,
               activeComputer?.id == target.computerID, selectedSession?.id == target.sessionID else {
-            await VideoPreviewStorage.shared.removeDownload(url)
+            await cleanup(result)
             throw DuduFailure.switchedComputer
         }
-        return url
+        return result
+    }
+
+    func downloadConversationVideo(_ parameters: [String: JSONValue], target: DraftTarget) async throws -> URL {
+        try await conversationVideo(parameters, target: target, cleanup: { await VideoPreviewStorage.shared.removeDownload($0) }) {
+            try await client.downloadVideo($0)
+        }
+    }
+
+    func openConversationVideo(_ parameters: [String: JSONValue], target: DraftTarget) async throws -> URL {
+        try await conversationVideo(parameters, target: target) { try await client.videoStream($0) }
+    }
+
+    func conversationVideoCover(_ parameters: [String: JSONValue], key: ConversationVideoKey) async throws -> PreparedPhotoImage? {
+        let imageKey = ConversationImageKey(target: key.target, attachmentID: "video-cover:\(key.attachmentID)")
+        if let cached = try? await conversationImages.load(imageKey, fullSize: false) { return cached }
+        guard canReadConversation else { throw DuduFailure.disconnected }
+        let payload = try await conversationVideo(parameters, target: key.target) { try await client.videoCover($0) }
+        try Task.checkCancellation()
+        guard let payload else { return nil }
+        return try await conversationImages.store(payload, for: imageKey, fullSize: false)
     }
 
     /// `beforeApply` runs once the page is in hand and before it is worked into the conversation: the history view uses it to wait until it is at rest.
@@ -1627,7 +1959,9 @@ final class DuduStore: ObservableObject {
             }
         }
         var params: [String: JSONValue] = ["beforeSeq": .number(before)]
-        if let through = transcript?.throughSeq { params["throughSeq"] = .number(through) }
+        let through = transcript?.throughSeq
+        if let through { params["throughSeq"] = .number(through) }
+        if let watchID { params["watchId"] = .string(watchID) }
         let result = try await conversationRequest("session.page", parameters: params, target: target)
         let page = try await json.decode(ConversationPage.self, from: result)
         guard !Task.isCancelled, connection == generation, watchID == currentWatchID,
@@ -1636,6 +1970,7 @@ final class DuduStore: ObservableObject {
         guard let previous = page.transcript.beforeSeq, previous < before else { throw DuduFailure.protocolError }
         await beforeApply?()
         while true {
+            guard transcript?.beforeSeq == before, (transcript?.throughSeq ?? -1) >= (through ?? -1) else { return }
             let revision = transcriptRevision
             let projection = await conversationProjector.project(
                 current: transcript, incoming: page.transcript, currentRows: transcriptRows,
@@ -1731,14 +2066,16 @@ final class DuduStore: ObservableObject {
         modelId: String? = nil,
         permissionId: String? = nil,
         reasoningEffort: String? = nil,
+        speedTier: String? = nil,
         agentPreset: String? = nil,
         onFailure: ((String) -> Void)? = nil
     ) async -> Bool {
         guard let selectedSession, pendingSessionConfiguration == nil else { return false }
-        guard modelId != nil || permissionId != nil || reasoningEffort != nil || agentPreset != nil else { return false }
+        guard modelId != nil || permissionId != nil || reasoningEffort != nil || agentPreset != nil || speedTier != nil else { return false }
         let currentGeneration = generation
         let currentSelection = sessionSelectionGeneration
         let sessionId = selectedSession.id
+        let speedModelId = currentCodexSpeed?.modelId
         let configuration = SessionConfiguration(
             modelId: modelId, permissionId: permissionId, reasoningEffort: reasoningEffort, agentPreset: agentPreset
         )
@@ -1757,7 +2094,14 @@ final class DuduStore: ObservableObject {
         if let reasoningEffort { params["reasoningEffort"] = .string(reasoningEffort) }
         if let agentPreset { params["agentPreset"] = .string(agentPreset) }
         do {
-            _ = try await request("session.configure", params)
+            if let speedTier {
+                guard let speedModelId, let speed = currentCodexSpeed,
+                      speedTier == "standard" || speed.tiers.contains(speedTier) else { return false }
+                _ = try await request("session.codexSpeed", ["id": .string(sessionId),
+                    "modelId": .string(speedModelId), "tier": .string(speedTier)])
+            } else {
+                _ = try await request("session.configure", params)
+            }
             guard currentGeneration == generation,
                   currentSelection == sessionSelectionGeneration,
                   self.selectedSession?.id == sessionId else { return false }
@@ -1767,6 +2111,7 @@ final class DuduStore: ObservableObject {
                 // A new model starts at its own default level.
                 if !preserveEffort { selectedEffort = models.first { $0.id == modelId }?.defaultEffort }
             }
+            if let speedTier, currentCodexSpeed?.modelId == speedModelId { codexSpeed?.tier = speedTier }
             if let reasoningEffort { selectedEffort = reasoningEffort }
             if let permissionId { selectedPermissionId = permissionId }
             if let agentPreset { selectedPresetId = agentPreset }
@@ -1787,18 +2132,72 @@ final class DuduStore: ObservableObject {
         }
     }
 
+    private func refusesRelayRequest(_ method: String, _ params: [String: JSONValue]) -> Bool {
+        guard isTextOnly else { return false }
+        switch method {
+        case "session.file", "file.upload":
+            return true
+        case "session.attachment", "assistant.reply.image":
+            return !allowsImages || params["kind"]?.stringValue == "video"
+        case "session.send", "assistant.forward", "issue.create":
+            let attachments = params["attachments"]?.arrayValue ?? []
+            return (method == "assistant.forward" && params["files"]?.arrayValue?.isEmpty == false)
+                || attachments.contains { !allowsImages || $0["receiptId"] != nil }
+        default:
+            return method.hasPrefix("web.")
+        }
+    }
+
     func request(
         _ method: String,
         _ params: [String: JSONValue] = [:],
         timeoutSeconds: UInt64 = 30
     ) async throws -> JSONValue {
         guard status == .connected else { throw DuduFailure.disconnected }
+        if refusesRelayRequest(method, params) {
+            throw DuduFailure.remote("FORBIDDEN")
+        }
         let currentGeneration = generation
         let value = try await client.request(method, params: params, timeoutSeconds: timeoutSeconds)
         guard currentGeneration == generation, status == .connected else {
             throw DuduFailure.switchedComputer
         }
         return value
+    }
+
+    private func useNativeConfig(_ supported: Bool) {
+        supportsNativeConfig = supported
+        if !supported { configStatuses = nil }
+    }
+
+    func restoreStatuses() async {
+        guard let computer = activeComputer?.id, configStatuses == nil,
+              status != .connected || supportsNativeConfig,
+              let statuses = await configCache.cached(computer: computer),
+              computer == activeComputer?.id, configStatuses == nil,
+              status != .connected || supportsNativeConfig else { return }
+        configStatuses = statuses
+    }
+
+    private func refreshStatuses() async {
+        guard supportsNativeConfig, let computer = activeComputer?.id else { return }
+        let connection = generation
+        do {
+            let statuses = try await ReadRecovery.read(while: { connection == generation && status == .connected && isForeground }) {
+                try await configCache.read(computer: computer) { known in
+                    guard connection == self.generation, computer == self.activeComputer?.id else { throw DuduFailure.switchedComputer }
+                    return try await self.request("config.get", known.map { ["v": .string($0)] } ?? [:])
+                }
+            }
+            if connection == generation, !Task.isCancelled, configStatuses != statuses { configStatuses = statuses }
+        } catch is CancellationError { } catch {
+            if connection == generation, !Task.isCancelled { DuduLog.networkFailure("config.statuses.fail", error: error) }
+        }
+    }
+
+    func confirmBoardCursor(_ cursor: String, connection: Int) async {
+        guard connection == generation, supportsBoardSync else { return }
+        await client.confirmBoardCursor(cursor, generation: connection)
     }
 
     func reconnect(automatically: Bool = false) async {
@@ -1825,47 +2224,6 @@ final class DuduStore: ObservableObject {
             DuduLog.record("network.path.changed")
             await self.reconnect(automatically: true)
         }
-    }
-
-    func updateConnectionAddresses(_ computer: Computer, addresses: [ConnectionAddress]) async throws {
-        let editLifecycle = lifecycleGeneration
-        await acquireOperation()
-        var releaseOnExit = true
-        defer { if releaseOnExit { releaseOperation() } }
-        guard isForeground, lifecycleGeneration == editLifecycle,
-              let current = computers.first(where: { $0.id == computer.id }) else {
-            throw DuduFailure.switchedComputer
-        }
-        let editGeneration = generation
-        var endpoint = try ConnectionEndpoint.saved(current)
-        endpoint.addresses = try ConnectionAddress.validated(addresses)
-        endpoint.addressesEdited = true
-        let verified = try await client.verifyEndpoint(endpoint)
-        guard generation == editGeneration, lifecycleGeneration == editLifecycle else {
-            throw DuduFailure.switchedComputer
-        }
-        let library = try await repository.updateAddresses(localId: computer.id, endpoint: verified)
-        guard generation == editGeneration else { throw DuduFailure.switchedComputer }
-        apply(library)
-        guard activeComputer?.id == computer.id else { return }
-        let currentGeneration = nextGeneration()
-        status = .connecting
-        connectionFailure = nil
-        error = nil
-        do {
-            guard let updated = activeComputer else { throw DuduFailure.switchedComputer }
-            try await connectSaved(updated, generation: currentGeneration, lifecycle: "edit")
-        } catch {
-            guard generation == currentGeneration else { throw DuduFailure.switchedComputer }
-            status = .disconnected
-            connectionFailure = safeFailure(for: error)
-            showsConnectionGuide = needsConnectionGuide
-            scheduleReconnect(generation: currentGeneration, after: safeFailure(for: error))
-            throw error
-        }
-        releaseOperation()
-        releaseOnExit = false
-        await loadInitialData(generation: currentGeneration)
     }
 
     func suspend() {
@@ -1913,8 +2271,8 @@ final class DuduStore: ObservableObject {
         )
         guard currentGeneration == generation else { throw DuduFailure.switchedComputer }
         let library: ComputerLibrary
+        let resolved = await client.resolvedEndpoint() ?? endpoint
         do {
-            let resolved = await client.resolvedEndpoint() ?? endpoint
             library = try await repository.activateAuthenticated(localId: computer.id, readyId: ready.id, endpoint: resolved)
         } catch {
             await client.disconnect(throughGeneration: currentGeneration)
@@ -1925,6 +2283,18 @@ final class DuduStore: ObservableObject {
             throw DuduFailure.switchedComputer
         }
         apply(library)
+        // Before the status says connected: whatever starts asking for pictures at that moment already knows.
+        isTextOnly = resolved.textOnly
+        relayImages = resolved.relayImages
+        let listUpdates = await client.supportsListUpdates()
+        let boardSync = await client.supportsBoardSync()
+        let nativeConfig = await client.supportsNativeConfig()
+        let conversationSync = await client.supportsConversationSync()
+        guard currentGeneration == generation else { throw DuduFailure.switchedComputer }
+        supportsListUpdates = listUpdates
+        supportsBoardSync = boardSync
+        useNativeConfig(nativeConfig)
+        supportsConversationSync = conversationSync
         status = .connected
         connectionFailure = nil
         error = nil
@@ -1973,6 +2343,15 @@ final class DuduStore: ObservableObject {
 
     private func loadInitialData(generation currentGeneration: Int) async {
         guard currentGeneration == generation else { return }
+        Task { await refreshStatuses() }
+        if supportsBoardSync {
+            async let navigation: Void = refreshNavigation()
+            if !isChoosingWorkspace, conversationIsOpen || !supportsConversationSync, let selectedSession {
+                await selectSession(selectedSession)
+            }
+            await navigation
+            return
+        }
         let initialSelection = sessionSelectionGeneration
         async let workspaceLoad: Void = loadWorkspaces(generation: currentGeneration)
         async let catalogLoad: Void = refreshCatalog()
@@ -2006,16 +2385,37 @@ final class DuduStore: ObservableObject {
     }
 
     /// The entries DSH shows, from the plugin. A plugin without `navigation.get` leaves the lists empty
-    /// (the app never lists DSH's features itself), and a failed read keeps the last good copy.
+    /// (the app never lists DSH's features itself), and a failed read keeps the last good copy. The version of the list this phone holds goes with the request (`known`): a plugin
+    /// that has the same list still answers `unchanged` and the list is kept, instead of being sent again (the sidebar and the settings ask each time they open). A plugin
+    /// that does not know `navigation.version` ignores `known` and sends the list, as it always did.
     func refreshNavigation() async {
         let currentGeneration = generation
         guard status == .connected else { return }
         do {
-            let value = try await request("navigation.get")
+            let held = navigation.version
+            let value = try await request("navigation.get", held.map { ["known": .string($0)] } ?? [:])
+            if value["unchanged"]?.boolValue == true {
+                // Nothing to apply: what this phone holds is the plugin's list. (If another read replaced the list meanwhile, the answer is for the older version and is dropped.)
+                guard currentGeneration == generation, navigation.version == held else {
+                    DuduLog.record("navigation.dropped", state: "unchanged")
+                    return
+                }
+                DuduLog.record("navigation.kept", counts: ["itemCount": navigation.sidebar.count])
+                navigationAvailability = navigation.available ? .ready : .waiting
+                return
+            }
             let catalog = try await json.decode(NavigationCatalog.self, from: value)
-            guard currentGeneration == generation else { return }
+            guard currentGeneration == generation else {
+                DuduLog.record("navigation.dropped", state: "generation")
+                return
+            }
             if navigation != catalog { navigation = catalog }
+            DuduLog.record("navigation.applied", counts: ["itemCount": catalog.sidebar.count])
             navigationAvailability = catalog.available ? .ready : .waiting
+            if navigationAnswer != value {
+                navigationAnswer = value
+                scheduleConversationSave()
+            }
         } catch {
             guard currentGeneration == generation else { return }
             if case let .remote(code) = safeFailure(for: error), ["UNSUPPORTED", "METHOD_NOT_ALLOWED"].contains(code) {
@@ -2074,6 +2474,7 @@ final class DuduStore: ObservableObject {
         do {
             _ = try await request("session.unarchive", ["id": .string(id)])
             guard currentGeneration == generation else { return false }
+            markSession(id, archived: false)
             await refreshSessions()
             return true
         } catch {
@@ -2099,15 +2500,16 @@ final class DuduStore: ObservableObject {
     /// Archive a conversation. DSH never deletes one; an archived conversation stays recoverable.
     @discardableResult
     func archiveSession(_ id: String) async -> Bool {
-        await changeSession("session.archive", ["id": .string(id)])
+        await changeSession("session.archive", ["id": .string(id)]) { self.markSession(id, archived: true) }
     }
 
     /// One change to a conversation on the desktop, then the list as DSH now has it.
-    private func changeSession(_ method: String, _ params: [String: JSONValue]) async -> Bool {
+    private func changeSession(_ method: String, _ params: [String: JSONValue], afterwards: (() -> Void)? = nil) async -> Bool {
         let currentGeneration = generation
         do {
             _ = try await request(method, params)
             guard currentGeneration == generation else { return false }
+            afterwards?()
             await refreshSessions()
             return true
         } catch {
@@ -2138,11 +2540,22 @@ final class DuduStore: ObservableObject {
         }
         guard currentGeneration == generation else { return }
         do {
-            let catalogResult = try await request("catalog.get")
+            // Asked again each time a conversation opens. A computer that knows `catalog.version` answers "unchanged" while the catalog held is its own; an older one sends it whole, as before.
+            var parameters: [String: JSONValue] = [:]
+            if let catalogVersion, !models.isEmpty { parameters["known"] = .string(catalogVersion) }
+            let catalogResult = try await request("catalog.get", parameters)
+            guard currentGeneration == generation,
+                  catalogLoadID == loadID,
+                  !Task.isCancelled else { return }
+            if catalogResult["unchanged"]?.boolValue == true, !models.isEmpty {
+                catalogError = nil
+                return
+            }
             let catalog = try await json.decode(CatalogResult.self, from: catalogResult)
             guard currentGeneration == generation,
                   catalogLoadID == loadID,
                   !Task.isCancelled else { return }
+            catalogVersion = catalogResult["version"]?.stringValue
             models = catalog.models
             providers = catalog.providers ?? []
             permissions = catalog.permissions.map(PermissionLabels.localized)
@@ -2162,9 +2575,41 @@ final class DuduStore: ObservableObject {
 
     private func consume(_ event: JSONValue, generation eventGeneration: Int) async {
         guard eventGeneration == generation, event["type"]?.stringValue == "event" else { return }
-        if event["topic"]?.stringValue == "board.changed" {
+        let topic = event["topic"]?.stringValue
+        let updates = event["params"]?["updates"]
+        if topic == "config.changed", supportsNativeConfig {
+            configCache.invalidate()
+            Task { await refreshStatuses() }
+            return
+        }
+        if topic == "board.sync", supportsBoardSync {
+            boardChanges.send(event["params"])
+            return
+        }
+        if topic == "board.changed", !supportsBoardSync {
             boardPushGeneration = eventGeneration
-            boardChanges.send()
+            boardChanges.send(updates?["board"])
+        }
+        if topic == "board.changed" || topic == "sessions.changed" {
+            if let update = updates?["sessions"] { await applyPushedSessions(update, generation: eventGeneration) }
+            return
+        }
+        if topic == "inbox.changed" {
+            if let updates { inboxChanges.send(updates) }
+            return
+        }
+        if event["topic"]?.stringValue == "routes.changed" {
+            if status == .connected, let params = event["params"],
+               let active = activeComputer,
+               let readyID = active.computerId,
+               var endpoint = try? ConnectionEndpoint.saved(active),
+               let payload = try? await json.decode(SyncedRoutesPayload.self, from: params),
+               eventGeneration == generation,
+               (try? endpoint.syncRoutes(from: payload.addresses, relayHostID: payload.relay?.hostId, relayEnabled: payload.relayEnabled)) != nil,
+               let library = try? await repository.activateAuthenticated(localId: active.id, readyId: readyID, endpoint: endpoint),
+               eventGeneration == generation {
+                apply(library)
+            }
             return
         }
         if event["topic"]?.stringValue == "navigation.changed" {
@@ -2173,6 +2618,8 @@ final class DuduStore: ObservableObject {
                 let catalog = try await json.decode(NavigationCatalog.self, from: params)
                 guard eventGeneration == generation else { return }
                 navigation = catalog
+                navigationAnswer = params
+                scheduleConversationSave()
                 navigationAvailability = catalog.available ? .ready : .waiting
             } catch {
                 DuduLog.networkFailure("navigation.event.decode.fail", error: DuduFailure.protocolError)
@@ -2181,8 +2628,17 @@ final class DuduStore: ObservableObject {
             return
         }
         guard let topic = event["topic"]?.stringValue,
-              ["session.snapshot", "session.watch.failed"].contains(topic),
+              ["session.snapshot", "session.sync", "session.watch.failed"].contains(topic),
               let watchID = currentWatchID else { return }
+        if topic == "session.sync" {
+            guard let cursor = conversationCursor, event["params"]?["syncBase"]?.stringValue == cursor else { return }
+            if event["params"]?["reset"]?.boolValue == true {
+                if let sessionID = selectedSession?.id {
+                    await refreshSessionWatch(sessionID: sessionID, generation: eventGeneration, selection: sessionSelectionGeneration)
+                }
+                return
+            }
+        }
         guard let params = event["params"], let eventWatchID = params["watchId"]?.stringValue else {
             DuduLog.networkFailure("session.event.decode.fail", error: DuduFailure.protocolError)
             await handleDisconnect(generation: eventGeneration, failure: .protocolError)
@@ -2214,7 +2670,7 @@ final class DuduStore: ObservableObject {
             return
         }
         snapshotVersion &+= 1
-        await apply(detail)
+        await apply(detail, watched: true)
     }
 
     private func handleDisconnect(generation eventGeneration: Int, failure: DuduFailure = .disconnected) async {
@@ -2237,7 +2693,7 @@ final class DuduStore: ObservableObject {
         if !computers.isEmpty { failedPairing = nil }
     }
 
-    private func apply(_ detail: SessionDetail) async {
+    private func apply(_ detail: SessionDetail, watched: Bool = false) async {
         let preparationStartedAt = ProcessInfo.processInfo.systemUptime
         detailApplicationRevision &+= 1
         let application = detailApplicationRevision
@@ -2296,6 +2752,7 @@ final class DuduStore: ObservableObject {
         }
         if planMode != detail.planMode { planMode = detail.planMode }
         if selectedModelId != detail.modelId { selectedModelId = detail.modelId }
+        if codexSpeed != detail.codexSpeed { codexSpeed = detail.codexSpeed }
         if selectedEffort != detail.reasoningEffort { selectedEffort = detail.reasoningEffort }
         if selectedPermissionId != detail.permissionId { selectedPermissionId = detail.permissionId }
         if selectedPresetId != detail.agentPreset { selectedPresetId = detail.agentPreset }
@@ -2310,7 +2767,7 @@ final class DuduStore: ObservableObject {
         if questions != pendingQuestions { questions = pendingQuestions }
         if let index = sessions.firstIndex(where: { $0.id == detail.session.id }),
            sessions[index] != detail.session {
-            sessions[index] = detail.session
+            patchingSessionsFromTheComputer { sessions[index] = detail.session }
         }
         scheduleConversationSave()
         let completedAt = ProcessInfo.processInfo.systemUptime
@@ -2321,6 +2778,15 @@ final class DuduStore: ObservableObject {
                 counts: ["messageCount": transcriptRows.count + messages.count]
             )
             DuduLog.record("chat.snapshot.apply", elapsedMs: (completedAt - commitStartedAt) * 1_000)
+        }
+        if watched {
+            if requiredPreview?.entries.isEmpty != false || requiredPreview?.isCovered(by: transcript) == true {
+                requiredPreview = nil
+            }
+            if let cursor = detail.conversationCursor {
+                conversationCursor = cursor
+                await client.confirmConversationCursor(cursor, generation: connection)
+            }
         }
     }
 
@@ -2359,7 +2825,7 @@ final class DuduStore: ObservableObject {
                let state = SessionActivityState(rawValue: raw) {
                 selectedSession?.sessionState = state
                 if let index = sessions.firstIndex(where: { $0.id == target.sessionID }) {
-                    sessions[index].sessionState = state
+                    patchingSessionsFromTheComputer { sessions[index].sessionState = state }
                 }
                 watchedSessionActivity.send(WatchedSessionActivity(
                     target: target, connection: connection, seq: position.seq,
@@ -2415,9 +2881,23 @@ final class DuduStore: ObservableObject {
         activeComputer = computer
         conversationComputerID = computer.id
         guard let snapshot, snapshot.computerID == computer.id, snapshot.version == 1 else { return }
+        // DSH's entries the computer sent last time: the sidebar has them as soon as the App starts, without a network, and the first read asks whether they changed.
+        var cachedNavigation: NavigationCatalog?
+        if let cached = snapshot.navigation { cachedNavigation = try? await json.decode(NavigationCatalog.self, from: cached) }
+        guard currentGeneration == generation else { return }
         isApplyingConversationCache = true
         defer { isApplyingConversationCache = false }
         sessions = snapshot.sessions
+        inboxPages = snapshot.inboxPages ?? [:]
+        // The list is the one the computer sent when this version was kept, so the first read can ask whether it changed instead of reading all of it again.
+        sessionsVersion = snapshot.sessionsVersion
+        sessionsVersionEdits = snapshot.sessionsVersion == nil ? -1 : sessionEdits
+        archivedSessionsVersion = snapshot.archivedSessionsVersion
+        if let cachedNavigation {
+            navigation = cachedNavigation
+            navigationAnswer = snapshot.navigation
+            navigationAvailability = cachedNavigation.available ? .ready : .waiting
+        }
         workspaces = snapshot.workspaces
         models = snapshot.models
         providers = snapshot.providers ?? []
@@ -2486,7 +2966,12 @@ final class DuduStore: ObservableObject {
             models: models, permissions: permissions, presets: presets, selectedPresetID: selectedPresetId,
             providers: providers,
             recentDetails: recentConversationDetails.filter { $0.session.id != detail?.session.id },
-            selection: selectedSession
+            selection: selectedSession,
+            // The version belongs to the list as the computer sent it: once the list was edited here it is no longer that list.
+            sessionsVersion: sessionsVersionEdits == sessionEdits ? sessionsVersion : nil,
+            navigation: navigationAnswer,
+            archivedSessionsVersion: archivedSessionsVersion,
+            inboxPages: inboxPages.isEmpty ? nil : inboxPages
         )
         let precedingWrite = conversationWriteTask
         let storage = conversationStorage
@@ -2507,7 +2992,7 @@ final class DuduStore: ObservableObject {
                 session: $0, messages: messages, modelId: selectedModelId, permissionId: selectedPermissionId,
                 context: context, trace: trace, team: team, transcript: transcript, goal: goal, todos: todos,
                 queuedMessages: queuedMessages,
-                planMode: planMode, reasoningEffort: selectedEffort, agentPreset: selectedPresetId
+                planMode: planMode, reasoningEffort: selectedEffort, codexSpeed: codexSpeed, agentPreset: selectedPresetId
             )
         }
     }
@@ -2552,7 +3037,14 @@ final class DuduStore: ObservableObject {
         unavailableSessionID = nil
         sessionSelectionGeneration &+= 1
         currentWatchID = nil
+        requiredPreview = nil
         sessions = []
+        sessionsVersion = nil
+        archivedSessionsVersion = nil
+        archivedLoadTask?.cancel()
+        archivedLoadTask = nil
+        archivedLoadID = nil
+        inboxPages = [:]
         selectedSession = nil
         isChoosingWorkspace = false
         messages = []
@@ -2572,14 +3064,17 @@ final class DuduStore: ObservableObject {
         plugins = []
         schedules = []
         models = []
+        catalogVersion = nil
         providers = []
         permissions = []
         presets = []
         hiddenSeqs = []
         navigation = .empty
+        navigationAnswer = nil
         navigationAvailability = .unknown
         selectedModelId = nil
         selectedEffort = nil
+        codexSpeed = nil
         selectedPermissionId = nil
         selectedPresetId = nil
         workspaces = []
@@ -2625,6 +3120,15 @@ final class DuduStore: ObservableObject {
 
     private func nextGeneration() -> Int {
         generation &+= 1
+        configCache.invalidate()
+        supportsListUpdates = false
+        supportsBoardSync = false
+        supportsNativeConfig = false
+        supportsConversationSync = false
+        conversationCursor = nil
+        archivedLoadTask?.cancel()
+        archivedLoadTask = nil
+        archivedLoadID = nil
         isChoosingProvider = false
         pendingSessionConfiguration = nil
         isStoppingSession = false

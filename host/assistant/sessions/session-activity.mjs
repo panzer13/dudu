@@ -1,5 +1,5 @@
 import { mapLimit, withAbort } from '../../providers/async.mjs';
-import { activityRevision, EMPTY_ATTENTION, sessionStateForActivity } from './session-state.mjs';
+import { activityRevision, EMPTY_ATTENTION, sessionStateForActivity, streamWasRead } from './session-state.mjs';
 import { validReadPosition } from './read-receipts.mjs';
 
 const LIST_WAIT_MS = 1_500; // how long a request waits for DSH's list of all sessions
@@ -97,13 +97,13 @@ export function createSessionActivity({ receipts, projected, readProjection, lis
     try { await Promise.race([taken, new Promise((done) => { timer = setTimeout(done, LIST_WAIT_MS); timer.unref?.(); })]); }
     finally { clearTimeout(timer); }
   }
-  const statusOf = (key) => {
+  const statusOf = (key, includeRead = false) => {
     const snapshot = snapshotOf(key);
     const native = nativeSnapshotOf(key);
     const incomingAt = native?.incomingAt;
     if (!key?.startsWith('dsh:')) {
       // Once imported, both identities name the same journal and share its exact read coordinates.
-      if (native?.dshSessionId) return statusOf(`dsh:${native.dshSessionId}`);
+      if (native?.dshSessionId) return statusOf(`dsh:${native.dshSessionId}`, includeRead);
       const unread = Number.isFinite(incomingAt) && incomingAt > 0 && incomingAt > (receipts.get(key)?.seq ?? -1);
       return { ...snapshot, sessionState: sessionStateForActivity({
         running: snapshot?.foregroundActive === true, pendingInteraction: snapshot?.state === 'waiting_owner',
@@ -116,11 +116,16 @@ export function createSessionActivity({ receipts, projected, readProjection, lis
     // Reading the raw native cache again would let an older running scan override a newer completion.
     const running = live?.status === 'running' || (snapshot?.provider !== 'dsh' && snapshot?.foregroundActive === true)
       || (!live && snapshot?.provider === 'dsh' && snapshot.state === 'running');
+    const unread = receipts.unread(key, attention);
     const sessionState = sessionStateForActivity({
       running,
       pendingInteraction: live?.status === 'waiting' || snapshot?.state === 'waiting_owner',
-    }, { state: 'idle', sessionState: receipts.unread(key, attention) ? 'unread' : 'idle' });
-    return { ...snapshot, sessionState, attention, unread: receipts.unread(key, attention) };
+    }, { state: 'idle', sessionState: unread ? 'unread' : 'idle' });
+    if (includeRead !== true) return { ...snapshot, sessionState, attention, unread };
+    const read = receipts.get(key);
+    const through = Math.max(read?.seq ?? -1, streamWasRead(attention, read?.stream) ? attention.seq : -1);
+    return { ...snapshot, sessionState, attention, unread,
+      messageRead: { through, manual: receipts.manual(key), kind: attention.kind } };
   };
   return {
     observe, attentionOf, warm, refresh, statusOf,

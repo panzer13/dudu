@@ -158,8 +158,8 @@ struct CollectorView: View {
                         Color.clear
                             .frame(height: 1)
                             .id(model.items.last?.id)
-                            .onScrollVisibilityChange(threshold: 0.1) { visible in
-                                if visible { Task { await model.loadMore(using: store) } }
+                            .onChatSentinelVisible {
+                                Task { await model.loadMore(using: store) }
                             }
                     }
                 } else {
@@ -217,40 +217,40 @@ struct CollectorView: View {
     }
 
     private var list: some View {
-        List {
-            ForEach(model.items) { record in
-                RevealSwipeRow(completion: swipeCompletion(for: record), trailing: swipeTrailing(for: record), enabled: canSwipe(record), isRevealed: revealed == record.id, onReveal: { revealed = $0 ? record.id : nil }, event: "inbox.row.swipe") {
-                    Button { tap(record) } label: {
-                        CollectorRow(record: record, tab: model.tab, selecting: model.isSelecting, selected: model.selection.contains(record.id), completing: model.completing.contains(record.id))
+        ScrollView {
+            // Use the board's layout so the list follows the collapsing row all the way to zero.
+            LazyVStack(spacing: 0) {
+                ForEach(model.items) { record in
+                    RevealSwipeRow(
+                        completion: swipeCompletion(for: record), trailing: swipeTrailing(for: record),
+                        enabled: canSwipe(record), isRevealed: revealed == record.id,
+                        onReveal: { open in
+                            if open { revealed = record.id }
+                            else if revealed == record.id { revealed = nil }
+                        },
+                        event: "inbox.row.swipe", bottomSpacing: 2
+                    ) {
+                        Button { tap(record) } label: {
+                            CollectorRow(record: record, tab: model.tab, selecting: model.isSelecting, selected: model.selection.contains(record.id), completing: model.completing.contains(record.id))
+                        }
+                        .buttonStyle(DuduRowButtonStyle())
+                        // Press and hold: the row lifts as a card and the menu opens under it, as on a conversation.
+                        .contextMenu {
+                            rowMenu(for: record)
+                        } preview: {
+                            CollectorRowCard(record: record, tab: model.tab, completing: model.completing.contains(record.id))
+                        }
+                        .accessibilityIdentifier("collector.record.\(record.id)")
+                        // The row is as wide as the page, so that its swipe blocks reach the edges as the board list's do; the record keeps the side padding it had.
+                        .padding(.horizontal, DuduLayout.sidebarPadding)
                     }
-                    .buttonStyle(DuduRowButtonStyle())
-                    // Press and hold: the row lifts as a card and the menu opens under it, as on a conversation.
-                    .contextMenu {
-                        rowMenu(for: record)
-                    } preview: {
-                        CollectorRowCard(record: record, tab: model.tab, completing: model.completing.contains(record.id))
+                    .onAppear {
+                        if record.id == model.items.last?.id, model.hasMore { Task { await model.loadMore(using: store) } }
                     }
-                    .accessibilityIdentifier("collector.record.\(record.id)")
-                    // The row is as wide as the page, so that its swipe blocks reach the edges as the board list's do; the record keeps the side padding it had.
-                    .padding(.horizontal, DuduLayout.sidebarPadding)
-                }
-                .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 2, trailing: 0))
-                .listRowSeparator(.hidden)
-                .listRowBackground(Color.clear)
-                .onAppear {
-                    if record.id == model.items.last?.id, model.hasMore { Task { await model.loadMore(using: store) } }
                 }
             }
-            // Only the legacy overlay needs its bar's height reserved inside the list.
-            Color.clear.frame(height: listBottomPadding)
-                .listRowInsets(EdgeInsets())
-                .listRowSeparator(.hidden)
-                .listRowBackground(Color.clear)
+            .padding(.bottom, listBottomPadding)
         }
-        .listStyle(.plain)
-        .scrollContentBackground(.hidden)
-        // No pull to refresh: 待处理 is read again every 5 s while the App is in front (`refreshCount` in `DuduRootView`), and a swipe on a row also pulled the list down
-        // (owner, 2026-11-23: 「左滑和这个下拉刷新同时触发了…如果会自动更新，你把下拉刷新去掉就好了」).
     }
 
     private var listBottomPadding: CGFloat {

@@ -1,6 +1,6 @@
 {
   "name": "harness-mobile",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "type": "module",
   "main": "index.ts",
   "dependencies": {
@@ -92,6 +92,7 @@
     "package:desktop": "node scripts/package-desktop.mjs",
     "client:build": "node scripts/build-client.mjs",
     "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "relay:test": "cd relay && go vet ./... && go test -race ./...",
     "preexport": "npm run build:adapter",
     "export": "expo export --platform all",
     "lint": "expo lint",

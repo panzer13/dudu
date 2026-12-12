@@ -101,6 +101,38 @@ final class CoreStoreTests: XCTestCase {
         XCTAssertTrue(store.canReadConversation)
     }
 
+    func testTextOnlyHoldsWhileTheSameComputerReconnectsAndIsSetFromEveryReady() async {
+        let transport = StoreTransportFixture()
+        let store = DuduStore(repository: StoreComputerFixture(), client: transport)
+        XCTAssertFalse(store.isTextOnly)
+        await transport.answerReady(textOnly: true)
+        await store.start()
+        XCTAssertTrue(store.isTextOnly, "A connection that came through Relay says so in its ready answer.")
+
+        // The connection to the same computer is made again: the flag holds until the computer answers, so nothing flashes to enabled and nothing media is asked for in the gap.
+        await transport.holdNextConnection()
+        let reconnect = Task { await store.reconnect() }
+        await transport.waitForConnection()
+        XCTAssertEqual(store.status, .connecting)
+        XCTAssertTrue(store.isTextOnly)
+        await transport.answerReady(textOnly: false)
+        await transport.finishConnection()
+        await reconnect.value
+        XCTAssertEqual(store.status, .connected)
+        XCTAssertFalse(store.isTextOnly, "A ready that does not say it clears it: the computer was reached another way.")
+
+        // Another computer does not inherit it, and a computer that is forgotten leaves nothing behind.
+        await transport.answerReady(textOnly: true)
+        await store.reconnect()
+        XCTAssertTrue(store.isTextOnly)
+        store.activeComputer = Computer(id: "other", name: "Other", url: "http://127.0.0.1:3171", lastUsedAt: 0)
+        XCTAssertFalse(store.isTextOnly)
+        await store.reconnect()
+        XCTAssertTrue(store.isTextOnly)
+        store.activeComputer = nil
+        XCTAssertFalse(store.isTextOnly)
+    }
+
     func testAssistantOpensPersistedHistoryBeforeItsWatchRefresh() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -2238,6 +2270,430 @@ final class CoreStoreTests: XCTestCase {
         XCTAssertTrue(store.activeNavigation.views.isEmpty, "Empty stays empty: the app adds nothing.")
     }
 
+    func testNavigationSendsTheVersionItHoldsAndKeepsTheListWhenTheComputerSaysUnchanged() async {
+        func list(_ version: String, _ id: String) -> JSONValue {
+            .object([
+                "schemaVersion": .number(1), "available": .bool(true), "updatedAt": .number(5), "version": .string(version),
+                "sidebar": .array([.object([
+                    "id": .string(id), "title": .string(id), "order": .number(1),
+                    "open": .object(["web": .object(["page": .string("panel"), "target": .string(id)])])
+                ])]),
+                "views": .array([]), "settings": .array([])
+            ])
+        }
+        let transport = StoreTransportFixture()
+        await transport.setNavigation(list("v1", "insight"))
+        let store = DuduStore(repository: StoreComputerFixture(), client: transport)
+        await store.start()
+        XCTAssertEqual(store.activeNavigation.version, "v1")
+
+        // Nothing changed: the computer answers so, and the list the phone holds stays.
+        await transport.setNavigation(.object(["unchanged": .bool(true), "version": .string("v1")]))
+        await store.refreshNavigation()
+        XCTAssertEqual(store.activeNavigation.sidebar.map(\.id), ["insight"])
+        XCTAssertEqual(store.activeNavigation.version, "v1")
+        XCTAssertEqual(store.navigationAvailability, .ready)
+
+        // A new list replaces it, and the version it came with is the one sent next.
+        await transport.setNavigation(list("v2", "plans"))
+        await store.refreshNavigation()
+        XCTAssertEqual(store.activeNavigation.sidebar.map(\.id), ["plans"])
+        await store.refreshNavigation()
+
+        let known = await transport.navigationRequests().map { $0["known"]?.stringValue }
+        XCTAssertNil(known.first ?? nil, "A phone that holds nothing asks for the list.")
+        XCTAssertEqual(Array(known.suffix(3)), ["v1", "v1", "v2"])
+    }
+
+    func testNavigationListStaysThroughTheBackgroundAndAReconnectWhenTheComputerSaysUnchanged() async {
+        func list(_ version: String) -> JSONValue {
+            .object([
+                "schemaVersion": .number(1), "available": .bool(true), "updatedAt": .number(5), "version": .string(version),
+                "sidebar": .array([.object([
+                    "id": .string("insight"), "title": .string("insight"), "order": .number(1),
+                    "open": .object(["web": .object(["page": .string("panel"), "target": .string("insight")])])
+                ])]),
+                "views": .array([]), "settings": .array([])
+            ])
+        }
+        let transport = StoreTransportFixture()
+        await transport.setNavigation(list("v1"))
+        let store = DuduStore(repository: StoreComputerFixture(), client: transport)
+        await store.start()
+        XCTAssertEqual(store.activeNavigation.sidebar.map(\.id), ["insight"])
+
+        // The computer has the same list from now on: every connection after the first is answered `unchanged`.
+        await transport.setNavigation(.object(["unchanged": .bool(true), "version": .string("v1")]))
+        store.suspend()
+        await store.start()
+        XCTAssertEqual(store.activeNavigation.sidebar.map(\.id), ["insight"], "after the App went to the background and came back")
+        await store.reconnect()
+        XCTAssertEqual(store.activeNavigation.sidebar.map(\.id), ["insight"], "after a reconnect")
+        XCTAssertEqual(store.navigationAvailability, .ready)
+    }
+
+    func testTheSidebarListsAreKeptOnThePhoneAndAskedForAgainWithTheirVersionsWhenTheAppStarts() async {
+        func navigation(_ version: String) -> JSONValue {
+            .object([
+                "schemaVersion": .number(1), "available": .bool(true), "updatedAt": .number(5), "version": .string(version),
+                "sidebar": .array([.object([
+                    "id": .string("insight"), "title": .string("insight"), "order": .number(1),
+                    "open": .object(["web": .object(["page": .string("panel"), "target": .string("insight")])])
+                ])]),
+                "views": .array([]), "settings": .array([])
+            ])
+        }
+        let cache = MemoryConversationStorage()
+
+        // A first run reads DSH's entries and the sessions, and the App goes to the background: both are kept with the conversation cache, with the versions the computer gave them.
+        let firstTransport = StoreTransportFixture()
+        await firstTransport.setNavigation(navigation("n1"))
+        await firstTransport.setSessionList(["x", "y"], version: "s1")
+        let first = DuduStore(repository: StoreComputerFixture(), client: firstTransport, conversationStorage: cache)
+        await first.start()
+        XCTAssertEqual(first.activeNavigation.version, "n1")
+        XCTAssertEqual(first.sessions.map(\.id).sorted(), ["x", "y"])
+        await first.flushConversationCache()
+        let kept = await cache.load(for: "local-fixture")
+        XCTAssertEqual(kept?.sessionsVersion, "s1", "a list that was not edited here is kept with its version")
+        XCTAssertNotNil(kept?.navigation)
+        first.suspend()
+
+        // The App is started again where the computer cannot be reached: the sidebar already has both lists.
+        let offlineTransport = StoreTransportFixture()
+        await offlineTransport.failConnections(with: .connectionFailed)
+        let offline = DuduStore(repository: StoreComputerFixture(), client: offlineTransport, conversationStorage: cache)
+        await offline.start()
+        XCTAssertEqual(offline.activeNavigation.sidebar.map(\.id), ["insight"])
+        XCTAssertEqual(offline.navigationAvailability, .ready)
+        XCTAssertEqual(offline.sessions.map(\.id).sorted(), ["x", "y"])
+        offline.suspend()
+
+        // And where it can: the first read of each asks whether the list changed, and what the computer answers "unchanged" to stays.
+        let secondTransport = StoreTransportFixture()
+        await secondTransport.setNavigation(.object(["unchanged": .bool(true), "version": .string("n1")]))
+        await secondTransport.setSessionListUnchanged(version: "s1")
+        let second = DuduStore(repository: StoreComputerFixture(), client: secondTransport, conversationStorage: cache)
+        await second.start()
+        let navigationKnown = await secondTransport.navigationRequests().map { $0["known"]?.stringValue }
+        XCTAssertEqual(navigationKnown.first ?? nil, "n1", "the first read of DSH's entries asks whether they changed")
+        let sessionsKnown = await secondTransport.sessionListRequests().map { $0["known"]?.stringValue }
+        XCTAssertEqual(sessionsKnown.first ?? nil, "s1", "the first read of the sessions asks whether they changed")
+        XCTAssertEqual(second.activeNavigation.sidebar.map(\.id), ["insight"])
+        XCTAssertEqual(second.sessions.map(\.id).sorted(), ["x", "y"])
+        second.suspend()
+    }
+
+    func testNavigationReachesAPhoneThatStartedWithoutTheComputerAndConnectedLater() async {
+        func list(_ version: String) -> JSONValue {
+            .object([
+                "schemaVersion": .number(1), "available": .bool(true), "updatedAt": .number(5), "version": .string(version),
+                "sidebar": .array([.object([
+                    "id": .string("insight"), "title": .string("insight"), "order": .number(1),
+                    "open": .object(["web": .object(["page": .string("panel"), "target": .string("insight")])])
+                ])]),
+                "views": .array([]), "settings": .array([])
+            ])
+        }
+        // The App is started where the computer cannot be reached (2026-12-10: no network, then the way to the computer opens).
+        let transport = StoreTransportFixture()
+        await transport.setNavigation(list("v1"))
+        await transport.failConnections(with: .connectionFailed)
+        let store = DuduStore(repository: StoreComputerFixture(), client: transport)
+        await store.start()
+        XCTAssertNotEqual(store.status, .connected)
+        XCTAssertTrue(store.activeNavigation.sidebar.isEmpty)
+
+        // It goes to the background while it is trying, and comes back with the way open.
+        store.suspend()
+        await transport.failConnections(with: nil)
+        await store.start()
+        XCTAssertEqual(store.status, .connected)
+        XCTAssertEqual(store.activeNavigation.sidebar.map(\.id), ["insight"], "the list the computer has is on the phone once it is connected")
+        XCTAssertEqual(store.navigationAvailability, .ready)
+
+        // The sidebar and the connection both ask for it at once, as they do when the sidebar is open at the moment of connecting.
+        await transport.setNavigation(.object(["unchanged": .bool(true), "version": .string("v1")]))
+        async let first: Void = store.refreshNavigation()
+        async let second: Void = store.refreshNavigation()
+        _ = await (first, second)
+        XCTAssertEqual(store.activeNavigation.sidebar.map(\.id), ["insight"])
+        store.suspend()
+    }
+
+    func testSessionListSendsTheVersionItHoldsAndKeepsItsSessionsWhenTheComputerSaysUnchanged() async {
+        let transport = StoreTransportFixture()
+        await transport.setSessionList(["x", "y"], version: "v1")
+        let store = DuduStore(repository: StoreComputerFixture(), client: transport)
+        await store.start()
+        XCTAssertEqual(Set(store.sessions.map(\.id)), ["x", "y"])
+
+        // Nothing changed: the computer answers so, and the sessions the phone holds stay.
+        await transport.setSessionListUnchanged(version: "v1")
+        await store.refreshSessions(requiringNewRequest: true, quiet: true)
+        XCTAssertEqual(Set(store.sessions.map(\.id)), ["x", "y"])
+        // A new list replaces them, and the version it came with is the one sent next.
+        await transport.setSessionList(["z"], version: "v2")
+        await store.refreshSessions(requiringNewRequest: true, quiet: true)
+        XCTAssertEqual(store.sessions.map(\.id), ["z"])
+        await store.refreshSessions(requiringNewRequest: true, quiet: true)
+
+        let known = await transport.sessionListRequests().map { $0["known"]?.stringValue }
+        XCTAssertNil(known.first ?? nil, "A phone that holds nothing asks for the list.")
+        XCTAssertEqual(Array(known.suffix(3)), ["v1", "v1", "v2"])
+    }
+
+    func testBoardSendsTheVersionItHoldsAndKeepsItsRowsWhenTheComputerSaysUnchanged() async {
+        func board(_ version: String, _ title: String) -> JSONValue {
+            .object([
+                "outcome": .string("success"), "tab": .string("all"), "version": .string(version), "unreadCount": .number(0), "pins": .array([]),
+                "conversations": .array([.object([
+                    "id": .string("issue:1"), "title": .string(title), "sessionId": .string("s1"), "preview": .string(""), "receivedAt": .number(1),
+                    "sessionState": .string("idle"), "deepSleep": .bool(false), "unread": .bool(false), "readSeq": .number(0), "pinned": .bool(false),
+                ])]),
+            ])
+        }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let transport = StoreTransportFixture()
+        let store = DuduStore(repository: StoreComputerFixture(), client: transport)
+        store.activeComputer = Computer(id: "local-fixture", name: "fixture", url: "http://127.0.0.1:3170", lastUsedAt: 0)
+        store.status = .connected
+        let model = BoardModel(storage: FileBoardStorage(directory: directory))
+        model.select(.all)
+
+        await transport.setBoard(board("v1", "first"))
+        await model.refresh(using: store)
+        XCTAssertEqual(model.conversations.map(\.title), ["first"])
+        // Nothing changed: the computer answers so, and the rows the phone holds stay.
+        await transport.setBoard(.object(["unchanged": .bool(true), "version": .string("v1")]))
+        await model.refresh(using: store)
+        XCTAssertEqual(model.conversations.map(\.title), ["first"])
+        XCTAssertEqual(model.state, .loaded)
+        // A new board replaces them, and the version it came with is the one sent next.
+        await transport.setBoard(board("v2", "second"))
+        await model.refresh(using: store)
+        XCTAssertEqual(model.conversations.map(\.title), ["second"])
+        await model.refresh(using: store)
+
+        let known = await transport.boardRequests().map { $0["known"]?.stringValue }
+        XCTAssertEqual(known.count, 4)
+        XCTAssertNil(known[0] ?? nil, "A phone that holds nothing asks for the board.")
+        XCTAssertEqual(Array(known.suffix(3)), ["v1", "v1", "v2"])
+    }
+
+    // MARK: Lists that are read once and then only changed (2026-12-10)
+
+    private func sessionRow(_ id: String, updatedAt: Double, archived: Bool = false) -> JSONValue {
+        var row: [String: JSONValue] = ["id": .string(id), "title": .string(id), "updatedAt": .number(updatedAt), "status": .string("idle")]
+        if archived { row["archived"] = .bool(true) }
+        return .object(row)
+    }
+
+    private func listDelta(base: String, upserts: [(after: String?, row: JSONValue)] = [], removed: [String] = [], count: Int) -> JSONValue {
+        .object([
+            "base": .string(base),
+            "upserts": .array(upserts.map { .object(["after": $0.after.map(JSONValue.string) ?? .null, "row": $0.row]) }),
+            "removed": .array(removed.map(JSONValue.string)),
+            "count": .number(Double(count)),
+        ])
+    }
+
+    func testTheSidebarReadsTheArchivedConversationsApartAndKeepsThemAndAppliesOnlyWhatChangedSinceTheVersionsItHolds() async {
+        let transport = StoreTransportFixture()
+        await transport.setSessionListReply(.object(["sessions": .array([sessionRow("x", updatedAt: 9), sessionRow("y", updatedAt: 8)]), "archived": .bool(false), "version": .string("s1")]))
+        await transport.setArchivedSessionListReply(.object(["sessions": .array([sessionRow("old", updatedAt: 3, archived: true)]), "version": .string("a1")]))
+        let store = DuduStore(repository: StoreComputerFixture(), client: transport)
+        await store.start()
+        XCTAssertEqual(store.sessions.map(\.id), ["x", "y"], "the archived ones are not asked for when the App starts")
+        let started = await transport.sessionListRequests()
+        XCTAssertEqual(started.first?["archived"]?.boolValue, false)
+
+        // A linked archived conversation is read by id before the archived list is requested.
+        let found = await store.findSession("old")
+        XCTAssertEqual(found?.id, "old")
+        XCTAssertEqual(found?.archived, true)
+        let afterLookup = await transport.sessionListRequests()
+        XCTAssertEqual(afterLookup, started)
+        await store.loadArchivedSessions()
+        // They are read again with their version, and what the computer answers "unchanged" to stays.
+        await transport.setArchivedSessionListReply(.object(["unchanged": .bool(true), "version": .string("a1")]))
+        await store.loadArchivedSessions()
+        let archivedKnown = await transport.sessionListRequests().filter { $0["archived"]?.boolValue == true }.map { $0["known"]?.stringValue }
+        XCTAssertEqual(archivedKnown, [nil, "a1"])
+        XCTAssertEqual(store.sessions.map(\.id), ["x", "y", "old"])
+
+        // A conversation changed and one is gone: the computer sends that row and the place of it, not the list, and the archived ones stay.
+        await transport.setSessionListReply(.object([
+            "delta": listDelta(base: "s1", upserts: [(after: nil, row: sessionRow("y", updatedAt: 12))], removed: ["x"], count: 1),
+            "version": .string("s2"),
+        ]))
+        await store.refreshSessions(requiringNewRequest: true, quiet: true)
+        XCTAssertEqual(store.sessions.map(\.id), ["y", "old"])
+        XCTAssertEqual(store.sessions.first?.updatedAt, 12)
+
+        // A delta that is not relative to the list the phone holds, or does not make the list it says, is not applied: the list is read whole.
+        await transport.queueSessionListReplies([
+            .object(["delta": listDelta(base: "other", count: 5), "version": .string("s3")]),
+            .object(["sessions": .array([sessionRow("z", updatedAt: 20), sessionRow("y", updatedAt: 12)]), "archived": .bool(false), "version": .string("s3")]),
+        ])
+        await store.refreshSessions(requiringNewRequest: true, quiet: true)
+        XCTAssertEqual(store.sessions.map(\.id), ["z", "y", "old"])
+        let live = await transport.sessionListRequests().filter { $0["archived"]?.boolValue == false }.map { $0["known"]?.stringValue }
+        XCTAssertEqual(Array(live.suffix(2)), ["s2", nil], "the second read asks for the whole list")
+
+        await transport.emitEvent("sessions.changed", params: .object([
+            "updates": .object(["sessions": .object([
+                "version": .string("s4"),
+                "delta": listDelta(base: "s3", upserts: [(nil, sessionRow("y", updatedAt: 22))], removed: [], count: 2),
+            ])]),
+        ]))
+        XCTAssertEqual(store.sessions.map(\.id), ["y", "z", "old"])
+        let afterEvent = await transport.sessionListRequests().filter { $0["archived"]?.boolValue == false }.map { $0["known"]?.stringValue }
+        XCTAssertEqual(afterEvent, live, "the event is enough to update the list")
+        store.suspend()
+    }
+
+    func testTheArchivedConversationsStayOnThePhoneWithTheirVersionAcrossAStart() async {
+        let cache = MemoryConversationStorage()
+        let firstTransport = StoreTransportFixture()
+        await firstTransport.setSessionListReply(.object(["sessions": .array([sessionRow("x", updatedAt: 9)]), "version": .string("s1")]))
+        await firstTransport.setArchivedSessionListReply(.object(["sessions": .array([sessionRow("old", updatedAt: 3, archived: true)]), "version": .string("a1")]))
+        let first = DuduStore(repository: StoreComputerFixture(), client: firstTransport, conversationStorage: cache)
+        await first.start()
+        await first.loadArchivedSessions()
+        await first.flushConversationCache()
+        let kept = await cache.load(for: "local-fixture")
+        XCTAssertEqual(kept?.archivedSessionsVersion, "a1")
+        first.suspend()
+
+        // Started again where the computer cannot be reached, the conversations are all there; where it can, the next read of the archived ones asks whether they changed.
+        let offlineTransport = StoreTransportFixture()
+        await offlineTransport.failConnections(with: .connectionFailed)
+        let offline = DuduStore(repository: StoreComputerFixture(), client: offlineTransport, conversationStorage: cache)
+        await offline.start()
+        XCTAssertEqual(Set(offline.sessions.map(\.id)), ["x", "old"])
+        offline.suspend()
+
+        let secondTransport = StoreTransportFixture()
+        await secondTransport.setSessionListReply(.object(["unchanged": .bool(true), "version": .string("s1")]))
+        await secondTransport.setArchivedSessionListReply(.object(["unchanged": .bool(true), "version": .string("a1")]))
+        let second = DuduStore(repository: StoreComputerFixture(), client: secondTransport, conversationStorage: cache)
+        await second.start()
+        await second.loadArchivedSessions()
+        let archivedKnown = await secondTransport.sessionListRequests().filter { $0["archived"]?.boolValue == true }.map { $0["known"]?.stringValue }
+        XCTAssertEqual(archivedKnown, ["a1"])
+        XCTAssertEqual(Set(second.sessions.map(\.id)), ["x", "old"])
+        second.suspend()
+    }
+
+    func testTheBoardIsChangedByTheRowsTheComputerSendsAndReadWholeWhenTheyDoNotFit() async throws {
+        func row(_ id: String, _ title: String, at: Double) -> JSONValue {
+            .object([
+                "id": .string(id), "title": .string(title), "sessionId": .string("s-" + id), "preview": .string(""), "receivedAt": .number(at),
+                "sessionState": .string("idle"), "deepSleep": .bool(false), "unread": .bool(false), "readSeq": .number(0), "pinned": .bool(false),
+            ])
+        }
+        func board(_ version: String, _ rows: [JSONValue]) -> JSONValue {
+            .object(["outcome": .string("success"), "tab": .string("all"), "version": .string(version), "unreadCount": .number(0), "pins": .array([]), "conversations": .array(rows)])
+        }
+        func delta(base: String, version: String, upserts: [(after: String?, row: JSONValue)], removed: [String] = [], count: Int) -> JSONValue {
+            .object([
+                "outcome": .string("success"), "tab": .string("all"), "version": .string(version), "unreadCount": .number(1), "pins": .array([.string("issue:1")]),
+                "delta": listDelta(base: base, upserts: upserts, removed: removed, count: count),
+            ])
+        }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let transport = StoreTransportFixture()
+        let store = DuduStore(repository: StoreComputerFixture(), client: transport)
+        store.activeComputer = Computer(id: "local-fixture", name: "fixture", url: "http://127.0.0.1:3170", lastUsedAt: 0)
+        store.status = .connected
+        let model = BoardModel(storage: FileBoardStorage(directory: directory))
+        model.select(.all)
+
+        await transport.setBoard(board("v1", [row("issue:1", "one", at: 3), row("issue:2", "two", at: 2), row("issue:3", "three", at: 1)]))
+        await model.refresh(using: store)
+        XCTAssertEqual(model.conversations.map(\.title), ["one", "two", "three"])
+
+        // Issue 2 got a message and goes to the top, issue 3 is gone: the computer sends that row, where it goes and the ids that are gone.
+        let update = delta(base: "v1", version: "v2", upserts: [(after: nil, row: row("issue:2", "two!", at: 5))], removed: ["issue:3"], count: 2)
+        await model.refresh(using: store, update: update)
+        XCTAssertEqual(model.conversations.map(\.title), ["two!", "one"])
+        XCTAssertEqual(model.pinOrder, ["issue:1"], "what else the answer says is taken as it was")
+        let readsAfterPush = await transport.boardRequests()
+        XCTAssertEqual(readsAfterPush.count, 1, "a matching event does not trigger board.list")
+
+        // A delta that is not relative to the board the phone holds is not applied: the board is read whole, without the version.
+        await transport.queueBoardReplies([
+            delta(base: "elsewhere", version: "v3", upserts: [], count: 9),
+            board("v3", [row("issue:4", "four", at: 9)]),
+        ])
+        await model.refresh(using: store)
+        XCTAssertEqual(model.conversations.map(\.title), ["four"])
+        let known = await transport.boardRequests().map { $0["known"]?.stringValue }
+        XCTAssertEqual(Array(known.suffix(2)), ["v2", nil])
+
+        // Restore through the real storage path using a snapshot with the negotiated version.
+        let reopenedDirectory = directory.appendingPathComponent("reopened")
+        try await FileBoardStorage(directory: reopenedDirectory).save(BoardSnapshot(
+            computerID: "local-fixture", conversationsByTab: ["all": model.conversations],
+            pins: model.pinOrder, unreadCount: model.unreadCount, boardVersion: "v3"
+        ))
+        let reopened = BoardModel(storage: FileBoardStorage(directory: reopenedDirectory))
+        reopened.select(.all)
+        await transport.queueBoardReplies([.object(["unchanged": .bool(true), "version": .string("v3")])])
+        await reopened.refresh(using: store)
+        XCTAssertEqual(reopened.conversations.map(\.title), ["four"])
+        let reopenedRequests = await transport.boardRequests()
+        XCTAssertEqual(reopenedRequests.last?["known"]?.stringValue, "v3")
+    }
+
+    func testTheInboxKeepsItsPageWhenUnchangedAndAppliesAnEventWithoutAnotherListRequest() async {
+        func record(_ id: Int, _ title: String) -> JSONValue {
+            .object(["id": .number(Double(id)), "connector": .string("mail"), "connectorName": .string("Mail"), "title": .string(title)])
+        }
+        func page(_ version: String, _ titles: [String]) -> JSONValue {
+            .object([
+                "outcome": .string("success"), "version": .string(version), "total": .number(Double(titles.count)), "unreadCount": .number(Double(titles.count)),
+                "items": .array(titles.enumerated().map { record($0.offset + 1, $0.element) }),
+            ])
+        }
+        let transport = StoreTransportFixture()
+        let store = DuduStore(repository: StoreComputerFixture(), client: transport)
+        store.activeComputer = Computer(id: "local-fixture", name: "fixture", url: "http://127.0.0.1:3170", lastUsedAt: 0)
+        store.status = .connected
+        let inbox = CollectorModel()
+
+        await transport.setInbox(page("i1", ["a", "b"]))
+        await inbox.refresh(.todo, using: store)
+        XCTAssertEqual(inbox.items.map(\.title), ["a", "b"])
+        XCTAssertEqual(inbox.unreadCount, 2)
+
+        // Nothing changed: the page and the count stay.
+        await transport.setInbox(.object(["unchanged": .bool(true), "version": .string("i1")]))
+        await inbox.refresh(.todo, using: store)
+        XCTAssertEqual(inbox.items.map(\.title), ["a", "b"])
+        XCTAssertEqual(inbox.unreadCount, 2)
+        XCTAssertEqual(inbox.state, .loaded)
+
+        await inbox.refresh(.todo, using: store, update: .object([
+            "outcome": .string("success"), "version": .string("i2"), "total": .number(2), "unreadCount": .number(1),
+            "delta": .object([
+                "base": .string("i1"), "count": .number(2), "removed": .array([]),
+                "upserts": .array([.object(["after": .number(1), "row": record(2, "b edited")])]),
+            ]),
+        ]))
+        XCTAssertEqual(inbox.items.map(\.title), ["a", "b edited"])
+        XCTAssertEqual(inbox.unreadCount, 1)
+        let readsAfterPush = await transport.inboxRequests()
+        XCTAssertEqual(readsAfterPush.count, 2)
+        await transport.setInbox(.object(["unchanged": .bool(true), "version": .string("i2")]))
+        await inbox.refresh(.todo, using: store)
+        let known = await transport.inboxRequests().map { $0["known"]?.stringValue }
+        XCTAssertEqual(known, [nil, "i1", "i2"])
+    }
+
     func testRenamingAndDeletingAWorkspaceAndUnarchivingGoThroughThePlugin() async {
         let transport = StoreTransportFixture()
         let store = DuduStore(repository: StoreComputerFixture(), client: transport)
@@ -2423,9 +2879,23 @@ private actor StoreTransportFixture: DuduTransport {
     private var extraListedRows: [JSONValue] = []
     private var createdWorkspaces: [String: String] = [:]
     private var navigationReply: JSONValue?
+    private var navigationParams: [[String: JSONValue]] = []
+    private var boardReply: JSONValue?
+    private var sessionListReply: JSONValue?
+    private var sessionListParams: [[String: JSONValue]] = []
+    private var boardParams: [[String: JSONValue]] = []
+    /// What a computer that knows `sessions.archived` answers when asked for the archived conversations.
+    private var archivedListReply: JSONValue?
+    /// Answers given one by one (the last one for good): a computer that sends a delta and, when it is refused, the whole list.
+    private var sessionListQueue: [JSONValue] = []
+    private var boardQueue: [JSONValue] = []
+    private var inboxReply: JSONValue?
+    private var inboxParams: [[String: JSONValue]] = []
     private var queues: [String: [JSONValue]] = [:]
     private var historyReplies: [String: JSONValue] = [:]
     private var historyPage: JSONValue?
+    /// What the computer's `ready` said of the connection: nil is a computer that says nothing, as every test but the Relay one has it.
+    private var readyTextOnly: Bool?
 
     func connect(
         endpoint: ConnectionEndpoint,
@@ -2462,6 +2932,10 @@ private actor StoreTransportFixture: DuduTransport {
     func request(_ method: String, params: [String: JSONValue], timeoutSeconds: UInt64) async throws -> JSONValue {
         requestCounts[method, default: 0] += 1
         if method == "session.send" { sendRequests.append(params) }
+        if method == "navigation.get" { navigationParams.append(params) }
+        if method == "board.list" { boardParams.append(params) }
+        if method == "session.list" { sessionListParams.append(params) }
+        if method == "inbox.list" { inboxParams.append(params) }
         let listedSessions = method == "session.list" ? ["a", "b", "c"].map { summary($0) } + extraListedRows : []
         if ["session.rename", "session.pin", "session.archive"].contains(method) {
             changeRequests.append((method, params))
@@ -2481,7 +2955,15 @@ private actor StoreTransportFixture: DuduTransport {
         case "assistant.open":
             return summary("assistant")
         case "session.list":
-            return .array(listedSessions)
+            if params["archived"]?.boolValue == true, let archivedListReply { return archivedListReply }
+            if !sessionListQueue.isEmpty { return sessionListQueue.count > 1 ? sessionListQueue.removeFirst() : sessionListQueue[0] }
+            return sessionListReply ?? .array(listedSessions)
+        case "session.summary":
+            if let id = params["id"]?.stringValue,
+               let row = (archivedListReply?["sessions"]?.arrayValue ?? []).first(where: { $0["id"]?.stringValue == id }) {
+                return row
+            }
+            throw DuduFailure.remote("UNSUPPORTED")
         case "session.search":
             return .object([
                 "items": .array([.object(["session": summary("a"), "snippet": params["query"] ?? .string("")])]),
@@ -2489,6 +2971,11 @@ private actor StoreTransportFixture: DuduTransport {
             ])
         case "navigation.get":
             return navigationReply ?? .object([:])
+        case "board.list":
+            if !boardQueue.isEmpty { return boardQueue.count > 1 ? boardQueue.removeFirst() : boardQueue[0] }
+            return boardReply ?? .object([:])
+        case "inbox.list":
+            return inboxReply ?? .object([:])
         case "session.watch":
             let id = params["id"]!.stringValue!
             watchIDs[id] = params["watchId"]?.stringValue
@@ -2609,6 +3096,15 @@ private actor StoreTransportFixture: DuduTransport {
     }
     func holdNextConnection() { shouldHoldConnection = true }
     func stopHoldingConnections() { shouldHoldConnection = false }
+    /// The next `ready` says the connection came through Relay (`textOnly: true`) or not.
+    func answerReady(textOnly: Bool) { readyTextOnly = textOnly }
+
+    func resolvedEndpoint() async -> ConnectionEndpoint? {
+        guard let readyTextOnly,
+              var endpoint = try? ConnectionEndpoint.parse("http://127.0.0.1:3170/?pair=" + String(repeating: "a", count: 43)) else { return nil }
+        endpoint.textOnly = readyTextOnly
+        return endpoint
+    }
     func failNextRequest(_ method: String, with failure: DuduFailure, disconnecting: Bool = false) {
         nextRequestFailures[method] = (failure, disconnecting)
     }
@@ -2636,6 +3132,21 @@ private actor StoreTransportFixture: DuduTransport {
     func listSession(_ id: String) { extraListedRows.append(summary(id)) }
     func watchID(for id: String) -> String? { watchIDs[id] }
     func setNavigation(_ reply: JSONValue) { navigationReply = reply }
+    func navigationRequests() -> [[String: JSONValue]] { navigationParams }
+    func setBoard(_ reply: JSONValue) { boardReply = reply }
+    /// What a computer that knows `sessions.version` answers: an object with the list and its version, or `unchanged`.
+    func setSessionList(_ ids: [String], version: String) {
+        sessionListReply = .object(["sessions": .array(ids.map { summary($0) }), "version": .string(version)])
+    }
+    func setSessionListUnchanged(version: String) { sessionListReply = .object(["unchanged": .bool(true), "version": .string(version)]) }
+    func sessionListRequests() -> [[String: JSONValue]] { sessionListParams }
+    func setSessionListReply(_ reply: JSONValue) { sessionListReply = reply }
+    func queueSessionListReplies(_ replies: [JSONValue]) { sessionListQueue = replies }
+    func setArchivedSessionListReply(_ reply: JSONValue) { archivedListReply = reply }
+    func queueBoardReplies(_ replies: [JSONValue]) { boardQueue = replies }
+    func setInbox(_ reply: JSONValue) { inboxReply = reply }
+    func inboxRequests() -> [[String: JSONValue]] { inboxParams }
+    func boardRequests() -> [[String: JSONValue]] { boardParams }
     /// A conversation that has no message yet, as the host lists it.
     func listBlankSession(_ id: String, workspaceId: String) {
         extraListedRows.append(.object([

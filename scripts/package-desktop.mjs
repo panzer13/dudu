@@ -5,23 +5,34 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import { writeClient, writePhonePages } from './build-client.mjs';
+import { buildRelayEnrollment, verifyPackagedEnrollment } from './build-relay-enrollment.mjs';
 import { collectNotices } from './licenses.mjs';
 import { prepareOar } from '../packages/oar-adapter/build.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+// Keep the release seed out of package hooks, npm and the packaged plugin load check.
+const releaseSeed = process.env.DUDU_RELAY_RELEASE_SEED;
+delete process.env.DUDU_RELAY_RELEASE_SEED;
+if (process.env.DUDU_RELAY_REQUIRE_ENROLLMENT === '1' && !releaseSeed) {
+  throw new Error('An official release requires DUDU_RELAY_RELEASE_SEED.');
+}
 // Recheck the official source and every patch before bundling, even after a source edit or --ignore-scripts install.
 await prepareOar();
 const plugin = join(root, 'host', 'dudu-plugin');
 const { version } = JSON.parse(await readFile(join(plugin, 'package.json'), 'utf8'));
+const enrollment = releaseSeed && { batch: version, seed: releaseSeed, origin: process.env.DUDU_RELAY_BUILD_ORIGIN };
 const output = join(root, '.local', 'release');
 await mkdir(output, { recursive: true });
 const runtime = join(plugin, 'dist');
 await rm(runtime, { recursive: true, force: true });
 await mkdir(runtime);
+if (enrollment) {
+  await buildRelayEnrollment({ output: join(runtime, 'relay-enrollment'), ...enrollment });
+}
 const copied = new Set();
 // Bundle runtime dependencies that Desktop cannot resolve from the source repository's node_modules.
 // The licenses of everything inside the bundles travel with the plugin.
-const bundled = new Set(['providers/oar-runtimes.mjs', 'providers/oar-pi.mjs', 'providers/mcp-stdio.mjs', 'providers/stats.mjs', 'assistant/dashboard/engine.mjs', 'assistant/connectors/mcp.mjs', 'assistant/inbox/submission.mjs', 'assistant/sessions/activity-projection.mjs', 'native-markdown-images.mjs', 'assistant/schedule/cron.mjs', 'providers/quota/system-proxy.mjs']);
+const bundled = new Set(['providers/oar-runtimes.mjs', 'providers/oar-pi.mjs', 'providers/mcp-stdio.mjs', 'providers/stats.mjs', 'providers/codex-speed.mjs', 'assistant/dashboard/engine.mjs', 'assistant/connectors/mcp.mjs', 'assistant/inbox/submission.mjs', 'assistant/sessions/activity-projection.mjs', 'markdown-video-links.mjs', 'native-markdown-images.mjs', 'assistant/schedule/cron.mjs', 'providers/quota/system-proxy.mjs']);
 const noticeBlocks = [];
 async function bundleRuntime(file) {
   const target = join(runtime, file);
@@ -95,6 +106,10 @@ try {
   ], { cwd: check, env: { ...process.env, NODE_PATH: '' }, timeout: 20_000, stdio: ['ignore', 'pipe', 'pipe'] });
   // The guide 嘟嘟 reads to write a widget (WIDGETS.md, in the package root) must be in the package.
   await readFile(join(check, 'node_modules', 'dsh-dudu', 'WIDGETS.md'));
+  if (enrollment) {
+    await verifyPackagedEnrollment(join(check, 'node_modules', 'dsh-dudu', 'dist'), enrollment);
+    console.log('Packaged Relay enrollment helper verified.');
+  }
   console.log('Packaged desktop plugin imports successfully outside the source repository.');
   await copyFile(join(root, 'desktop', 'README.md'), join(folder, 'README.md'));
   const archive = join(output, `dudu-desktop-${version}.zip`);

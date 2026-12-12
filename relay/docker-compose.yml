@@ -1,0 +1,39 @@
+# One container, behind the host's nginx (see README.md). Both ports are published on the host's
+# loopback only: 8080 is the relay for nginx, 8081 is the admin listener (counters, no authentication)
+# and must never be reachable from outside.
+services:
+  relay:
+    build: .
+    image: dudu-relay:local
+    restart: unless-stopped
+    environment:
+      RELAY_DOMAIN: dudu-relay.nature-lang.cn
+      RELAY_MODE: text # "full" lifts the text-only rules, for a relay run for oneself
+      RELAY_IMAGE_HOSTS: "${RELAY_IMAGE_HOSTS:-}"
+      RELAY_LISTEN: 0.0.0.0:8080
+      RELAY_ADMIN: 0.0.0.0:8081 # the container's own address (Relay warns about a non-loopback admin address); published on 127.0.0.1 only, below
+      # Docker's bridge gateway is a private address, so the default RELAY_TRUSTED_PROXIES
+      # already trusts nginx's X-Forwarded-For. Narrow it if the host has other things on those ranges:
+      # RELAY_TRUSTED_PROXIES: 172.16.0.0/12
+      # Limits (defaults for a 3 Mbit/s, 300 GB server; see README.md for the full list):
+      # RELAY_RATE_GLOBAL: 2Mbit
+      # RELAY_QUOTA_GLOBAL: 250GB
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8081:8081"
+    volumes:
+      - relay-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: 20m
+        max-file: "7"
+
+volumes:
+  relay-data:

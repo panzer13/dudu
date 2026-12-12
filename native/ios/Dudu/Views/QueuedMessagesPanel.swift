@@ -187,8 +187,9 @@ private struct QueuedImageThumbnail: View {
     @State private var image: PreparedPhotoImage?
     @State private var presented = false
 
+    /// Refresh an empty tile when the connection gains image access.
     private var loadKey: String {
-        "\(access?.target.computerID ?? ""):\(access?.target.sessionID ?? ""):\(attachment.id ?? ""):\(access?.connected == true)"
+        "\(access?.target.computerID ?? ""):\(access?.target.sessionID ?? ""):\(attachment.id ?? ""):\(access?.connected == true):\(access?.allowsImages == true)"
     }
 
     var body: some View {

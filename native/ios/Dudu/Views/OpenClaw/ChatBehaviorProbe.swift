@@ -81,7 +81,7 @@ extension View {
     @ViewBuilder
     func chatBehaviorProbeScroll() -> some View {
         #if DEBUG && os(iOS)
-        if let recorder = ChatBehaviorRecorder.shared {
+        if #available(iOS 18.0, *), let recorder = ChatBehaviorRecorder.shared {
             onScrollPhaseChange { _, phase in
                 recorder.event(["e": "phase", "v": String(describing: phase)])
             }

@@ -1967,6 +1967,23 @@
         }
       }
     },
+    "本月 Relay 流量已用完": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本月 Relay 流量已用完"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This month’s Relay traffic is used up."
+          }
+        }
+      }
+    },
     "配置加载失败": {
       "extractionState": "manual",
       "localizations": {
@@ -1997,6 +2014,91 @@
           "stringUnit": {
             "state": "translated",
             "value": "DSH settings"
+          }
+        }
+      }
+    },
+    "Relay 模式下无法传输图片": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Relay 模式下无法传输图片"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Images can’t be transferred over Relay."
+          }
+        }
+      }
+    },
+    "Relay 模式下无法传输视频": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Relay 模式下无法传输视频"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Videos can’t be transferred over Relay."
+          }
+        }
+      }
+    },
+    "Relay 模式下无法打开此页面": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Relay 模式下无法打开此页面"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This page can’t be opened over Relay."
+          }
+        }
+      }
+    },
+    "Relay 连接无法传输图片、视频等文件": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Relay 连接无法传输图片、视频等文件"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Relay can’t transfer images, videos, or other files."
+          }
+        }
+      }
+    },
+    "Relay 连接无法传输视频和文件": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Relay 连接无法传输视频和文件"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Relay can’t transfer videos or files."
           }
         }
       }
@@ -3935,6 +4037,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "Completed in {0}"
+          }
+        }
+      }
+    },
+    "已交接": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已交接"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Context handoff"
+          }
+        }
+      }
+    },
+    "已交接，从 {0} 到 {1}": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已交接，从 {0} 到 {1}"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Context handoff, from {0} to {1}"
           }
         }
       }

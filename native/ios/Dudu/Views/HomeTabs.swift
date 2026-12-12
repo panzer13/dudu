@@ -12,7 +12,38 @@ struct HomeTabs<Board: View, Inbox: View, Tasks: View, Settings: View>: View {
     @ViewBuilder var tasks: () -> Tasks
     @ViewBuilder var settings: () -> Settings
 
+    @ViewBuilder
     var body: some View {
+        if #available(iOS 18.0, *), !DuduCompat.usesLegacyPaths {
+            modernTabs
+        } else {
+            legacyTabs
+        }
+    }
+
+    /// iOS 17: the same four items through `tabItem`, which iOS 18's `Tab` replaces.
+    private var legacyTabs: some View {
+        TabView(selection: $selection) {
+            page(board())
+                .tabItem { tabLabel(.board, outline: .issueStatus, filled: Image("Home-BoardSelected"), renderingMode: .original) }
+                .tag(HomeTab.board)
+                .badge(boardUnread)
+            page(inbox())
+                .tabItem { tabLabel(.inbox, outline: "Home-InboxOutline", filled: "Home-InboxSelected") }
+                .tag(HomeTab.inbox)
+                .badge(inboxUnread)
+            page(tasks())
+                .tabItem { tabLabel(.tasks, outline: .schedule, filled: Image("Home-TasksSelected"), renderingMode: .original) }
+                .tag(HomeTab.tasks)
+            page(settings())
+                .tabItem { tabLabel(.settings, outline: "Home-SettingsOutline", filled: "Home-SettingsSelected") }
+                .tag(HomeTab.settings)
+        }
+        .tint(DuduStyle.ink)
+    }
+
+    @available(iOS 18.0, *)
+    private var modernTabs: some View {
         TabView(selection: $selection) {
             Tab(value: HomeTab.board) {
                 page(board())

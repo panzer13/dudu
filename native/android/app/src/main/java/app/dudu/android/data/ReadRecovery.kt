@@ -10,6 +10,7 @@ suspend fun <T> retryConnectionRead(
     isCurrent: () -> Boolean,
     wait: suspend (Long) -> Unit = { delay(it) },
     onRetry: () -> Unit = {},
+    shouldRetry: (Exception) -> Boolean = { true },
     read: suspend () -> T,
 ): T {
     var attempt = 0
@@ -24,7 +25,7 @@ suspend fun <T> retryConnectionRead(
         } catch (error: Exception) {
             currentCoroutineContext().ensureActive()
             if (!isCurrent()) throw CancellationException("Read target changed")
-            if (error is CancellationException) throw error
+            if (error is CancellationException || !shouldRetry(error)) throw error
             onRetry()
             DuduLog.failure("read.retry", error)
             attempt++

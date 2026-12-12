@@ -3213,3 +3213,21 @@ iPhone：`DuduStore.consume` → `boardChanges` → `DuduRootView` 立刻 `board
 **有意没改：** 设置页等的系统返回键（主人 11-21 决定留系统的，边缘滑动才可用）；附件弹窗的「返回 + 标题」头（`ComposerAttachmentSheet`、安卓 `ConversationControls`，主人 11-19 要求恢复原样）；行尾的「已选」勾（18–20pt）、输入框的清除 ×、标签和角标上的小 ×、移除附件的 ×、提示条、菜单里的图标；安卓新建事项的蓝底白勾（`FormSheetBar`：蓝色是「可以点」的标志，圆是 32dp，22dp 的图放不下）。
 **看过什么：** `npm run native:build`（Release）和 `npm run android:build`（含单元测试和 lint）通过；方案图是代码画的（`.local/designs/sheet-icons-2026-11-28/`），不是 App 的截图。
 **没看过：** 两个 App 里实际的样子（真机、模拟器都没看）；iOS 26 的玻璃按钮在 22pt 图标下圆的大小有没有变（按画布 20pt 推算不变）。
+
+## iOS 17 兼容（2026-12-09）
+
+主人要求兼容 iOS 17（原来最低 iOS 18）。`project.yml` 的部署目标改为 17.0；iOS 18 才有的 API 只通过 `Views/LegacyScroll.swift` 里的包装使用，iOS 18 及以上仍调用 SwiftUI 原来的修饰器，iOS 17 走另一套实现（规则见 `native/ios/AGENTS.md`）。玻璃效果不受影响：它本来就按 iOS 26 分支，iOS 17 和 iOS 18–25 一样走回退。
+
+**改了什么：** `onScrollGeometryChange` / `onScrollPhaseChange`（聊天历史、加载更早消息、看板）在 iOS 17 由 `LegacyScrollObserver` 读取滚动视图（KVO 偏移、尺寸、inset，阶段来自滚动视图自己的拖动手势）；回复右滑和行左滑的手势规则抽成 `ReplyPanRules` / `SwipeRowPanRules`，iOS 17 用 `LegacyPanGesture` 把同一个识别器加到列表的滚动视图上；`Tab` 改 `tabItem`；`onScrollVisibilityChange` 改 `onAppear`；`defaultScrollAnchor(_:for:)` 改成不分角色的版本；`presentationSizing(.fitted)` 改成按内容测高的 detent；`searchPresentationToolbarBehavior` 只在 17.1 及以上用。共用的 `ScrollPhase` / `ScrollGeometry` 换成自己的 `ChatScrollPhase` / `ChatScrollMetrics`（`chatReaderScrollReleasesFollow` 的单元测试不用改，两条用例通过）。
+
+**看过什么（iOS 27.0 模拟器，真触摸，`-dudu-legacy-paths` 让新系统走 iOS 17 的路径）：** Xcode 27.2 没有 iOS 17 的模拟器运行时，Apple 的下载地址要登录开发者账号，所以没有在 iOS 17 上跑过。同一批脚本在 iOS 18 路径（基线）和 iOS 17 路径各跑一遍：900 行长对话从 3 到 40 次甩动后点回到底部（6 轮，两边都回到底部并停住）、反复拖回底部、流式回复时跟随和上滑阅读、加载更早消息时保持阅读位置、看板行左滑出动作和纵向拖动不出动作、略斜的横滑页面不动、嘟嘟会话里回复的右滑（短拖不回复、长拖填入 @）；看板截图两边逐像素相同；两种路径读到的滚动几何（内容高、偏移、视口、上下 inset）在同一场景里相同。DEBUG 记录的观察器开销：每次滑动停下共 2.5–5 毫秒主线程时间（24 次，中位 4.0 毫秒）。Debug 和 Release 配置的模拟器构建通过（产物 MinimumOSVersion 17.0）。
+
+**修过的两个错：** 一是曾用“偏移在没有手指时变化”判断程序动画滚动，把布局自己的修正当成了滚动，打开长对话时释放了跟随（停在中间），已删除这个判断；二是手指抬起后第一个 tick 把还没结算的 `interacting` 当成“手指又按下”，阶段卡住，之后的拖动不再释放跟随（第一次回到底部后再上滑看不到回底按钮），已改用单独的“手指是否按着”状态。两个都是模拟器里的真触摸才发现的。
+
+**没看过：** 真正的 iOS 17 系统（SwiftUI 的 List、键盘避让、标签栏、搜索栏在 17 上的行为）；任何真机；滑动流畅度的帧率数据（模拟器的 `XCTHitchMetric` 不产出数据，只有上面的主线程开销和脚本里的回底耗时，后者两边都在 1.2–2.3 秒，一次 40 次甩动后 iOS 17 路径 2.3 秒对基线 1.4 秒，单次样本、含测试查询的开销，没有定论）；连接器弹窗的 detent 高度（要连真实电脑才能打开，只验证了编译）；回复右滑时圆圈的动画截图没抓到（只验证了结果）。已知的差别：iOS 17 没有 `animating` 阶段，状态栏点一下回到顶部不会释放跟随；转发确认页的滚动锚点在 17 上同时影响初始位置；iOS 17.0 搜索文件时系统会隐藏标题。
+
+**补充：真实 iOS 17.5 模拟器（2026-12-09 夜）：** Xcode 27.2 的下载列表里没有 iOS 17 运行时。主人用自己的 Apple 开发者账号从 developer.apple.com/download/all 下载了 `iOS 17.5 Simulator Runtime.dmg`（7,336,630,623 字节，和 Apple 目录里写的一致），用 `xcrun simctl runtime add` 装进了 Xcode 27.2（签名校验通过，iOS 17.5 build 21F79，Ready）。随后在 iPhone 15 Pro / iOS 17.5 模拟器上，用真触摸把上面同一批脚本重跑了一遍：长对话打开在底部；3 到 40 次甩动后点回到底部（6 轮）、拖回底部（3 轮）、流式回复时跟随和上滑阅读、加载更早消息时保持阅读位置；看板行左滑出动作、纵向拖动不出动作、略斜的横滑页面不动；嘟嘟会话里回复右滑（长拖填入 @DUD-9）。共 8 条，全部通过。看板、左滑和回复之后的截图在 iOS 17.5 上都正常，标签栏是经典的平铺样式，顶部按钮是平的灰色胶囊，没有错位和缺图。点回到底部按钮到真正回到底部的耗时是 1.0–3.9 秒（iOS 27 上是 1.2–1.5 秒）：17.5 慢一些，但计时含测试工具的界面查询，两边机型也不同，不是手机上的帧率。空闲 CPU 和 iOS 27 相当，没有空转。
+
+测试工具在 iOS 17.5 上每个动作后都要等 60 秒的“动画完成”（界面里有一个不结束的动画，iOS 27 上不等），临时测试里用 `.local/ui-touch/Tests/QuiescenceKiller.swift` 把 XCUIAutomation 的两个跳过标志设为 YES；它只在 iOS 18 以下启用。
+
+仍然没看过：真机；手机上的帧率（模拟器的 `XCTHitchMetric` 不出数据）；iOS 17.0 到 17.4（只有 17.5）；连接器弹窗的 detent 高度（要连真实电脑）；VoiceOver。

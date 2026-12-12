@@ -37,6 +37,18 @@ test('the activity reader takes what DSH 0.2.2 and DSH 0.2.1 give back from regi
   assert.equal(activityReaderOf(unregister, undefined), undefined);
 });
 
+test('board preview positions refer to messages even when a later question is the unread boundary', () => {
+  const answer = complete(projection.init(), message(4, 'Previous answer'));
+  const prompt = projection.apply(answer, {
+    type: 'user/message', surfaceOp: 'append', seq: 6, time: 1006,
+    data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Follow up' }] },
+  });
+  const waiting = projection.apply(prompt, { type: 'approval/asked', seq: 7, time: 1007, data: {} });
+  assert.equal(waiting.messageSeq, 4);
+  assert.deepEqual(waiting.ownMessage, { seq: 6, at: 1006, text: 'Follow up' });
+  assert.equal(waiting.seq, 7);
+});
+
 test('only completed visible answers, questions and errors advance unread; reading never answers a question', () => {
   let state = projection.init();
   for (const event of [

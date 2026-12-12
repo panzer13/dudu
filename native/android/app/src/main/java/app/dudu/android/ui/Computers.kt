@@ -2,40 +2,32 @@
 
 package app.dudu.android.ui
 
+import android.content.ClipData
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.dudu.android.*
 import app.dudu.android.data.*
-
-private data class AddressDraft(val kind: String, val value: String)
-
-/** The address of a computer without its scheme (the iPhone's `shortAddress`): what the computer rows and 已连接 · {0} say. */
-private fun shortAddress(origin: String?) = origin.orEmpty().replace(Regex("^https?://"), "")
 
 /** The settings' own row of a card: the glyph in a 28 dp column, the 15 medium title, what the row ends with (the iPhone's settings rows, 58 dp at least). */
 @Composable
@@ -82,7 +74,8 @@ fun ComputerList(state: UiState, model: DuduViewModel, selected: () -> Unit = mo
                 Box(Modifier.width(28.dp), contentAlignment = Alignment.Center) { Glyph(DuduGlyphs.computer, size = 22) }
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     Text(computer.name, fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    val address = shortAddress(endpoint?.origin)
+                    // The address in use without its scheme (the iPhone's `shortAddress`); a Relay route is only ever called Relay.
+                    val address = endpoint?.displayAddress.orEmpty()
                     Text(if (state.computerId == computer.id && state.connected) w("已连接 · {0}").replace("{0}", address) else address,
                         color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
                 }
@@ -137,54 +130,19 @@ fun ComputersScreen(state: UiState, model: DuduViewModel) {
 }
 
 /**
- * A computer's connection, the iPhone's `ComputerConnectionView`: 连接状态 (a dot, 已连接 · {address}, 正在连接… or 未连接), its addresses (内网地址 / 公网地址, 使用中 by the one in use, the
- * address itself in monospace). The checkmark saves edits made directly in the address rows.
+ * A computer's connection, the iPhone's `ComputerConnectionView`: 连接状态 (a dot, 已连接 · {address}, 正在连接… or 未连接), its read-only addresses synced from the computer (内网地址 / 公网地址,
+ * 使用中 by the one in use, the address itself in monospace). Relay shows its copyable computer ID.
  */
 @Composable
 fun ComputerScreen(route: Route, state: UiState, model: DuduViewModel) {
     val saved = state.computers.find { it.id == route.target }
     val endpoint = remember(saved?.link) { saved?.let { runCatching { Endpoint.parse(it.link) }.getOrNull() } }
-    val canEdit = endpoint?.deviceId != null
-    val original = remember(endpoint, canEdit) {
-        endpoint?.addresses.orEmpty().map { AddressDraft(it.kind, it.origin) }.toMutableList().apply {
-            if (canEdit && none { it.kind == "lan" }) add(0, AddressDraft("lan", ""))
-            if (canEdit && none { it.kind == "public" }) add(AddressDraft("public", ""))
-        }
-    }
-    var drafts by remember(saved?.id) { mutableStateOf<List<AddressDraft>?>(null) }
-    val fields = drafts ?: original
+    val addresses = endpoint?.addresses.orEmpty()
     val active = state.computerId == saved?.id
     val connecting = active && state.connectionInFlight
     val connected = active && state.connected
-    val actions = rememberActions()
-    val focus = LocalFocusManager.current
-    PreventSheetDismiss(actions.busy)
-    LaunchedEffect(actions.error) {
-        actions.error?.let(model::failureToast)
-        actions.error = null
-    }
-    Page(saved?.name ?: route.title, { if (!actions.busy) model.backRoute() }, nested = true, background = settingsCanvas(), top = {
-        IconButton(onClick = {
-            if (saved != null && drafts != null) {
-                focus.clearFocus()
-                actions.run {
-                    val addresses = try {
-                        fields.filter { it.value.isNotBlank() }.map { ConnectionAddress.parse(it.value, it.kind) }
-                    } catch (_: Exception) { throw ApiFailure("INVALID_LINK") }
-                    DuduLog.record("computer.addresses.save", counts = mapOf(
-                        "lanAddressCount" to addresses.count { it.kind == "lan" }.toLong(),
-                        "publicAddressCount" to addresses.count { it.kind == "public" }.toLong()))
-                    model.updateConnectionAddresses(saved.id, addresses)
-                    drafts = null
-                }
-            }
-        }, enabled = canEdit && drafts != null && !actions.busy && !connecting,
-            modifier = Modifier.size(44.dp).duduGlass(CircleShape, glass()).testTag("save-addresses")) {
-            if (actions.busy) DeliveryLoadingMark(modifier = Modifier.size(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
-            else BarGlyph(DuduGlyphs.check, w("保存"))
-        }
-    }) {
-        if (saved != null) Column(Modifier.fillMaxSize().imePadding().verticalScroll(rememberScrollState())
+    Page(saved?.name ?: route.title, model::backRoute, nested = true, background = settingsCanvas()) {
+        if (saved != null) Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())
             .padding(start = 18.dp, end = 18.dp, top = 16.dp, bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(22.dp)) {
             InsetCard {
                 Row(Modifier.fillMaxWidth().padding(16.dp).testTag("computer-connection-state"), verticalAlignment = Alignment.CenterVertically,
@@ -193,50 +151,29 @@ fun ComputerScreen(route: Route, state: UiState, model: DuduViewModel) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         if (!connecting) Box(Modifier.size(6.dp).background(if (connected) Color(0xFF34C759) else MaterialTheme.colorScheme.onSurfaceVariant, CircleShape))
                         Text(when {
-                            connected -> w("已连接 · {0}").replace("{0}", shortAddress(endpoint?.origin))
+                            connected -> w("已连接 · {0}").replace("{0}", endpoint?.displayAddress.orEmpty())
                             connecting -> w("正在连接…")
                             else -> w("未连接")
                         }, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (addresses.isNotEmpty()) Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(w("连接地址"), Modifier.padding(start = 16.dp), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 InsetCard {
                     Column(Modifier.padding(horizontal = 16.dp)) {
-                        fields.forEachIndexed { index, address ->
+                        addresses.forEachIndexed { index, address ->
                             if (index > 0) HorizontalDivider(thickness = .5.dp, color = MaterialTheme.colorScheme.outlineVariant)
                             Column(Modifier.fillMaxWidth().padding(vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                val title = if (address.kind == "lan") w("内网地址") else w("公网地址")
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(title, Modifier.weight(1f), fontSize = 15.sp)
-                                    if (connected && address.value == endpoint?.origin)
+                                    Text(when (address.kind) { ConnectionAddress.RELAY -> Relay.NAME; "lan" -> w("内网地址"); else -> w("公网地址") }, Modifier.weight(1f), fontSize = 15.sp)
+                                    if (connected && address.origin == endpoint?.origin)
                                         Text(w("使用中"), Modifier.testTag("computer-address-in-use"), fontSize = 12.sp)
                                 }
-                                if (canEdit) {
-                                    var focused by remember(index) { mutableStateOf(false) }
-                                    val style = MaterialTheme.typography.bodyLarge.copy(fontSize = 11.sp, lineHeight = 15.sp,
-                                        fontFamily = FontFamily.Monospace)
-                                    BasicTextField(address.value, { value ->
-                                        val updated = fields.toMutableList()
-                                        updated[index] = address.copy(value = value)
-                                        drafts = updated.takeUnless { it == original }
-                                    }, Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }
-                                        .semantics { contentDescription = title }.testTag("address-${address.kind}-$index"),
-                                        enabled = !actions.busy && !connecting, singleLine = true,
-                                        textStyle = style.copy(color = if (focused) MaterialTheme.colorScheme.onSurface
-                                            else MaterialTheme.colorScheme.onSurfaceVariant),
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                                        cursorBrush = SolidColor(DuduStyle.blue),
-                                        decorationBox = { inner ->
-                                            Box {
-                                                if (address.value.isEmpty()) Text(w("选填"), style = style,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                                inner()
-                                            }
-                                        })
+                                if (address.kind == ConnectionAddress.RELAY) {
+                                    Relay.hostId(address.origin)?.let { RelayIdRow(it) }
                                 } else SelectionContainer {
-                                    Text(address.value, fontSize = 11.sp, fontFamily = FontFamily.Monospace,
+                                    Text(address.origin, fontSize = 11.sp, fontFamily = FontFamily.Monospace,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             }
@@ -245,12 +182,32 @@ fun ComputerScreen(route: Route, state: UiState, model: DuduViewModel) {
                 }
             }
             InsetCard {
-                ReconnectRow(connecting, tag = "computer-reconnect", enabled = !actions.busy && drafts == null) {
-                    focus.clearFocus()
+                ReconnectRow(connecting, tag = "computer-reconnect") {
                     if (active) model.reconnect("computer")
                     else { DuduLog.record("computer.switch"); model.selectComputer(saved.id) }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun RelayIdRow(id: String) {
+    val clipboard = LocalClipboard.current
+    val scope = rememberCoroutineScope()
+    var copied by remember(id) { mutableStateOf(false) }
+    LaunchedEffect(copied) {
+        if (copied) { delay(2_000); copied = false }
+    }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(id, fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        IconButton(onClick = {
+            scope.launch {
+                clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("", id)))
+                copied = true
+            }
+        }, modifier = Modifier.size(36.dp, 28.dp)) {
+            Glyph(if (copied) DuduGlyphs.check else DuduGlyphs.copy, w("复制"), 16, MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }

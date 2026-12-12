@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
-import { Globe, Pencil, Plus, QrCode, Trash2, Wifi } from 'lucide-react';
+import { Globe, LoaderCircle, Pencil, Plus, QrCode, Trash2, Wifi } from 'lucide-react';
+import { Button } from '../components/button.jsx';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '../components/dialog.jsx';
 import { intlLocale } from '../lib/locale.mjs';
 import { diagnostic, T } from '../strings.js';
-import { ActionButton, DangerButton, Failed, Field, Group, IconAction, Page, PrimaryButton, Problem, QuietButton, Reading, Row } from './kit.jsx';
+import { ActionButton, DangerButton, Failed, Field, Group, IconAction, InlineCopyButton, Page, PrimaryButton, Problem, QuietButton, Reading, Row } from './kit.jsx';
 import { ConnectionGuide } from './ConnectionGuide.jsx';
 import { PairingDialog } from './PairingDialog.jsx';
 import { Popover, PopoverContent, PopoverTrigger } from '../components/popover.jsx';
+import { Switch } from '../components/switch.jsx';
 
 const S = T.shell;
 const MAX_ADDRESSES = 32; // this computer's own address and up to 31 more
@@ -43,6 +45,19 @@ function addressesFrom(value) {
   };
 }
 
+// The state of Relay, vertically centered on the right of the row beside the switch it is the result of: a spinner while it connects, a green dot when
+// it is connected, nothing while it is off. There is no "failed": the plugin keeps trying, with a wait of 60 seconds at most, and the row says 正在连接… all the while. No address anywhere.
+function RelayState({ relay }) {
+  if (!relay.enabled) return null;
+  const connected = relay.status === 'connected';
+  return (
+    <span role="status" className="flex items-center gap-1.5 text-xs font-normal whitespace-nowrap text-foreground">
+      {connected ? <i aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-success" /> : <LoaderCircle className="size-3.5 shrink-0 animate-spin text-muted-foreground" aria-hidden="true" />}
+      {connected ? S.relayConnected : S.relayConnecting}
+    </span>
+  );
+}
+
 /**
  * How the phone finds this computer: its name and addresses (saved, or used at once for a QR code), and who is paired. Opening this page
  * never makes a pairing code; one manually requested code contains every saved route of this computer.
@@ -56,14 +71,16 @@ export function PhoneSection({ request }) {
   const [code, setCode] = useState(null);
   const [copyState, setCopyState] = useState('');
   const [confirming, setConfirming] = useState(null);
+  const [confirmingRelay, setConfirmingRelay] = useState(false);
+  const [removingRoute, setRemovingRoute] = useState(null);
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [trigger, setTrigger] = useState(null); // the button that asked for the code: focus goes back to it
   const [adding, setAdding] = useState(false);
   const [editor, setEditor] = useState(null);
   const rowId = useRef(0);
-  const rows = (addresses, kinds = {}) => addresses.map((value) => ({
-    id: ++rowId.current, value, kind: kinds[value] ?? 'public',
+  const rows = (addresses, kinds = {}, previous = []) => addresses.map((value) => ({
+    id: previous.find((row) => row.value === value)?.id ?? ++rowId.current, value, kind: kinds[value] ?? 'public',
   }));
 
   useEffect(() => {
@@ -99,6 +116,7 @@ export function PhoneSection({ request }) {
     addressKinds: Object.fromEntries(addresses.map((row) => [row.value, row.kind])),
   });
   const known = addressesFrom(snapshot);
+  const relay = snapshot.relay ?? { enabled: false, status: 'off' };
   const dirty = draft.name !== snapshot.name || JSON.stringify(config().addresses) !== JSON.stringify([known.lanAddress, ...known.addresses]);
 
   const run = async (action, body) => {
@@ -115,7 +133,11 @@ export function PhoneSection({ request }) {
         setSaved(true);
       } else {
         setSnapshot(value);
-        if (action === 'save') { const next = addressesFrom(value); setDraft({ name: value.name, lanAddress: next.lanAddress, addresses: rows(next.addresses, next.kinds) }); setSaved(true); }
+        if (action === 'save') {
+          const next = addressesFrom(value);
+          setDraft({ name: value.name, lanAddress: next.lanAddress, addresses: rows(next.addresses, next.kinds, draft.addresses) });
+          setSaved(true);
+        }
       }
       if (action === 'revoke') setConfirming(null);
       return true;
@@ -127,9 +149,10 @@ export function PhoneSection({ request }) {
   };
   const saveAddress = async () => {
     const value = editor.value.trim();
+    if (!value) return;
     const addresses = editor.id === null
-      ? [...draft.addresses, ...(value ? [{ id: ++rowId.current, kind: editor.kind, value }] : [])]
-      : draft.addresses.flatMap((row) => row.id !== editor.id ? [row] : value ? [{ ...row, value }] : []);
+      ? [...draft.addresses, { kind: editor.kind, value }]
+      : draft.addresses.map((row) => row.id === editor.id ? { ...row, value } : row);
     if (await run('save', config(addresses))) setEditor(null);
   };
 
@@ -173,7 +196,7 @@ export function PhoneSection({ request }) {
         <Row title={<span className="flex items-center gap-2"><Wifi className="size-4 text-muted-foreground" aria-hidden="true" />{S.lan}</span>}>
           <code className="max-w-[240px] truncate font-mono text-xs text-muted-foreground" title={draft.lanAddress}>{draft.lanAddress}</code>
         </Row>
-        {draft.addresses.map((row, index) => (
+        {draft.addresses.map((row) => (
           <Row key={row.id} title={<span className="flex items-center gap-2">
             {row.kind === 'lan' ? <Wifi className="size-4 text-muted-foreground" aria-hidden="true" /> : <Globe className="size-4 text-muted-foreground" aria-hidden="true" />}
             {row.kind === 'lan' ? S.lan : S.publicAddress}
@@ -181,7 +204,7 @@ export function PhoneSection({ request }) {
             <code className="max-w-[240px] truncate font-mono text-xs text-muted-foreground" title={row.value}>{row.value}</code>
             <IconAction label={row.kind === 'public' ? S.editPublicAddress : S.edit} disabled={busy}
               onClick={() => { setEditor({ ...row }); setError(''); }}><Pencil aria-hidden="true" /></IconAction>
-            {index > 0 && <IconAction label={S.removeRoute} disabled={busy} onClick={() => run('save', config(draft.addresses.filter((item) => item.id !== row.id)))}><Trash2 aria-hidden="true" /></IconAction>}
+            <IconAction label={S.removeRoute} disabled={busy} onClick={() => setRemovingRoute(row)}><Trash2 aria-hidden="true" /></IconAction>
           </Row>
         ))}
         {editor && <Row block>
@@ -191,10 +214,26 @@ export function PhoneSection({ request }) {
               onChange={(event) => setEditor((previous) => ({ ...previous, value: event.target.value }))} />
             <div className="flex justify-end gap-2">
               <QuietButton disabled={busy} onClick={() => setEditor(null)}>{S.cancel}</QuietButton>
-              <PrimaryButton disabled={busy || (editor.id === null && !editor.value.trim())} onClick={saveAddress}>{busy ? S.busy : S.save}</PrimaryButton>
+              <PrimaryButton disabled={busy || !editor.value.trim()} onClick={saveAddress}>{busy ? S.busy : S.save}</PrimaryButton>
             </div>
           </div>
         </Row>}
+      </Group>
+      <Group label={S.relay}>
+        <Row title={<span className="flex flex-wrap items-center gap-x-3">
+          {S.relay}
+          {relay.enabled && relay.hostId && (
+            <span className="inline-flex max-w-full items-center gap-0.5">
+              <code className="truncate font-mono text-xs font-normal text-muted-foreground" title={relay.hostId}>{relay.hostId}</code>
+              <InlineCopyButton text={relay.hostId} />
+            </span>
+          )}
+        </span>} meta={S.relayIntro}>
+          <span className="flex items-center gap-3">
+            <RelayState relay={relay} />
+            <Switch checked={relay.enabled} disabled={busy} aria-label={S.relay} onCheckedChange={(checked) => { if (checked) setConfirmingRelay(true); else void run('relay', { enabled: false }); }} />
+          </span>
+        </Row>
       </Group>
       <Group title={S.devices}>
         {snapshot.devices.length
@@ -206,6 +245,37 @@ export function PhoneSection({ request }) {
           : <Row title={<span className="font-normal text-muted-foreground">{S.noDevices}</span>} />}
       </Group>
       {code && <PairingDialog code={code} copyState={copyState} onCopy={copy} onClose={() => setCode(null)} returnFocus={trigger} />}
+      {removingRoute && (
+        <Dialog open onOpenChange={(open) => { if (!open) setRemovingRoute(null); }}>
+          <DialogContent className="sm:max-w-[400px]">
+            <DialogTitle className="text-base font-semibold">{S.removeRouteTitle}</DialogTitle>
+            <DialogDescription className="text-sm text-muted-foreground [overflow-wrap:anywhere]">{S.removeRouteBody(removingRoute.value)}</DialogDescription>
+            <div className="flex justify-end gap-3">
+              <Button variant="secondary" size="sm" onClick={() => setRemovingRoute(null)}>{S.cancel}</Button>
+              <Button variant="destructive" size="sm" onClick={() => {
+                const target = removingRoute;
+                setRemovingRoute(null);
+                void run('save', config(draft.addresses.filter((item) => item.id !== target.id))).then((ok) => {
+                  if (ok && editor?.id === target.id) setEditor(null);
+                });
+              }}>{T.settings.confirmDelete.delete}</Button>
+            </div>
+          </DialogContent>
+        </Dialog>
+      )}
+      {confirmingRelay && (
+        <Dialog open onOpenChange={(open) => { if (!open) setConfirmingRelay(false); }}>
+          {/* Matches NewIssueDialog's discard prompt, widened to 472px so relayConfirmBody stays on one line in both locales. */}
+          <DialogContent className="sm:max-w-[472px]">
+            <DialogTitle className="text-base font-semibold">{S.relayConfirmTitle}</DialogTitle>
+            <DialogDescription className="text-sm text-muted-foreground">{S.relayConfirmBody}</DialogDescription>
+            <div className="flex justify-end gap-3">
+              <Button variant="secondary" size="sm" onClick={() => setConfirmingRelay(false)}>{S.cancel}</Button>
+              <Button size="sm" onClick={() => { setConfirmingRelay(false); void run('relay', { enabled: true }); }}>{S.relayTurnOn}</Button>
+            </div>
+          </DialogContent>
+        </Dialog>
+      )}
       {confirming && (
         <Dialog open onOpenChange={(open) => { if (!open && !busy) setConfirming(null); }}>
           <DialogContent className="w-[400px] gap-4 rounded-[20px] sm:max-w-[400px]">

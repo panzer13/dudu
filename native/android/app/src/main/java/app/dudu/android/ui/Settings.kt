@@ -536,9 +536,7 @@ private fun DshSettingsScreen(state: UiState, model: DuduViewModel) {
         failed = !model.refreshNavigation()
         reading = false
     }
-    val rows = state.navigation.rows("settings").filter {
-        it.optString("group") != "dudu" && it.optJSONObject("open")?.optString("native") !in listOf("dudu-settings", "dsh-settings")
-    }
+    val rows = dshSettingsRows(state.navigation)
     Page(w("DSH 设置"), model::backRoute, background = settingsCanvas()) {
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(start = 18.dp, end = 18.dp, top = 12.dp, bottom = 30.dp)) {
             if (rows.isNotEmpty() || reading || failed || !state.connected) InsetCard {

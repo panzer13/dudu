@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict';
+import { applyListDelta } from '../host/native-list-delta.mjs';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { contentDigest } from '../host/assistant/sessions/session-state.mjs';
 import { createNativeQuestions } from '../host/native-questions.mjs';
+import { createContextHandoffStore } from '../host/providers/handoff/store.mjs';
 import {
   NATIVE_METHODS,
   createNativeBridge,
@@ -58,6 +64,7 @@ function makeHarness({
   workspaces = { items: [] },
   conversationReads,
   questionBridge,
+  codexSpeed,
   sessionActivity,
   acknowledgeRead,
   sessionSearch,
@@ -65,6 +72,7 @@ function makeHarness({
   assistant,
   fileTransfers,
   foreground,
+  handoffs,
   streams = {},
 } = {}) {
   const calls = [];
@@ -110,8 +118,28 @@ function makeHarness({
       throw new Error(`unexpected stream endpoint: ${endpoint}`);
     },
   };
-  return { bridge: createNativeBridge({ rpc, conversationReads, fileTransfers, questionBridge, sessionActivity, acknowledgeRead, sessionSearch, assistantConversation, assistant, foreground }), calls };
+  return { bridge: createNativeBridge({ rpc, conversationReads, fileTransfers, questionBridge, codexSpeed, sessionActivity, acknowledgeRead, sessionSearch, assistantConversation, assistant, foreground, handoffs }), calls };
 }
+
+test('phone Codex speed follows the current model and changes only its service tier', async () => {
+  const values = { modelSelection: { next: { provider: 'codex', model: 'a:b', reasoningEffort: 'xhigh' } },
+    duduCodexSpeed: { model: 'a:b', tier: 'priority' } };
+  const writes = [];
+  const { bridge, calls } = makeHarness({
+    snapshot: { type: 'snapshot', cursor: 0, records: [], projections: { values } },
+    codexSpeed: { tiers: () => ['priority', 'unknown'], set: args => { writes.push(args); return { outcome: 'success', tier: args.tier }; } },
+  });
+  const params = { id: 'session-1' };
+  const capable = { client: { capabilities: ['conversation.codex-speed'] } };
+  assert.equal((await bridge.dispatch('session.open', params, {})).codexSpeed, undefined);
+  const detail = await bridge.dispatch('session.open', params, capable);
+  assert.deepEqual(detail.codexSpeed, { modelId: 'codex:a:b', tier: 'priority', tiers: ['priority'] });
+  await bridge.dispatch('session.codexSpeed', { ...params, modelId: detail.modelId, tier: 'standard' }, capable);
+  assert.deepEqual(writes, [{ session: 'dsh:session-1', model: 'a:b', tier: 'standard' }]);
+  assert.ok(!calls.some(call => call.endpoint === 'session/selectModel'));
+  values.modelSelection.next.provider = 'claude';
+  assert.equal((await bridge.dispatch('session.open', params, capable)).codexSpeed, undefined);
+});
 
 test('opening the assistant reuses its scoped session and ignores caller-supplied identities', async () => {
   const id = 'dudu-assistant-existing';
@@ -226,6 +254,22 @@ test('assistant model changes use its own selector and reselecting a model prese
   assert.equal(calls.some(({ endpoint }) => endpoint === 'session/selectModel'), false);
   await bridge.dispatch('session.configure', { id: 'ordinary', modelId }, {});
   assert.equal(calls.filter(({ endpoint }) => endpoint === 'session/selectModel').length, 1);
+});
+
+test('a phone that declared catalog.version is answered the model catalog with its version, and "unchanged" while it holds that version', async () => {
+  const { bridge } = makeHarness({
+    responses: {
+      'session/modelCatalog': { groups: [{ id: 'deepseek-official', name: 'API', models: [{ id: 'flash', name: 'Flash' }] }] },
+    },
+  });
+  const client = { capabilities: ['catalog.version'] };
+  const first: any = await bridge.dispatch('catalog.get', {}, { client });
+  assert.equal(typeof first.version, 'string');
+  assert.equal(first.models.length, 1);
+  assert.deepEqual(await bridge.dispatch('catalog.get', { known: first.version }, { client }), { unchanged: true, version: first.version });
+  const plain: any = await bridge.dispatch('catalog.get', { known: first.version }, {});
+  assert.equal(plain.version, undefined, 'a phone that declared nothing is sent the catalog as before');
+  assert.equal(plain.models.length, 1);
 });
 
 test('the model catalog retains each configured source when model names and local ids coincide', async () => {
@@ -388,6 +432,89 @@ test('native session search uses DSH content search and returns bounded visible 
   assert.equal(result.hasMore, true);
   assert.deepEqual(calls.find((call) => call.endpoint === 'session/search')?.args, [{ query: '长按说话' }]);
   assert.equal(calls.some((call) => ['session/follow', 'session/prompt'].includes(call.endpoint)), false);
+});
+
+test('a phone that declared sessions.version is told the version of the session list and is not sent the same list twice; any other phone gets the array as always', async () => {
+  const rows = [
+    { sessionId: 'a', title: '一', providerId: 'claude', updatedAt: 1 },
+    { sessionId: 'b', title: '二', providerId: 'codex', updatedAt: 2 },
+  ];
+  const { bridge } = makeHarness({ rows });
+  const modern = { authenticated: true, deviceId: 'd', closed: false, client: { platform: 'ios', capabilities: ['sessions.version'] } } as any;
+
+  // An app that declared nothing (App Store build 143) gets the array it always did, whatever it sends.
+  const plain: any = await bridge.dispatch('session.list', { known: 'whatever' }, {});
+  assert.ok(Array.isArray(plain));
+  assert.deepEqual(plain.map((session: any) => session.id).sort(), ['a', 'b']);
+  // The first answer is the list in an object, with its version; sent back as `known`, the answer is "unchanged" and nothing else.
+  const first: any = await bridge.dispatch('session.list', {}, modern);
+  assert.match(first.version, /^[0-9a-f]{16}$/);
+  assert.deepEqual(first.sessions, plain);
+  assert.deepEqual(await bridge.dispatch('session.list', { known: first.version }, modern), { unchanged: true, version: first.version });
+  // A version the computer does not have, or a value that is no version, gets the list again.
+  assert.deepEqual(await bridge.dispatch('session.list', { known: '0000000000000000' }, modern), first);
+  assert.deepEqual(await bridge.dispatch('session.list', { known: 7 as any }, modern), first);
+});
+
+test('a phone that declared sessions.archived is sent only the conversations that are not archived, and the archived ones only when it asks, each with its own version', async () => {
+  const rows = [
+    { sessionId: 'live-a', title: '一', providerId: 'claude', updatedAt: 1 },
+    { sessionId: 'live-b', title: '二', providerId: 'codex', updatedAt: 2 },
+    { sessionId: 'old-a', title: '旧一', providerId: 'claude', updatedAt: 3, archived: true },
+    { sessionId: 'old-b', title: '旧二', providerId: 'codex', updatedAt: 4, archived: true },
+  ];
+  const { bridge } = makeHarness({ rows });
+  const ids = (answer: any) => answer.sessions.map((session: any) => session.id).sort();
+  const versionOnly = { authenticated: true, deviceId: 'd', closed: false, client: { platform: 'ios', capabilities: ['sessions.version'] } } as any;
+  const split = { authenticated: true, deviceId: 'd', closed: false, client: { platform: 'ios', capabilities: ['sessions.version', 'sessions.archived'] } } as any;
+
+  // A phone that knows versions but not the split keeps getting every row (the app of this morning).
+  assert.deepEqual(ids(await bridge.dispatch('session.list', {}, versionOnly)), ['live-a', 'live-b', 'old-a', 'old-b']);
+  // The one that declared the split gets the live rows, and the archived rows only when it says so.
+  const live: any = await bridge.dispatch('session.list', {}, split);
+  assert.deepEqual(ids(live), ['live-a', 'live-b']);
+  assert.deepEqual(ids(await bridge.dispatch('session.list', { archived: false }, split)), ['live-a', 'live-b']);
+  const archived: any = await bridge.dispatch('session.list', { archived: true }, split);
+  assert.deepEqual(ids(archived), ['old-a', 'old-b']);
+  assert.deepEqual(await bridge.dispatch('session.summary', { id: 'old-a' }, split), archived.sessions.find((row: any) => row.id === 'old-a'));
+  assert.notEqual(live.version, archived.version, 'each of the two lists has its own version');
+  // Each version is "unchanged" for its own list, and a version of the other list is not.
+  assert.deepEqual(await bridge.dispatch('session.list', { known: live.version }, split), { unchanged: true, version: live.version });
+  assert.deepEqual(await bridge.dispatch('session.list', { archived: true, known: archived.version }, split), { unchanged: true, version: archived.version });
+  assert.deepEqual(await bridge.dispatch('session.list', { known: archived.version }, split), live);
+});
+
+test('a phone that declared sessions.delta and holds a remembered version is sent only the rows that changed since; any other phone is sent the list', async () => {
+  const rows: any[] = [
+    { sessionId: 'a', title: '一', providerId: 'claude', updatedAt: 1 },
+    { sessionId: 'b', title: '二', providerId: 'codex', updatedAt: 2 },
+    { sessionId: 'c', title: '三', providerId: 'codex', updatedAt: 3, archived: true },
+  ];
+  const { bridge } = makeHarness({ rows });
+  const phone = (...capabilities: string[]) => ({ authenticated: true, deviceId: 'd', closed: false, client: { platform: 'ios', capabilities: ['sessions.version', 'sessions.archived', ...capabilities] } }) as any;
+  const delta = phone('sessions.delta');
+  const whole = phone();
+
+  const first: any = await bridge.dispatch('session.list', {}, delta);
+  assert.deepEqual(first.sessions.map((session: any) => session.id).sort(), ['a', 'b']);
+  // One conversation is renamed and one is new.
+  rows[1].title = '二改';
+  rows.push({ sessionId: 'd', title: '四', providerId: 'claude', updatedAt: 4 });
+  await bridge.dispatch('session.pin', { id: 'a', pinned: false }, {});
+  const changed: any = await bridge.dispatch('session.list', { known: first.version }, delta);
+  assert.equal(changed.sessions, undefined, 'the list itself is not sent again');
+  assert.equal(changed.delta.base, first.version);
+  assert.deepEqual(changed.delta.upserts.map((item: any) => item.row.id), ['b', 'd']);
+  assert.deepEqual(changed.delta.removed, []);
+  assert.equal(changed.delta.count, 3);
+  // Applying it to the list the phone held gives the list the computer has now.
+  const now: any = await bridge.dispatch('session.list', {}, whole);
+  assert.equal(now.version, changed.version);
+  assert.deepEqual(applyListDelta(first.sessions, changed.delta), now.sessions);
+  // A phone that did not declare it, one with a version the computer does not remember, and one that holds the current version are answered as before.
+  assert.deepEqual(await bridge.dispatch('session.list', { known: first.version }, whole), now);
+  assert.deepEqual(await bridge.dispatch('session.list', { known: '0000000000000000' }, delta), now);
+  assert.deepEqual(await bridge.dispatch('session.list', { known: changed.version }, delta), { unchanged: true, version: changed.version });
 });
 
 test('native sidebar and search hide subagents while keeping ordinary forks and team access', async () => {
@@ -958,6 +1085,379 @@ function attachmentConnection() {
   };
 }
 
+test('a conversation anchor survives a tool-heavy tail and tool descriptions travel without payloads', async () => {
+  const args = { description: 'Check the build result', command: 'printf mock-command', timeout: 1000 };
+  const result = { output: `\u001b[32m${'x'.repeat(8_000)}tail\u001b[0m`, exitCode: 0, durationMs: 321 };
+  const user = surface('user/message', 1, 100, { id: 'prompt', source: { kind: 'user' }, content: [{ type: 'text', text: 'Latest prompt' }] });
+  const records = [
+    user,
+    surface('assistant/message', 11, 110, { turn: 2, message: { id: 'step', content: [
+      { type: 'tool-call', id: 'shell', name: 'shell', arguments: args },
+      { type: 'tool-call', id: 'edit', name: 'edit', arguments: { file_path: '/work/report.md', old_string: 'before', new_string: 'after' } },
+      { type: 'tool-call', id: 'search', name: 'web_search', arguments: { query: 'build performance' } },
+    ] } }),
+    surface('tool/call', 12, 120, { turn: 2, callId: 'shell', name: 'shell', arguments: args }),
+    surface('tool/result', 13, 130, { turn: 2, message: { source: { callId: 'shell' }, content: [{ type: 'text', text: JSON.stringify(result) }] },
+      meta: { rawHostMetadata: 'internal' } }),
+    surface('workspace/changes', 14, 140, { turn: 2 }),
+  ];
+  const { bridge, calls } = makeHarness({
+    snapshot: { type: 'snapshot', cursor: 14, records: records.slice(1), hasMore: true, projections: { values: {} } },
+    responses: { 'session/page': ({ beforeSeq, throughSeq }) => ({
+      records: records.filter(({ event }) => event.seq < beforeSeq && event.seq <= throughSeq), hasMore: false,
+    }) },
+    conversationReads: { changeCounts: () => ({ total: 1, added: 2, deleted: 1 }) },
+  });
+  const phone = { ...attachmentConnection(), client: { capabilities: ['conversation.sync'] } };
+  const oldPhone = attachmentConnection();
+  const watch = { id: 'session-1', transcript: true, watchId: 'd0d2260c-931c-4d94-ad52-cfde9fbc0001' };
+  try {
+    const initial = await bridge.dispatch('session.watch', { ...watch, anchor: 1 }, phone, { watchGeneration: 1 });
+    assert.ok(initial.conversationCursor);
+    assert.equal(initial.transcript.beforeSeq, 11, 'a separately anchored message does not move the older-page boundary');
+    assert.deepEqual(initial.transcript.entries.map((entry) => entry.id), ['prompt', 'step']);
+    assert.deepEqual(initial.transcript.entries[1].calls.map(({ name, detail }) => ({ name, detail })), [
+      { name: 'shell', detail: args.description },
+      { name: 'edit', detail: '/work/report.md' },
+      { name: 'web_search', detail: 'build performance' },
+    ]);
+    assert.ok(initial.transcript.entries[1].calls.every((call) => !Object.hasOwn(call, 'time')));
+    assert.equal(initial.transcript.turns[0].changesSummary.total, 1);
+    assert.equal(JSON.stringify(initial).includes(args.command), false);
+    assert.equal(JSON.stringify(initial).includes('x'.repeat(100)), false);
+    assert.equal(JSON.stringify(initial).includes('rawHostMetadata'), false);
+    assert.equal(calls.filter(({ endpoint }) => endpoint === 'session/page').length, 1, 'only the out-of-window anchor was read');
+    const older = await bridge.dispatch('session.page', { id: watch.id, beforeSeq: 14, throughSeq: 14 }, phone);
+    assert.equal(older.transcript.entries[1].calls[0].detail, args.description);
+    assert.equal(JSON.stringify(older).includes(args.command), false);
+
+    const coordinates = { id: watch.id, callId: 'shell', seq: 12, resultSeq: 13 };
+    const tool = await bridge.dispatch('session.tool', coordinates, phone);
+    assert.equal(tool.input.text, args.command);
+    assert.equal(tool.output.text, 'x'.repeat(8_000));
+    assert.equal(tool.metadata, undefined);
+    const more = await bridge.dispatch('session.tool', { ...coordinates, outputOffset: tool.output.nextOffset }, phone);
+    assert.equal(more.input.text, '');
+    assert.equal(more.output.text, 'tail');
+
+    const legacy = await bridge.dispatch('session.watch', watch, oldPhone, { watchGeneration: 1 });
+    assert.equal(legacy.conversationCursor, undefined);
+    const legacyTool = await bridge.dispatch('session.tool', coordinates, oldPhone);
+    assert.ok(legacyTool.metadata.text.includes('rawHostMetadata'));
+    assert.ok(legacyTool.output.text.includes('exitCode'));
+  } finally {
+    await Promise.all([phone.stopWatch(), oldPhone.stopWatch()]);
+  }
+});
+
+test('compact tool history keeps reply text and summaries, then reads tool details only when opened', async () => {
+  const records = [];
+  const callIDs = [];
+  for (let index = 0; index < 12; index++) {
+    const callId = `call-${index}`;
+    callIDs.push(callId);
+    const seq = index * 3 + 1;
+    const args = {
+      description: `Check item ${index}`,
+      command: `private-command-${index}`,
+    };
+    records.push(surface('assistant/message', seq, seq, { turn: 1, step: index + 1, message: {
+      id: `message-${index}`,
+      content: [
+        { type: 'text', text: `Visible reply ${index}` },
+        { type: 'tool-call', id: callId, name: 'shell', arguments: args },
+        { type: 'tool-result', id: callId, text: `embedded-result-${index}-${'x'.repeat(4096)}` },
+      ],
+    } }));
+    records.push(surface('tool/call', seq + 1, seq + 1, {
+      turn: 1, step: index + 1, callId, name: 'shell', arguments: args,
+    }));
+    records.push(surface('tool/result', seq + 2, seq + 2, {
+      turn: 1, step: index + 1,
+      message: { toolCallId: callId, content: [{ type: 'text', text: JSON.stringify({ output: `opened-result-${index}` }) }] },
+    }));
+  }
+  const cursor = records.at(-1).event.seq;
+  const { bridge } = makeHarness({
+    snapshot: { type: 'snapshot', cursor, records, projections: { values: {} } },
+    responses: {
+      'session/page': ({ beforeSeq, throughSeq }) => ({
+        records: records.filter(({ event }) => event.seq < beforeSeq && event.seq <= throughSeq),
+      }),
+    },
+  });
+  const open = async (capabilities) => {
+    const connection = attachmentConnection();
+    connection.client = { capabilities };
+    const detail = await bridge.dispatch('session.watch', {
+      id: 'session-1', transcript: true, watchId: crypto.randomUUID(),
+    }, connection, { watchGeneration: connection.watchGeneration });
+    return { connection, detail };
+  };
+  const old = await open(['conversation.sync']);
+  const compact = await open(['conversation.sync', 'conversation.tools.compact']);
+  try {
+    const oldTranscript = old.detail.transcript;
+    const transcript = compact.detail.transcript;
+    assert.equal(oldTranscript.entries[0].text.includes('embedded-result-0'), true,
+      'an already shipped sync client keeps its existing transcript content');
+    assert.equal(transcript.entries[0].text, 'Visible reply 0');
+    assert.equal(transcript.entries[0].calls[0].detail, 'Check item 0');
+    assert.equal(transcript.entries[0].calls[0].seq, 2);
+    assert.equal(Object.hasOwn(transcript.entries[0].calls[0], 'resultSeq'), false);
+    assert.equal(transcript.tools, undefined);
+    assert.equal(JSON.stringify(transcript).includes('private-command-0'), false);
+    assert.equal(JSON.stringify(transcript).includes('embedded-result-0'), false);
+    assert.ok(Buffer.byteLength(JSON.stringify(transcript)) < Buffer.byteLength(JSON.stringify(oldTranscript)) - 40_000,
+      'the repeated result text and tool reference index dominate this sample');
+
+    const opened = await bridge.dispatch('session.tool', {
+      id: 'session-1', callId: callIDs[0], seq: 2,
+    }, compact.connection);
+    assert.equal(opened.input.text, 'private-command-0');
+    assert.equal(opened.output.text, '{"output":"opened-result-0"}');
+    assert.equal(JSON.stringify(opened.output).includes('x'.repeat(200)), false,
+      'opening details reads only the requested tool result, never adjacent history events');
+  } finally {
+    await Promise.all([old.connection.stopWatch(), compact.connection.stopWatch()]);
+  }
+});
+
+test('compact history carries the tool result position without scanning earlier session pages', async () => {
+  const records = [
+    surface('assistant/message', 1, 1, { turn: 1, step: 1, message: { id: 'message', content: [
+      { type: 'text', text: 'Visible reply' },
+      { type: 'tool-call', id: 'old-call', name: 'shell', arguments: { description: 'Check old output' } },
+    ] } }),
+    surface('tool/call', 2, 2, { turn: 1, step: 1, callId: 'old-call', name: 'shell', arguments: { description: 'Check old output' } }),
+    surface('tool/result', 3, 3, { turn: 1, step: 1, message: { toolCallId: 'old-call', content: [{ type: 'text', text: 'old result' }] } }),
+    ...Array.from({ length: 300 }, (_, index) => eventMessage(`message-${index}`, index + 4, `reply-${index}`)),
+  ];
+  const cursor = records.at(-1).event.seq;
+  const { bridge, calls } = makeHarness({
+    snapshot: { type: 'snapshot', cursor, records: records.slice(-40), hasMore: true, projections: { values: {} } },
+    responses: {
+      'session/page': ({ beforeSeq, throughSeq, maxMessages }) => {
+        const matching = records.filter(({ event }) => event.seq < beforeSeq && event.seq <= throughSeq);
+        return { records: matching.slice(-maxMessages), hasMore: matching.length > maxMessages };
+      },
+    },
+  });
+  const connection = attachmentConnection();
+  connection.client = { capabilities: ['conversation.sync', 'conversation.tools.compact'] };
+  try {
+    await bridge.dispatch('session.watch', {
+      id: 'session-1', transcript: true, watchId: crypto.randomUUID(),
+    }, connection, { watchGeneration: connection.watchGeneration });
+    const beforeHistory = calls.filter(({ endpoint }) => endpoint === 'session/page').length;
+    const history = await bridge.dispatch('session.page', {
+      id: 'session-1', beforeSeq: 4, throughSeq: cursor,
+    }, connection);
+    const historyReads = calls.filter(({ endpoint }) => endpoint === 'session/page').length - beforeHistory;
+    const call = history.transcript.entries[0].calls[0];
+    assert.equal(call.id, 'old-call');
+    assert.equal(call.resultSeq, 3);
+    assert.equal(historyReads, 1);
+
+    const beforeDetail = calls.filter(({ endpoint }) => endpoint === 'session/page').length;
+    const detail = await bridge.dispatch('session.tool', {
+      id: 'session-1', callId: call.id, seq: call.seq, resultSeq: call.resultSeq,
+    }, connection);
+    const detailReads = calls.filter(({ endpoint }) => endpoint === 'session/page').length - beforeDetail;
+
+    assert.equal(detail.output.text, 'old result');
+    assert.equal(detailReads, 2, 'the call and result are read directly, without scanning unrelated pages');
+  } finally {
+    await connection.stopWatch();
+  }
+});
+
+test('compact resume sends result status for a cached tool outside the current transcript window', async () => {
+  const records = [
+    ...Array.from({ length: 39 }, (_, index) => eventMessage(`recent-${index}`, index + 961, `reply-${index}`)),
+    surface('tool/result', 1000, 1000, {
+      message: { source: { callId: 'cached-call' }, isError: true, content: [{ type: 'text', text: 'failed' }] },
+    }),
+  ];
+  const { bridge } = makeHarness({
+    snapshot: { type: 'snapshot', cursor: 1000, records, projections: { values: {} } },
+  });
+  const connection = attachmentConnection();
+  connection.client = { capabilities: ['conversation.sync', 'conversation.tools.compact'] };
+  try {
+    const detail = await bridge.dispatch('session.watch', {
+      id: 'session-1', transcript: true, watchId: crypto.randomUUID(), since: 990,
+    }, connection, { watchGeneration: connection.watchGeneration });
+
+    assert.equal(detail.transcript.entries.some((entry) => entry.calls?.some((call) => call.id === 'cached-call')), false);
+    assert.deepEqual(detail.transcript.tools['cached-call'], { resultSeq: 1000, status: 'error' });
+  } finally {
+    await connection.stopWatch();
+  }
+});
+
+test('compact live tool calls publish only the one-line summary', async () => {
+  const snapshot = {
+    type: 'snapshot', cursor: 0, records: [], projections: { values: {} },
+    assistantStream: {
+      revision: 0,
+      activeAttempt: {
+        attemptId: 'tool-attempt', nextIndex: 2,
+        stream: [
+          { index: 0, chunk: { type: 'block-start', index: 0, blockType: 'tool-call' } },
+          { index: 1, chunk: { type: 'block-end', index: 0, block: {
+            type: 'tool-call', id: 'live-call', name: 'shell',
+            arguments: { description: 'Check the live result', command: `private-command-${'x'.repeat(2_000)}` },
+          } } },
+        ],
+      },
+    },
+  };
+  const { bridge } = makeHarness({ snapshot });
+  const detail = await bridge.dispatch('session.open', { id: 'session-1', transcript: true }, {
+    client: { capabilities: ['conversation.sync', 'conversation.tools.compact'] },
+  });
+  assert.deepEqual(detail.transcript.live.calls[0], {
+    id: 'live-call', name: 'shell', activity: 'tools', detail: 'Check the live result',
+  });
+  assert.equal(JSON.stringify(detail.transcript).includes('private-command-'), false);
+});
+
+test('compact thinking sends a short row summary and pages the full text only when expanded', async () => {
+  const reasoning = `${'reasoning detail '.repeat(600)}end`;
+  const liveReasoning = `**正在思考** ${'live detail '.repeat(100)}`;
+  const record = surface('assistant/message', 1, 100, { turn: 1, step: 1, message: {
+    id: 'assistant-1', content: [{ type: 'reasoning', text: reasoning }, { type: 'text', text: 'Answer' }],
+  } });
+  const { bridge } = makeHarness({
+    snapshot: {
+      type: 'snapshot', cursor: 1, records: [record], projections: { values: {} },
+      assistantStream: { revision: 1, activeAttempt: {
+        attemptId: 'live-reasoning', nextIndex: 2, stream: [
+          { index: 0, chunk: { type: 'block-start', index: 0, blockType: 'reasoning' } },
+          { index: 1, chunk: { type: 'block-end', index: 0, block: { type: 'reasoning', text: liveReasoning } } },
+        ],
+      } },
+    },
+    responses: { 'session/page': ({ beforeSeq, throughSeq }) => ({
+      records: [record].filter(({ event }) => event.seq < beforeSeq && event.seq <= throughSeq),
+    }) },
+  });
+  const open = async (capabilities) => {
+    const connection = attachmentConnection();
+    connection.client = { capabilities };
+    const detail = await bridge.dispatch('session.watch', {
+      id: 'session-1', transcript: true, watchId: crypto.randomUUID(),
+    }, connection, { watchGeneration: connection.watchGeneration });
+    return { connection, detail };
+  };
+  const compact = await open(['conversation.sync', 'conversation.thinking.lazy']);
+  const legacy = await open(['conversation.sync']);
+  try {
+    const entry = compact.detail.transcript.entries[0];
+    assert.equal(entry.reasoning.length <= 160, true);
+    assert.equal(entry.reasoningMore, true);
+    assert.equal(entry.reasoningSeq, 1);
+    assert.equal(JSON.stringify(compact.detail).includes(reasoning), false);
+    assert.equal(compact.detail.transcript.live.reasoning.length <= 160, true);
+    assert.equal(JSON.stringify(compact.detail).includes(liveReasoning), false);
+    assert.equal(legacy.detail.transcript.entries[0].reasoning, reasoning,
+      'clients without the opt-in keep the existing full reasoning shape');
+
+    const first = await bridge.dispatch('session.thinking', { id: 'session-1', seq: 1 }, compact.connection);
+    const second = await bridge.dispatch('session.thinking', {
+      id: 'session-1', seq: 1, offset: first.nextOffset,
+    }, compact.connection);
+    assert.equal(first.text + second.text, reasoning);
+    const livePage = await bridge.dispatch('session.thinking', {
+      id: 'session-1', liveId: 'live-reasoning',
+    }, compact.connection);
+    assert.equal(livePage.text, liveReasoning);
+    assert.equal(livePage.nextOffset, liveReasoning.length, 'a live read can ask for bytes added after this page');
+    await assert.rejects(bridge.dispatch('session.thinking', { id: 'session-1', seq: 1 }, legacy.connection),
+      { code: 'UNSUPPORTED' });
+  } finally {
+    await Promise.all([compact.connection.stopWatch(), legacy.connection.stopWatch()]);
+  }
+});
+
+test('assistant video links preview and stream only from the exact watched reply', async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), 'dudu-video-reply-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const name = 'recording (1).mov';
+  const bytes = Buffer.from('original video bytes');
+  const file = join(cwd, name);
+  await writeFile(file, bytes);
+  const text = `Here is the recording.\n\n[Original](<${pathToFileURL(file).href}>)\n\n[Online](https://example.test/other.mp4)`;
+  const records = [
+    eventMessage('reply', 1, text),
+    surface('user/message', 2, 1001, { id: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] }),
+  ];
+  const { bridge } = makeHarness({
+    rows: [{ sessionId: 'session-1', cwd, title: 'Video', status: 'idle' }],
+    snapshot: { type: 'snapshot', cursor: 2, records, projections: { values: {} } },
+    responses: { 'session/page': { records } },
+  });
+  const params = { id: 'session-1', transcript: true };
+  const baseline = await bridge.dispatch('session.open', params, {});
+  assert.equal(baseline.transcript.entries[0].videoMarkdown, undefined);
+  const connection = { ...attachmentConnection(), client: { capabilities: ['conversation.video-links'] } };
+  t.after(() => connection.cancel());
+  const detail = await bridge.dispatch('session.watch', params, connection, { watchGeneration: 1 });
+  const reply = detail.transcript.entries[0];
+  assert.equal(reply.text, text);
+  const marker = reply.videoMarkdown.match(/!\[recording \(1\)\.mov\]\(dudu-video:\/([a-f0-9]{64})\/recording%20%281%29\.mov\)/u);
+  assert.ok(marker);
+  assert.ok(reply.videoMarkdown.includes('[Online](https://example.test/other.mp4)'));
+  const selector = { id: 'session-1', seq: 1, source: marker[1] };
+  const stream = await bridge.openVideo(selector, connection);
+  const chunks = [];
+  for await (const chunk of stream.data) chunks.push(chunk);
+  assert.equal(stream.mediaType, 'video/quicktime');
+  assert.equal(stream.bytes, bytes.length);
+  assert.deepEqual(Buffer.concat(chunks), bytes);
+  await assert.rejects(bridge.prepareVideo(selector, connection), { code: 'UNSUPPORTED' });
+  connection.client.capabilities.push('conversation.video-stream');
+  const playback = await bridge.prepareVideo(selector, connection);
+  const range = [];
+  for await (const chunk of playback.source.read(2, 6)) range.push(chunk);
+  assert.deepEqual(Buffer.concat(range), bytes.subarray(2, 7));
+  await assert.rejects(bridge.prepareVideo({ ...selector, seq: 2 }, connection), { code: 'NOT_FOUND' });
+  await assert.rejects(bridge.openVideo({ ...selector, seq: 2 }, connection), { code: 'NOT_FOUND' });
+  await assert.rejects(bridge.openVideo({ ...selector, source: 'f'.repeat(64) }, connection), { code: 'NOT_FOUND' });
+  await assert.rejects(bridge.openVideo({ ...selector, path: file }, connection), { code: 'BAD_REQUEST' });
+  connection.watchGeneration++;
+  assert.throws(playback.assertCurrent, { code: 'NOT_FOUND' });
+});
+
+test('an agent switch is drawn above the message that carried it, for an app that asks (conversation.handoff), and drawn again when it is recorded', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const store = createContextHandoffStore();
+  const records = [
+    surface('user/message', 1, 1001, { id: 'm1', source: { kind: 'user', rpcId: 'rpc-1' }, content: [{ type: 'text', text: '更新到我的 iphone 上' }] }),
+  ];
+  const { bridge } = makeHarness({
+    snapshot: { type: 'snapshot', cursor: 1, records, projections: { values: {} } }, handoffs: store,
+  });
+  const record = { id: 'h', sessionId: 'session-1', rpcIds: ['rpc-1'], from: { route: 'codex', model: 'm' }, to: { route: 'deepseek', model: 'n' }, delivery: { status: 'native' } };
+  store.save(record);
+  const params = { id: 'session-1', transcript: true };
+  assert.equal((await bridge.dispatch('session.open', params, {})).transcript.entries[0].handoff, undefined, 'a phone that did not ask is answered as before');
+
+  const connection = { ...attachmentConnection(), client: { capabilities: ['conversation.handoff'] } };
+  const sent: any[] = [];
+  connection.sendEvent = (topic, payload) => sent.push({ topic, payload });
+  t.after(() => connection.cancel());
+  const detail = await bridge.dispatch('session.watch', params, connection, { watchGeneration: 1 });
+  assert.deepEqual(detail.transcript.entries[0].handoff, { from: { agent: 'codex', name: 'ChatGPT' }, to: { agent: 'deepseek', name: 'DeepSeek' } });
+
+  // Recorded a moment after its message: the watched phone gets the conversation again.
+  store.save({ ...record, id: 'h2', rpcIds: ['rpc-1'], from: { route: 'claude' }, to: { route: 'codex' } });
+  t.mock.timers.tick(150);
+  const again = sent.filter((event) => event.topic === 'session.snapshot').at(-1);
+  assert.deepEqual(again?.payload.transcript.entries[0].handoff, { from: { agent: 'claude', name: 'Claude' }, to: { agent: 'codex', name: 'ChatGPT' } });
+});
+
 test('blocking harness questions publish to the watched phone and answers return to the exact live request without a timed projection', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let request;
@@ -993,6 +1493,55 @@ test('blocking harness questions publish to the watched phone and answers return
   assert.deepEqual(events.at(-1).payload.questions, []);
   assert.equal(calls.some((call) => call.endpoint === 'userQuestions/answer'), false, 'blocking answers do not become unrelated steered messages');
   await assert.rejects(bridge.dispatch('question.answer', { id: 'session-1', callId: 'native-host-question', answers }, connection), { code: 'STALE_APPROVAL' });
+});
+
+test('native plan review settles DSH’s blocking request without a question projection', async (t) => {
+  for (const decision of ['deny', 'allow']) {
+    await t.test(decision, async (t) => {
+      let request;
+      const questionBridge = createNativeQuestions({ events: { on(_event, listener) { request = listener; return () => {}; } } });
+      const { bridge, calls } = makeHarness({
+        snapshot: { type: 'snapshot', cursor: 0, records: [], projections: { values: {} } },
+        questionBridge,
+      });
+      const connection = attachmentConnection();
+      const turn = new AbortController();
+      t.after(async () => { turn.abort(); await connection.stopWatch(); questionBridge.close(); });
+      const pending = request({
+        agent: { session: { id: 'session-1' } }, signal: turn.signal,
+        questions: [{
+          id: 'plan-review', question: 'Approve this plan and leave plan mode?', detail: '# Plan',
+          options: [{ label: 'Approve' }, { label: 'Keep planning' }],
+          intent: { kind: 'plan-review', approve: 'Approve' },
+        }],
+      }, () => new Promise(() => {}));
+      pending.catch(() => {});
+      const detail = await bridge.dispatch('session.watch', { id: 'session-1', transcript: true }, connection, { watchGeneration: 1 });
+      assert.equal(detail.approvals.length, 1);
+      const { id, sessionId } = detail.approvals[0];
+      await assert.rejects(bridge.dispatch('approval.respond', { id, sessionId, decision }, {}), { code: 'NOT_FOUND' });
+      assert.equal(await bridge.dispatch('approval.respond', { id, sessionId, decision }, connection), true);
+      if (decision === 'deny') {
+        await assert.rejects(pending, { name: 'UserQuestionError', code: 'ASK_CANCELLED' });
+      } else {
+        assert.deepEqual(await pending, { answers: [{ id: 'plan-review', selected: ['Approve'] }] });
+      }
+      assert.equal(turn.signal.aborted, false);
+      await assert.rejects(bridge.dispatch('approval.respond', { id, sessionId, decision }, connection), { code: 'STALE_APPROVAL' });
+      assert.equal(calls.some(({ endpoint }) => endpoint === 'userQuestions/answer'), false);
+    });
+  }
+});
+
+test('projected plan reviews keep their upstream answer contract', async () => {
+  const { bridge, calls } = makeHarness({ projections: { userQuestions: { active: [{
+    callId: 'plan', questions: [{ id: 'review', question: 'Proceed?', options: [{ label: 'Yes' }],
+      intent: { kind: 'plan-review', approve: 'Yes' } }],
+  }] } } });
+  for (const [decision, selected] of [['allow', ['Yes']], ['deny', []]]) {
+    assert.equal(await bridge.dispatch('approval.respond', { sessionId: 'session-1', id: 'plan', decision }, {}), true);
+    assert.deepEqual(calls.at(-1)?.args, ['session-1', 'plan', { answers: [{ id: 'review', selected }] }]);
+  }
 });
 
 test('native child history keeps its canonical parent address through watch and pagination', async () => {

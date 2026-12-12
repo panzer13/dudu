@@ -32,8 +32,8 @@ struct BoardView: View {
     @ObservedObject var store: DuduStore
     let topInset: CGFloat
     var isActive = true
-    let onOpen: (BoardIssue, BoardOpenTrace) async -> Void
-    let onOpenAssistant: (BoardOpenTrace) async -> Void
+    let onOpen: (BoardIssue, BoardMessagePosition?, BoardOpenTrace) async -> Void
+    let onOpenAssistant: (BoardMessagePosition?, BoardOpenTrace) async -> Void
     let onDetail: (BoardIssue) -> Void
     @State private var actions = BoardConversationActions()
     @State private var revealed: String?
@@ -44,6 +44,8 @@ struct BoardView: View {
     @State private var subIssues: BoardIssue?
     @State private var subIssueSelection: SubIssueSelection?
     @State private var rest = BoardScrollRest()
+    /// iOS 17 only: reads this page's scroll view (`LegacyScroll.swift`).
+    @State private var legacyScroll = LegacyScrollHub()
 
     /// How far the list stands from its top edge (negative: pulled down), kept for the diagnostics only: read when the list comes to rest, so it is not state that redraws the page.
     private final class BoardScrollRest { var overscroll: CGFloat = 0 }
@@ -59,6 +61,7 @@ struct BoardView: View {
             LazyVStack(spacing: 0) { content }
                 .padding(.top, topInset + 8)
                 .padding(.bottom, 40)
+                .chatLegacyScrollProbe(legacyScroll)
         }
         .overlay {
             if board.state == .loading { DuduLoadingRing() }
@@ -71,12 +74,12 @@ struct BoardView: View {
             await board.refresh(using: store)
             DuduLog.record("board.pull.end", elapsedMs: (ProcessInfo.processInfo.systemUptime - began) * 1_000, state: Task.isCancelled ? "cancelled" : "done")
         }
-        .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y } action: { previous, next in
+        .onChatScrollGeometryChange(hub: legacyScroll, key: "board.offset", for: CGFloat.self) { $0.contentOffset.y } action: { previous, next in
             // Simultaneous horizontal recognition must not close its own newly revealed actions.
             if previous != next, swiping == nil, revealed != nil { revealed = nil }
         }
-        .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y + $0.contentInsets.top } action: { _, next in rest.overscroll = next }
-        .onScrollPhaseChange { _, phase in
+        .onChatScrollGeometryChange(hub: legacyScroll, key: "board.rest", for: CGFloat.self) { $0.contentOffset.y + $0.contentInsets.top } action: { _, next in rest.overscroll = next }
+        .onChatScrollPhaseChange(hub: legacyScroll, key: "board.phase") { _, phase, _ in
             // A list that stops while it is still pulled down is what a pull stuck on the screen looks like.
             if phase == .idle, rest.overscroll < -0.5 {
                 DuduLog.record("board.scroll.rest.pulled", geometry: ["contentOffset": Double(rest.overscroll)])
@@ -84,7 +87,7 @@ struct BoardView: View {
         }
         .background(.white)
         .accessibilityIdentifier("board.page")
-        .sheet(isPresented: $showingFilters) { BoardFilterSheet(board: board) }
+        .sheet(isPresented: $showingFilters) { BoardFilterSheet(board: board, store: store) }
         .boardConversationActions($actions, board: board, store: store, isActive: isActive)
         .sheet(item: $subIssues, onDismiss: openSelectedSubIssue) { issue in
             BoardSubIssuesSheet(issue: issue, board: board, store: store) { child in
@@ -206,7 +209,8 @@ struct BoardView: View {
         trace.record("accepted", state: entry.isAssistant ? "assistant" : "issue")
         Task {
             defer { if opening == entry.id { opening = nil } }
-            if let issue = entry.issue { await onOpen(issue, trace) } else { await onOpenAssistant(trace) }
+            if let issue = entry.issue { await onOpen(issue, entry.messagePosition, trace) }
+            else { await onOpenAssistant(entry.messagePosition, trace) }
             trace.record("dispatch_finished")
         }
     }
@@ -220,7 +224,7 @@ struct BoardView: View {
         subIssueSelection = nil
         guard isActive, selection.computer == store.activeComputer?.id, selection.connection == store.connectionRevision else { return }
         // Keep the existing issue-conversation route, after the sheet has actually dismissed.
-        Task { await onOpen(selection.issue, BoardOpenTrace()) }
+        Task { await onOpen(selection.issue, nil, BoardOpenTrace()) }
     }
     private func clearActions() {
         actions = BoardConversationActions()

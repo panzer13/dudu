@@ -48,6 +48,30 @@ DSH 的 loop ──一步一条助手消息──▶ harness 适配器（LLM ada
   不会影响手机控制和设置页。嘟嘟设置里的"供应商"页（DSH 自己的设置里没有）显示是否找到、版本、路径，可以启用/停用、指定可执行文件路径、重新检测。
   选择器左侧使用当前供应商自己的 Logo，复用侧栏与事项的 `AgentLogo`（16 px，跟随浅色/深色主题），切换供应商时同步更新。
 
+## 一个对话里换智能体：照搬 T3 Code 的上下文交接（2026-12-09）
+
+主人：「全搬过来」；Claude、ChatGPT（Codex）、Antigravity、DeepSeek（DSH 自己的循环）之间互相切换。来源是 pingdotgg/t3code @ ab70fea2，流程对照表在 `.local/designs/agent-switch-t3-2026-12-09/flow.md`。
+
+- **切换只换模型**：右键「智能体」（手机长按）选了另一个智能体或模型，`assign.mjs` 的 `onSwitch` 调 `dsh.selectModel` 换掉这个 DSH 会话的模型，事项的智能体跟着改（`issues.switchAgent`，会话和项目不动）。这时什么都不发。
+- **交接在下一轮开始时算**：`HarnessBridge.#begin` 每开一轮，用 `handoff/history.mjs` 从这个 DSH 会话的事件里认出每一轮是谁跑的，照 T3 的规则算出这个智能体还没看过的那几轮：它在这个会话里没有原生会话就全部交接（`full_thread_summary`），有就续上它自己的原生会话、只补它离开后的几轮（`delta_since_target_last_seen`），上一轮就是它自己的则不交接。DSH 自己的循环本来就读整段对话，切到它没有东西要交，但照样记一条（状态 `native`，`handoff/native-handoff.mjs` 听 DSH 的 `session/event`，只看事项的会话），桌面上同样画那一行。
+- **怎么交**：预算、挑选、渲染照搬 T3（`handoff/handoff-budget.mjs`、`context-handoff-delivery.mjs`、`context-handoff-service.mjs`）。Codex 用自己的 `thread/inject_items` 把历史写成它会话里的条目（OAR 补丁 `codex-history.patch`，`oar.mjs` 在第一条提示前写入；不认识这个方法的旧 Codex 改为拼在提示前面）；其它智能体把交接内容拼在这一轮的提示前面（`User message:` 之后是主人这句话）。每轮只准备一次，交到哪个原生会话、带了哪些条目记在 `~/.dsh/dudu/context-handoffs.json`。
+- **放不下就换新会话**（T3 `ProviderTurnStartService` 的恢复）：回来的智能体错过的内容放不进它原生会话剩下的窗口，或它上一次写入的结果不确定时，`#begin` 放弃那个原生会话，同一个智能体开一个新的，把整段对话（含它自己以前的几轮）作为一份 `full_thread_summary` 交给它（`planProviderSwitch({ fresh: true })`，记录 ID 带 `:fresh`）。窗口用量按每个智能体自己最近一轮记（`context-usage.mjs` 的 `usageOf(会话, 智能体)`，T3 记在每个 provider thread 上）；新开的原生会话按空窗口算。
+- **读回省略的内容**：每个对话的工具服务上有 `thread_read`（T3 的 `t3_thread_read`），按交接里写的条目 ID 分段读回这个对话的记录。
+- **桌面上的两行**（`ui/lib/context-handoff.js`，手机不显示；主人：「嘟嘟也区分待交接已交接」）：带着交接的那句话上方，一行占满宽度的「⇄ 已交接 · 原模型 → 新模型」（DSH 的 `conversation.chat.user.before` 位置，按那句话的 `rpcId` 对应记录）；选好另一个智能体、下一句话发出之前，紧跟在最后一条消息后面（和消息同宽，T3 的位置）一行「⇄ 待交接 · 原模型 → 新模型」，照 T3 的 `resolvePendingHandoff`：现在选的智能体不是最近一个开始的轮次所用的智能体。服务端 `nativeHandoffs.pendingOf` 回答，页面每 1.5 秒问一次 `/api/dudu/context-handoff/pending`。DSH 没有给插件「最后一行之后」的位置，所以这一行是用输入框上方 `conversation.input.dock` 位置里的小组件，按 `[data-conversation-content]` 找到这个对话的 `[data-chat-flow]`，把一个 div 接在它最后面，用 portal 画进去（流里有变化就重新接到最后；找不到流，比如 DSH 改了页面标记，就不显示，不退回别处，主人 2026-12-09 定的）。同一家里换模型不算（主人：「同一家里换模型不需要处理」）。这两行从 `providerUi` 挪到了插件主体里装，`dsh web` 里也看得到。
+- **手机上的一行**（主人 2026-12-09 选方案 C，`.local/designs/phone-handoff-strip-2026-12-09/`）：只显示「已交接」，一行「⇄ 已交接 ✱ Claude → ◎ ChatGPT」，只写智能体名，不写模型名，不能点，放不下时先缩线、再省略名字；没有「待交接」。数据：声明了 `conversation.handoff` 的手机，在 `session.open` / `session.watch` 的 `transcript.entries[]` 里，带交接的那条 `type: 'user'` 上多一个可选字段 `handoff: { from: { agent, name }, to: { agent, name } }`（`native-bridge.mjs` 的 `transcriptFrom`，记录来自 `handoff/store.mjs` 的 `requestHandoff`）；记录晚几百毫秒才写好时，`onChange` 让正在看的手机重新收一次。没声明的旧版 App 一个字节都没变。
+
+**验证（2026-12-09，真实 CLI，各自独立的临时 HOME，只用便宜模型）**，脚本在 `.local/verify/agent-switch-real-2026-12-09/`：
+
+- 和主人在 T3 里同一组三句话（Claude Haiku → GPT-5.6-Luna low → Claude Haiku），`compare-t3.mjs` 把 T3 和嘟嘟各自交给原生会话的文本去掉 ID 后逐行对照：Codex 收到同样的「覆盖说明 + 历史条目」，Claude 收到同样的增量文本；Codex 的回答和 T3 里一字不差。差别只有四处：嘟嘟开事项时首句带标题；T3 多一条自己的「Preparing workspace」条目；读回提示里没有 `threadId`（嘟嘟的 `thread_read` 本来就只读当前对话）；工具名不带 `t3_`。
+- Claude、ChatGPT、Antigravity（Gemini 4 Hydrogen low）、DeepSeek（Flash）四家 12 个有序组合，一个对话 13 轮：每轮给一个新暗号，并要求列出到目前为止的所有暗号，13 轮全部列全。交接记录 12 条，每次切换一条（切到 DeepSeek 的 3 条没有东西要交，状态 `native`），策略和覆盖的轮次都符合 T3 的规则。
+- `thread_read`：首条消息超出交接预算（`DUDU_CONTEXT_HANDOFF_TOKEN_CAP=1024`）被省略后，Codex、Claude、Antigravity 都用它读回了消息里的暗号。这一步查出一个错：工具没声明只读，Codex 因批准策略 `never` 拒绝调用；已加 `readOnlyHint`，并补了单测。
+- 回来的智能体窗口放不下时换新会话（上面「放不下就换新会话」）只有单测，没有真实模型的运行。
+- 真实运行的凭据：Claude 和 agy 的登录在钥匙串里，临时 HOME 里放一个指向 `~/Library/Keychains` 的链接（`startDudu({ links })`）；还要把 `USER`、`HTTP_PROXY`/`HTTPS_PROXY` 传进去（否则 Claude 报 403）；DeepSeek 的 key 只拷 `refs.DEEPSEEK_API_KEY`，文件权限必须 600；链接要在 DSH 启动前放好，模型列表是启动时读的。
+
+**和 T3 还不一样的地方**：
+
+- 同一家里换模型（比如 Claude 的 Sonnet 换 Haiku）不处理，T3 画的「旧模型 → 新模型」那一行也不做（主人，2026-12-09：「同一家里换模型不需要处理」）。
+
 ## 原生 Agent 使用 DSH 提问框（2026-11-20）
 
 主人要求 Codex 等其他 Agent 一并接入。此前 Claude 的 `AskUserQuestion` 明确禁用，Codex 的原生
@@ -130,6 +154,26 @@ Codex 的模型执行。压缩的失败是网桥对 DSH `purpose: 'compaction'` 
 验证：新增单测用上述历史规模检查宿主压力边界，覆盖驱动不带容量和带原生容量两种情况，并确认新模型 ID、新输入和原生
 会话 ID 正确交给驱动；该用例在旧实现失败、修复后通过。相关续接、中断、失败和原生手动压缩的定向单测共 6 条通过。
 未调用真实模型，未跑 DSH/browser E2E；尚未更新正式 Desktop。
+
+## 从 Codex、Claude 换到 DSH 自己运行的模型：摘要不再被拒绝（2026-12-11）
+
+一个很长的 ChatGPT（Codex）对话换到 DeepSeek，每轮都报 `MODEL_SWITCH_COMPACTION_FAILED`：「Manual compaction is not available for ChatGPT through OAR」，界面上是「待交接 GPT-6.2 Sol → DeepSeek-V4.1-Flash」。
+
+原因：DSH 在换模型时，把整段展示历史按新模型的真实窗口估算，超过就先做摘要（`compaction-basic`，`purpose: 'compaction'`）。摘要用的是「最近一次请求的模型」，也就是还在 ChatGPT 的网桥。网桥对这个请求一直是拒绝（原生 harness 自己管上下文，不该由 DSH 摘要），于是整次切换失败，原模型保留。换到 harness 本身不受影响（它们的窗口是占位值，永远不触发）；只有换到 DSH 自己运行的模型（DeepSeek 等）才会走到这里，历史短时估算不过线，所以前面的 12 组切换检查都没碰到。
+
+做法：网桥不再拒绝，改为回答一份「交接摘要」：和换智能体时交给另一个智能体的是同一份（`handoff/` 下 T3 的预算和渲染，`HarnessBridge.compactionDigest`），已结束的轮次在预算内按时间选取，省略的部分写明可以用 `thread_read` 读回。预算取 DSH 给摘要的输出上限和 `DUDU_CONTEXT_HANDOFF_TOKEN_CAP`（默认 16,000）中较小的，至少 1,000。不启动 harness、不调用模型。手动 `/compact` 不变：harness 没有 `compact` 时仍然报「Manual compaction is not available」。
+
+没有被修的：如果 DSH 找不到能把上下文压到阈值以下的范围（比如单条消息就超过新模型的窗口），摘要之后仍会失败，这是 DSH 自己的判断。验证：`tests/harness-bridge.test.ts` 新增一例；没有用真实模型切换。
+
+## 大 Claude 对话的同步：从末尾回找（2026-12-11）
+
+一个 1.35 GB 的 Claude Code 对话（已关联到 DSH 会话）每次同步都整份读进内存，几次把 DSH 宿主的堆顶到上限（`FATAL ERROR: JavaScript heap out of memory`）。
+
+现在，对超过 128 MB 的已关联 Claude 对话：DSH 会话日志里记着最后一条已导入的消息（其 id 是 Claude 记录的 uuid），从原文件末尾往回找这条记录（`host/providers/native/claude-anchor.mjs`，每块 1 MB，最多回找 32 MB），找到后从它所在的那一轮读到末尾（`readClaudeHistory` 的 `from`），只对这一段做同步。找不到、距离末尾超过 32 MB、或对话回退到了读取范围之前时，不读整份，而是写一行日志说明原因（`[dudu] Claude sync skipped (...)`），并且一小时内不再尝试。
+
+日志：每种情况每 10 分钟最多一行；成功同步的那一行写明回找读了多少 MB、读取段多大、轮次数、写入了什么或为什么推迟。
+
+支持 `openAtRevision` 的 DSH SQLite 存储可按序号读取已落盘的冷会话。同步从日志尾部找到最近一次导入的 Claude UUID 和序号，用同一段 DSH 记录核对已经导入的消息。拿到写锁后再次核对日志位置，连续追加并落盘，再发布更新。一旦日志在两步之间被推进，本次追加延期。尚在 DSH 中运行的会话沿用实时发布，旧存储、首次导入和旧归档恢复沿用 DSH 的常规读取。测试覆盖旧存储与索引存储的增量同步，以及并发追加后的重试。
 
 ## 官方 OAR 0.120.0 与九个新供应商（2026-11-19）
 

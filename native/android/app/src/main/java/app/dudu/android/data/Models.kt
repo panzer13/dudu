@@ -69,17 +69,67 @@ data class Issue(
 data class Conversation(
     val id: String, val title: String, val sessionId: String?, val issue: Issue?, val preview: String,
     val receivedAt: Long, val sessionState: String, val unread: Boolean, val readSeq: Long, val pinned: Boolean,
+    val previewSeq: Long? = null, val previewEntryId: String? = null,
+    val messageEntries: List<JSONObject> = emptyList(), val unreadMessage: Boolean = false,
 ) {
     /** An issue that no agent has been given has no conversation to open: a tap says so (「请分配智能体」), and the long press has the Agent action. */
     val needsAgent: Boolean get() = issue?.agent == null && id != "assistant"
+    val messagePosition: BoardMessagePosition? get() = sessionId?.takeIf { previewSeq != null || previewEntryId != null || unreadMessage }
+        ?.let { BoardMessagePosition(it, if (unreadMessage) readSeq else previewSeq, previewEntryId, messageEntries) }
 
     companion object {
-        fun parse(o: JSONObject) = Conversation(
-            o.getString("id"), o.getString("title"), o.nullableString("sessionId"),
-            o.optJSONObject("issue")?.let(Issue::parse), plainPreview(o.optString("preview")),
-            o.getLong("receivedAt"), o.getString("sessionState"), o.getBoolean("unread"),
-            o.getLong("readSeq"), o.getBoolean("pinned"),
-        )
+        fun parse(o: JSONObject): Conversation {
+            val entries = o.rows("messageEntries")
+            val read = o.optJSONObject("messageRead")
+            val readSeq = o.getLong("readSeq")
+            val latestSeq = o.optLong("previewSeq", -1)
+            val latest = entries.firstOrNull { it.optLong("seq", -1) == latestSeq }
+            val unreadEntry = read?.optString("kind") == "message" && entries.any { it.optLong("seq", -1) == readSeq }
+            val unread = if (read == null) o.getBoolean("unread") else read.optBoolean("manual") ||
+                (readSeq > read.getLong("through") && (read.optString("kind") != "message" || unreadEntry))
+            val body = latest?.nullableString("text")?.trim()?.takeIf(String::isNotEmpty)?.let {
+                if (latest.optString("type") == "assistant") it.substringAfterLast("\n\n") else it
+            }?.take(300)
+            val sessionState = o.getString("sessionState")
+            val receivedAt = o.optLong("receivedAt", 0)
+            return Conversation(
+                o.getString("id"), o.getString("title"), o.nullableString("sessionId"),
+                o.optJSONObject("issue")?.let(Issue::parse), plainPreview(body ?: o.optString("preview")),
+                latest?.optLong("time", receivedAt) ?: receivedAt,
+                if (read == null || sessionState == "processing") sessionState else if (unread) "unread" else "idle",
+                unread, readSeq, o.getBoolean("pinned"), latestSeq.takeIf { it >= 0 }, o.nullableString("previewEntryId"),
+                entries, unread && unreadEntry,
+            )
+        }
+    }
+}
+
+data class BoardMessagePosition(
+    val sessionId: String, val seq: Long?, val entryId: String?, val entries: List<JSONObject> = emptyList(),
+) {
+    fun isCoveredBy(session: Session?): Boolean {
+        val transcript = session?.takeIf { it.id == sessionId }?.transcript ?: return false
+        return if (seq != null) transcript.rows("entries").any {
+            val position = it.optLong("seq", -1)
+            (if (entries.isEmpty()) position >= seq else position == seq) && (it.optString("type") == "user" ||
+                it.optString("type") == "assistant" && it.optString("text").isNotEmpty())
+        }
+            else transcript.rows("entries").any { it.optString("id") == entryId && it.optString("outcome") == "success" }
+    }
+
+    /** Reuse the board's messages as visible history without advancing the watch cursor. */
+    fun seed(session: Session?, watchId: String): Session? {
+        if (entries.isEmpty()) return session
+        val old = session?.transcript
+        val held = old?.rows("entries").orEmpty()
+        val ids = held.mapTo(mutableSetOf()) { it.optString("id") }
+        val hidden = old?.optJSONArray("hidden")?.strings()?.toSet().orEmpty()
+        val missing = entries.filter { it.optLong("seq", -1).toString() !in hidden && ids.add(it.optString("id")) }
+        if (missing.isEmpty()) return session
+        val rows = (held + missing.map { it.copyJson().put("fromBoard", true) }).sortedBy { it.optLong("seq", -1) }
+        val raw = session?.raw?.copyJson() ?: json("session" to json("id" to sessionId, "state" to "idle"))
+        val transcript = (old?.copyJson() ?: json()).put("entries", JSONArray(rows))
+        return Session.parse(raw.put("transcript", transcript), watchId, cached = true)
     }
 }
 
@@ -96,10 +146,12 @@ data class Home(val rows: List<Conversation>, val pins: List<String>, val unread
     companion object {
         fun parse(o: JSONObject, scope: Scope): Home {
             require(o.getString("outcome") == "success" && o.getString("tab") == scope.wire)
-            val rows = o.getJSONArray("conversations").objects().map(Conversation::parse)
+            val source = o.getJSONArray("conversations").objects()
+            val rows = source.map(Conversation::parse)
             require(rows.map { it.id }.distinct().size == rows.size)
             val pins = o.getJSONArray("pins")
-            return Home(rows, (0 until pins.length()).map(pins::getString), o.getInt("unreadCount"),
+            val count = if (source.any { it.has("messageRead") }) unreadSessionCount(rows) else o.getInt("unreadCount")
+            return Home(rows, (0 until pins.length()).map(pins::getString), count,
                 o.optJSONArray("statuses")?.objects()?.map(Status::parse).orEmpty())
         }
     }

@@ -30,6 +30,7 @@ private enum BoardFilterCategory: String, Identifiable {
 
 struct BoardFilterSheet: View {
     @ObservedObject var board: BoardModel
+    @ObservedObject var store: DuduStore
     @Environment(\.dismiss) private var dismiss
     @FocusState private var isSearching: Bool
     @State private var category: BoardFilterCategory?
@@ -38,13 +39,14 @@ struct BoardFilterSheet: View {
     @State private var detent: PresentationDetent = .height(446)
 
     private let rowHeight: CGFloat = 44
+    private var statuses: [IssueWorkflowStatus] { store.configStatuses ?? board.filterStatuses }
 
     var body: some View {
         let labels = board.filterLabels
         let scopedRows = board.scopedConversations
         let fields = category?.fields ?? []
         let options = fields.map { field in
-            board.filters.options(for: field, in: scopedRows, statuses: board.filterStatuses, labels: labels)
+            board.filters.options(for: field, in: scopedRows, statuses: statuses, labels: labels)
         }
         let contentHeight = category == nil ? 8 * rowHeight + 16
             : CGFloat(options.reduce(0) { $0 + $1.count }) * rowHeight
@@ -135,7 +137,7 @@ struct BoardFilterSheet: View {
                     card {
                         ForEach(rows) { category in
                             let selected = category.fields.flatMap { field in
-                                board.filters.selectedTitles(in: field, statuses: board.filterStatuses, labels: labels)
+                                board.filters.selectedTitles(in: field, statuses: statuses, labels: labels)
                             }
                             Button { open(category) } label: {
                                 HStack(spacing: 12) {

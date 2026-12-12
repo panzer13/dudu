@@ -73,6 +73,10 @@ window.__ModuleLoader__.load({
 [data-conversation-session]:has([data-dudu-harness-background]) [data-chat-running]{visibility:hidden;opacity:0}
 /* Only cells with Dudu's portal use the shared logo + lifecycle mark. */
 [data-row-key^="session:"]>span:has(>[data-dudu-sidebar-agent])>:not([data-dudu-sidebar-agent]){display:none!important}
+/* Match the host Markdown image bounds and preserve the video's intrinsic dimensions. */
+.dudu-conversation-videos{display:flex;flex-direction:column;align-items:flex-start;gap:16px}
+.dudu-conversation-videos:empty{margin-block-end:-16px}
+.dudu-conversation-video{display:block;width:auto;height:auto;max-width:min(100%,640px);max-height:360px;border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-base);object-fit:contain}
 `;
 
     async function request(action, body = {}, { signal } = {}) {
@@ -656,6 +660,31 @@ window.__ModuleLoader__.load({
       });
     }
 
+    function installPlanChip(ctx) {
+      const slot = 'conversation.input.plan';
+      const registrant = `${PROVIDERS}:plan`;
+      return ctx.slots.inject(slot, () => {
+        let original;
+        let dispose = () => {};
+        const sync = () => {
+          const entry = ctx.slots.entries(slot).find((candidate) => candidate.registrant !== registrant);
+          if (entry === original) return;
+          original = entry;
+          dispose();
+          dispose = entry ? ctx.slots.register({
+            name: slot, priority: -1, registrant, inject: entry.inject, locale: entry.locale,
+          }, function ProviderPlanChip(props) {
+            const selection = props.useProjection('modelSelection');
+            const provider = (selection?.next ?? selection?.lastUsed)?.provider;
+            return HARNESS.has(provider) ? null : h(entry.component, props);
+          }) : () => {};
+        };
+        const unsubscribe = ctx.slots.subscribe(slot, sync);
+        sync();
+        return () => { unsubscribe(); dispose(); };
+      });
+    }
+
     // The chip and the scoping need services only some DSH builds have, so they are a plugin of their own that waits
     // for them; the settings page and the phone navigation never depend on it. The caller of the model directory's
     // methods has to declare the injects the service itself declares (Cordis' strict injection).
@@ -672,8 +701,11 @@ window.__ModuleLoader__.load({
         });
         ctx.effect(() => installScoping(ctx.modelDirectories));
         ctx.effect(() => installHeroChip(ctx, ctx.modelDirectories, providerChip(primitives, ctx.modelDirectories)));
+        ctx.effect(() => installPlanChip(ctx));
         ctx.effect(() => ui?.installHarnessStats(ctx, { createElement: h, useMemo }));
         ctx.effect(() => ui?.installHarnessForeground(ctx, { createElement: h, useEffect, useState }, request));
+        ctx.effect(() => ui?.installCodexSpeed(ctx, request));
+        ctx.effect(() => ui?.installContextUsage(ctx, request));
       },
     };
 
@@ -1240,6 +1272,22 @@ window.__ModuleLoader__.load({
         });
         const actions = {
           sessionExpansion,
+          issueSessionModel: (sessionKey) => {
+            if (!sessionKey?.startsWith('dsh:')) return null;
+            const id = sessionKey.slice(4);
+            const snapshot = ctx.sessions.list.getSnapshot();
+            const values = snapshot.byId[id]?.projectionValues ?? snapshot.projectionsBySession?.[id]?.values;
+            const saved = values?.modelSelection;
+            let selected = saved?.next ?? saved?.pending ?? saved?.lastUsed;
+            if (!selected) {
+              try { selected = ctx.modelDirectories.directoryFor(id).store.getSnapshot().current; }
+              catch { /* A folded session may have no active directory. */ }
+            }
+            if (!selected?.provider) return null;
+            const groups = ctx.modelDirectories.catalog?.store.getSnapshot().value?.groups;
+            const model = groups?.find(group => group.id === selected.provider)?.models.find(item => item.id === selected.model);
+            return { agent: familyOf(selected.provider), name: model?.name || selected.model };
+          },
           pickProjectDirectory: () => ctx.uiWorkspace.pickDirectory(),
           findConversation,
           conversationFindNodes: (reference) => ctx.get('uiConversation').binding(reference.binding)
@@ -1422,9 +1470,24 @@ window.__ModuleLoader__.load({
         const widgetSource = ui?.createWidgetSource?.(ctx.slots);
         if (widgetSource) ctx.effect(() => () => widgetSource.close());
         if (ui?.installIssueHeader) ui.installIssueHeader(ctx, h);
+        const panelInfo = ctx.layout.panelInfo;
+        const pluginManagerText = ctx.get?.('locale')?.bind?.('pluginManager');
+        const pluginUpdateHost = !window.__DUDU_PAGE__ ? {
+          visible: () => !panelInfo || panelInfo.getSnapshot().activePanelId === PANEL_ID,
+          subscribe: (changed) => {
+            const stopPanel = panelInfo?.subscribe(changed);
+            const stopPlugins = ctx.remote.$on?.('plugin-manager/changed', changed);
+            return () => { stopPanel?.(); stopPlugins?.(); };
+          },
+          followDrag: (control) => followWindowDrag(document, control),
+          message: (key, version) => {
+            const text = pluginManagerText?.(key, { version });
+            return text && text !== key && text !== `pluginManager.${key}` ? text : undefined;
+          },
+        } : null;
         const sessionHeaderSlot = ui?.ISSUE_HEADER_SLOT ?? 'dudu.issue.header.actions';
         const IssuesPage = (props = {}) => h(ui.SlotPage ?? ui.Page, {
-          request, logo: LOGO, actions, petInShell, widgetSource, renderSlot: props.renderSlot,
+          request, logo: LOGO, actions, petInShell, widgetSource, pluginUpdateHost, renderSlot: props.renderSlot,
           ...(!petInShell ? { renderPermission: renderPermission(props) } : {}),
           renderConversation: (reference) => h(props.SessionProvider, { session: reference }, props.renderSlot('dudu.issue.conversation', {})),
           renderSessionHeader: (reference, owner) => h(props.SessionProvider, { session: reference },
@@ -1538,7 +1601,12 @@ window.__ModuleLoader__.load({
         // 嘟嘟 is set up in its own settings window (the gear of its page); DSH's Settings has nothing of it.
         // Phone pages run this same module inside their own frontend; only DSH's own window reports.
         if (!window.__DUDU_PAGE__) {
+          if (ui?.ConversationVideos) ctx.effect(() => ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({
+            name: 'conversation.chat.turnTail', id: 'dudu:conversation-videos',
+          }, ui.ConversationVideos)));
           ctx.effect(() => ui?.installChatAutoHistory(document));
+          // The rows of an agent switch (ui/lib/context-handoff.js) need only the slots, so they are not behind providerUi's services.
+          ctx.effect(() => ui?.installContextHandoff(ctx, { createElement: h, useState, useEffect, useRef }));
           ctx.effect(() => {
             try { return startNavigationPublisher(ctx); } catch { return undefined; }
           });

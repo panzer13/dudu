@@ -85,6 +85,76 @@ final class TranscriptTitleTests: XCTestCase {
 }
 
 final class TranscriptBuilderTests: XCTestCase {
+    func testWatchedChangesMergeWithLateOlderPagesAndReplaceDisjointWindows() {
+        let preview = BoardMessagePosition(sessionID: "session", seq: 12, entryID: nil)
+        let held = Transcript(
+            entries: [.init(type: "user", id: "first", seq: 8, text: "First")], turns: [],
+            live: .init(id: "live", text: "Writing", reasoning: nil, calls: nil, complete: nil),
+            beforeSeq: 5, throughSeq: 10, hasMore: true, synchronized: true
+        )
+        let streamed = Transcript(entries: [], turns: [],
+            live: .init(id: "live", text: nil, reasoning: nil, calls: nil, complete: nil, textAppend: " more"),
+            beforeSeq: 5, throughSeq: 10, synchronized: true, incremental: true)
+        XCTAssertEqual(held.merging(streamed).live?.text, "Writing more")
+        XCTAssertFalse(preview.isCovered(by: held))
+
+        let reply = TranscriptEntry(type: "assistant", id: "reply", seq: 12, text: "New reply")
+        let update = Transcript(entries: [reply], turns: [], live: nil, beforeSeq: 5, throughSeq: 12, synchronized: true, incremental: true)
+        let older = Transcript(entries: [.init(type: "user", id: "older", seq: 1, text: "Earlier"), reply],
+            turns: [], live: nil, beforeSeq: 1, throughSeq: 10, synchronized: true)
+        let merged = older.merging(held.merging(update))
+        XCTAssertEqual(merged.entries.map(\.id), ["older", "first", "reply"])
+        XCTAssertTrue(preview.isCovered(by: merged))
+        XCTAssertNil(merged.live)
+        XCTAssertEqual(merged.merging(update).entries.map(\.id), ["older", "first", "reply"])
+
+        let reset = Transcript(entries: [.init(type: "assistant", id: "latest", seq: 29, text: "Latest")],
+            turns: [], live: nil, beforeSeq: 25, throughSeq: 30, hasMore: true, synchronized: true)
+        XCTAssertEqual(merged.merging(reset).entries.map(\.id), ["latest"])
+        XCTAssertEqual(merged.merging(reset).beforeSeq, 25)
+    }
+
+    func testCompactLiveToolCallChangesMergeById() {
+        let first = call("first", "bash", "Run tests", status: "running")
+        let next = call("next", "read", "Read output", activity: "read", status: "running")
+        let held = Transcript(entries: [], turns: [], live: .init(
+            id: "live", text: "Checking", reasoning: nil, calls: [first], complete: nil
+        ))
+        let appended = Transcript(entries: [], turns: [], live: .init(
+            id: "live", text: nil, reasoning: nil, calls: nil, complete: nil,
+            callsDelta: .init(upsert: [next], removed: [])
+        ), incremental: true)
+        XCTAssertEqual(held.merging(appended).live?.calls?.map(\.id), ["first", "next"])
+
+        let textOnly = Transcript(entries: [], turns: [], live: .init(
+            id: "live", text: nil, reasoning: nil, calls: nil, complete: nil,
+            callsDelta: .init(upsert: [], removed: [])
+        ), incremental: true)
+        XCTAssertEqual(held.merging(textOnly).live?.calls?.map(\.id), ["first"])
+
+        let completed = call("first", "bash", "Run tests", status: "done")
+        let changed = Transcript(entries: [], turns: [], live: .init(
+            id: "live", text: nil, reasoning: nil, calls: nil, complete: nil,
+            callsDelta: .init(upsert: [completed], removed: ["next"])
+        ), incremental: true)
+        let merged = held.merging(appended).merging(changed)
+        XCTAssertEqual(merged.live?.calls?.map(\.id), ["first"])
+        XCTAssertEqual(merged.live?.calls?.first?.status, "done")
+    }
+
+    func testCompactToolStatusPatchUpdatesCachedEntries() {
+        var call = call("call", "bash", "Run tests", status: "running")
+        call.seq = 3
+        let cached = Transcript(entries: [
+            TranscriptEntry(type: "assistant", id: "message", seq: 2, calls: [call])
+        ], turns: [], live: nil, beforeSeq: 0, throughSeq: 8, synchronized: true)
+        let update = Transcript(entries: [], turns: [], live: nil, beforeSeq: 8, throughSeq: 10,
+            tools: ["call": TranscriptToolReference(seq: 3, resultSeq: 10, status: "error")],
+            synchronized: true, incremental: true)
+
+        XCTAssertEqual(cached.merging(update).entries.first?.calls?.first?.status, "error")
+    }
+
     private func call(_ id: String, _ name: String, _ detail: String, activity: String = "commands", status: String = "done")
         -> TranscriptCall {
         TranscriptCall(id: id, name: name, activity: activity, detail: detail, status: status)
@@ -509,5 +579,18 @@ final class CommandTextTests: XCTestCase {
     func testUnfamiliarRepliesAreShownAsTheyAre() {
         XCTAssertEqual(text(.goal, "Something new happened."), "Something new happened.")
         XCTAssertEqual(text(.plan, "Please retry later.", error: true), "Please retry later.")
+    }
+}
+
+final class TranscriptHandoffTests: XCTestCase {
+    /// An agent switch rides on the message that carried it (`conversation.handoff`); a transcript from before has none.
+    func testAUserMessageKeepsTheAgentSwitchItCarried() throws {
+        let carried = #"{"type":"user","id":"u1","seq":1,"time":1000,"text":"更新到我的 iphone 上","requestId":"r1","handoff":{"from":{"agent":"codex","name":"ChatGPT"},"to":{"agent":"claude","name":"Claude"}}}"#
+        let plain = #"{"type":"user","id":"u2","seq":2,"time":2000,"text":"好的"}"#
+        let entries = try [carried, plain].map { try JSONDecoder().decode(TranscriptEntry.self, from: Data($0.utf8)) }
+        let rows = TranscriptBuilder.rows(from: Transcript(entries: entries, turns: [], live: nil), isRunning: false)
+        let users = rows.compactMap { if case let .user(user) = $0 { return user } else { return nil } }
+        XCTAssertEqual(users.map { $0.handoff?.from.agent }, ["codex", nil])
+        XCTAssertEqual(users.first?.handoff?.to.name, "Claude")
     }
 }

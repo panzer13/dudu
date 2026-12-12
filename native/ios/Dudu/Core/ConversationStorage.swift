@@ -18,6 +18,14 @@ struct ConversationSnapshot: Codable, Sendable, Equatable {
     var recentDetails: [SessionDetail]?
     /// The last selection may have no received history yet; do not fabricate an empty detail for it.
     var selection: SessionSummary? = nil
+    /// What the computer called the list in `sessions` when it sent it (`sessions.version`), so that the first read after the App is started asks whether the list changed instead of reading all of it again.
+    /// Nil when the list was edited on the phone since, and for a computer that does not say (2026-12-10).
+    var sessionsVersion: String? = nil
+    /// The last list of DSH's entries the computer sent, as it sent it (`navigation.get` with its `version`): the sidebar shows it as soon as the App starts, and the first read asks whether it changed (2026-12-10).
+    var navigation: JSONValue? = nil
+    /// What the computer called the archived conversations in `sessions` when they were last read (`sessions.archived`): the sidebar reads them only when the person wants them, and then asks whether they changed.
+    var archivedSessionsVersion: String? = nil
+    var inboxPages: [String: CollectorPage]? = nil
 }
 
 protocol DuduConversationStorage: Actor {

@@ -16,7 +16,8 @@ import app.dudu.android.data.*
 
 /** The creation sheet keeps model and effort choices together, as on iOS. */
 @Composable
-fun IssueCreationModelPicker(draft: IssueDraft, options: IssueModelOptions?, changed: (IssueModelSelection) -> Unit, dismiss: () -> Unit) {
+fun IssueCreationModelPicker(draft: IssueDraft, options: IssueModelOptions?, changed: (IssueModelSelection) -> Unit, dismiss: () -> Unit,
+    finish: () -> Unit = dismiss) {
     var query by remember { mutableStateOf("") }
     var effortModelId by remember { mutableStateOf<String?>(null) }
     val models = options?.models.orEmpty()
@@ -40,7 +41,7 @@ fun IssueCreationModelPicker(draft: IssueDraft, options: IssueModelOptions?, cha
                             IssueChoiceRow(item.name, selected = item.matches(draft.selection),
                                 trailing = if (item.efforts.isNotEmpty()) ({ Glyph(DuduGlyphs.right, size = 16) }) else null) {
                                 if (!item.matches(draft.selection)) changed(item.selection)
-                                if (item.efforts.isEmpty()) dismiss() else effortModelId = item.id
+                                if (item.efforts.isEmpty()) finish() else effortModelId = item.id
                             }
                             if (index < shown.lastIndex) HorizontalDivider(Modifier.padding(horizontal = 16.dp), thickness = .5.dp)
                         }
@@ -52,7 +53,7 @@ fun IssueCreationModelPicker(draft: IssueDraft, options: IssueModelOptions?, cha
                         current.efforts.forEachIndexed { index, (id, name) ->
                             IssueChoiceRow(name, selected = id == draft.selection?.reasoningEffort) {
                                 changed(IssueModelSelection(current.provider, current.model, id))
-                                dismiss()
+                                finish()
                             }
                             if (index < current.efforts.lastIndex) HorizontalDivider(Modifier.padding(horizontal = 16.dp), thickness = .5.dp)
                         }

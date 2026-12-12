@@ -178,6 +178,7 @@ fun CollectorScreen(model: DuduViewModel, back: () -> Unit = model::backRoute,
     val totals = remember(computer) { mutableStateMapOf<String, Int>() }
     val cursors = remember(computer) { mutableStateMapOf<String, String?>() }
     val loads = remember(computer) { mutableStateMapOf<String, ListLoad>() }
+    val adopted = remember(computer) { mutableMapOf<String, JSONObject>() }
     val refreshing = remember(computer) { mutableSetOf<String>() }
     var loadingMore by remember(computer) { mutableStateOf(false) }
     // The records with a mark or a forward on their way: their swipe waits, and they cannot be marked again meanwhile.
@@ -199,6 +200,25 @@ fun CollectorScreen(model: DuduViewModel, back: () -> Unit = model::backRoute,
     val list = memory?.list ?: rememberLazyListState()
     /** A handled record that went to an issue is the issue's: nothing to choose it for. */
     fun canChoose(record: JSONObject) = tab != "done" || record.optJSONObject("issue") == null
+    fun adoptPage(target: String, result: JSONObject) {
+        val before = adopted[target]
+        if (before?.toString() == result.toString()) return
+        val fresh = result.rows("items")
+        val nextCursor = result.nullableString("nextCursor")
+        val sameBoundary = before != null && before.nullableString("nextCursor") == nextCursor
+        val heldIds = before?.rows("items").orEmpty().mapTo(mutableSetOf()) { it.getLong("id") }
+        val freshIds = fresh.mapTo(mutableSetOf()) { it.getLong("id") }
+        val tail = if (sameBoundary) itemsByTab[target].orEmpty().filter {
+            val id = it.getLong("id")
+            id !in heldIds && id !in freshIds
+        } else emptyList()
+        adopted[target] = result
+        itemsByTab[target] = fresh + tail
+        totals[target] = result.optInt("total", fresh.size)
+        if (tail.isEmpty()) cursors[target] = nextCursor
+        loads[target] = ListLoad.Loaded
+        if (target == tab) selected = selected.intersect((fresh + tail).map { it.getLong("id") }.toSet())
+    }
     /** Read the first page of a tab again, keeping what is shown meanwhile. */
     suspend fun refresh(target: String = tab) {
         if (target in refreshing) return
@@ -208,12 +228,7 @@ fun CollectorScreen(model: DuduViewModel, back: () -> Unit = model::backRoute,
             val result = retryConnectionRead(isCurrent = { computer == model.state.value.computerId }) {
                 model.inboxList(json("tab" to target))
             }
-            val fresh = result.rows("items")
-            itemsByTab[target] = fresh
-            totals[target] = result.optInt("total", fresh.size)
-            cursors[target] = result.nullableString("nextCursor")
-            loads[target] = ListLoad.Loaded
-            if (target == tab) selected = selected.filter { id -> fresh.any { it.getLong("id") == id } }.toSet()
+            adoptPage(target, result)
         } catch (error: Exception) {
             if (error is kotlinx.coroutines.CancellationException) throw error
             DuduLog.failure("inbox.load.fail", error)
@@ -229,6 +244,7 @@ fun CollectorScreen(model: DuduViewModel, back: () -> Unit = model::backRoute,
             val result = retryConnectionRead(isCurrent = { computer == model.state.value.computerId }) {
                 model.inboxList(json("tab" to wanted, "cursor" to cursor))
             }
+            if (cursors[wanted] != cursor) return
             val known = itemsByTab[wanted].orEmpty().map { it.getLong("id") }.toSet()
             itemsByTab[wanted] = itemsByTab[wanted].orEmpty() + result.rows("items").filter { it.getLong("id") !in known }
             cursors[wanted] = result.nullableString("nextCursor")
@@ -240,21 +256,13 @@ fun CollectorScreen(model: DuduViewModel, back: () -> Unit = model::backRoute,
     LaunchedEffect(tab) { selecting = false; selected = emptySet(); revealed = null; memory?.tab = tab }
     // Read when the tab is shown and when the computer connects (a read before that would leave the list empty until it was pulled).
     LaunchedEffect(tab, refreshKey, active, computer, connected) { if (active && connected) refresh() }
-    // 待处理 as the app reads it every 5 s (`HomeRoots`, the read that keeps the badge): a new record shows by itself, as on the iPhone, so the list has no pull to refresh
-    // (owner, 2026-11-23: a swipe on a row also pulled the list down; 「如果会自动更新，你把下拉刷新去掉就好了」).
-    val latestTodo by model.inboxTodo.collectAsState()
-    var adoptedTodo by remember(computer) { mutableStateOf("") }
-    LaunchedEffect(latestTodo, computer) {
-        val (from, result) = latestTodo ?: return@LaunchedEffect
-        val rows = result.optJSONArray("items")?.toString().orEmpty()
-        if (from != computer || "todo" in refreshing || rows == adoptedTodo) return@LaunchedEffect
-        adoptedTodo = rows
-        val fresh = result.rows("items")
-        itemsByTab["todo"] = fresh
-        totals["todo"] = result.optInt("total", fresh.size)
-        cursors["todo"] = result.nullableString("nextCursor")
-        loads["todo"] = ListLoad.Loaded
-        if (tab == "todo") selected = selected.filter { id -> fresh.any { it.getLong("id") == id } }.toSet()
+    // First pages appear from the local cache and are updated by the paired computer's events.
+    LaunchedEffect(computer, model) {
+        model.state.map { it.computerId to it.inboxPages }.distinctUntilChanged().collect { (from, pages) ->
+            if (from == computer) for (target in listOf("todo", "done")) {
+                pages.optJSONObject(target)?.let { adoptPage(target, it) }
+            }
+        }
     }
     // An issue made of a record: it has left the to-do tab.
     val inboxChanges by model.inboxChanges.collectAsState()

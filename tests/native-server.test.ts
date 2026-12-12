@@ -77,6 +77,63 @@ test('Android clients identify their platform without changing existing iPhone c
   assert.equal((await rpc(server, token, 'catalog.get')).result.clientName, 'iPhone');
 });
 
+test('video covers send only JPEG data and playback tickets read byte ranges from the current watch', async (t) => {
+  const bytes = Buffer.from('0123456789');
+  const ranges: Array<[number, number]> = [];
+  const params = { id: 'clip', attachmentId: 'message:0', seq: 1 };
+  const poster = { mediaType: 'image/jpeg', data: '/9j/' };
+  let covers = 0;
+  const { pairingStore, server } = await setup(t, {
+    async prepareVideo(value, connection) {
+      assert.deepEqual(value, params);
+      assert.ok(understands(connection.client, 'conversation.video-stream'));
+      return {
+        source: {
+          bytes: bytes.length, mediaType: 'video/mp4',
+          async *read(start, end) {
+            ranges.push([start, end]);
+            yield bytes.subarray(start, end + 1);
+          },
+        },
+        assertCurrent() {},
+      };
+    },
+    async readVideoCover() { covers++; return poster; },
+  });
+  const root = `${server.address}${API}/file/video`;
+  const token = tokenFrom(await pairingStore.issue({ address: `${server.address}` }));
+  await post(server, `${API}/connect`, token, { capabilities: ['conversation.video-stream'] });
+  const request = (action, authorized = true) => fetch(`${root}/${action}`, {
+    method: 'POST',
+    headers: {
+      ...(authorized ? headers(token) : {}), 'content-type': 'application/json', 'x-dudu-request-id': randomUUID(),
+    },
+    body: JSON.stringify(params),
+  });
+  for (const action of ['cover', 'stream']) {
+    assert.equal((await request(action, false)).status, 401);
+  }
+  assert.deepEqual((await (await request('cover')).json()).result, { poster });
+  assert.equal(covers, 1);
+  const { result: { ticket } } = await (await request('stream')).json();
+  assert.match(ticket, /^[A-Za-z0-9_-]{43}$/u);
+  const url = `${root}/stream/${ticket}`;
+  const metadata = await fetch(url, { method: 'HEAD' });
+  assert.equal(metadata.headers.get('accept-ranges'), 'bytes');
+  assert.equal(metadata.headers.get('content-length'), '10');
+  assert.deepEqual(ranges, []);
+  const response = await fetch(url, { headers: { Range: 'bytes=-3' } });
+  assert.equal(response.status, 206);
+  assert.equal(response.headers.get('content-range'), 'bytes 7-9/10');
+  assert.equal(await response.text(), '789');
+  assert.deepEqual(ranges, [[7, 9]]);
+  const unsatisfiable = await fetch(url, { headers: { Range: 'bytes=10-' } });
+  assert.equal(unsatisfiable.status, 416);
+  assert.equal(unsatisfiable.headers.get('content-range'), 'bytes */10');
+  await rpc(server, token, 'session.watch');
+  assert.equal((await fetch(url)).status, 404);
+});
+
 test('a phone may say what it is and what it understands; one that says nothing is the baseline, and nothing it says can fail the connection', async (t) => {
   const { pairingStore, server } = await setup(t, { dispatch: async (_method, _params, connection) => ({ client: connection.client }) });
   const token = tokenFrom(await pairingStore.issue({ address: `${server.address}` }));

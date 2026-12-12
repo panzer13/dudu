@@ -8,6 +8,12 @@ struct ConversationAccess {
     var request: @MainActor (String, [String: JSONValue]) async throws -> JSONValue
     var loadImage: @MainActor (TranscriptAttachment, DraftTarget, Bool) async -> PreparedPhotoImage?
     var downloadVideo: @MainActor ([String: JSONValue]) async throws -> URL = { _ in throw DuduFailure.remote("UNSUPPORTED") }
+    var loadVideoCover: @MainActor ([String: JSONValue], ConversationVideoKey) async throws -> PreparedPhotoImage? = { _, _ in nil }
+    var openVideo: @MainActor ([String: JSONValue]) async throws -> URL = { _ in throw DuduFailure.remote("UNSUPPORTED") }
+    /// The connection came through Relay. Video and generic file reads require a direct connection.
+    var isTextOnly = false
+    var relayImages = false
+    var allowsImages: Bool { !isTextOnly || relayImages }
 
     private static let json = DuduJSON()
 
@@ -140,7 +146,6 @@ struct ConversationToolSheet: View {
     @State private var detail: ConversationToolDetail?
     @State private var input = ""
     @State private var output = ""
-    @State private var metadata = ""
     @State private var failure: String?
     @State private var loading = false
     @State private var retryRevision = 0
@@ -163,7 +168,6 @@ struct ConversationToolSheet: View {
                     if let detail {
                         textSection(L10n.text("输入"), text: input, page: detail.input, field: "input")
                         textSection(L10n.text("输出"), text: output, page: detail.output, field: "output")
-                        if !metadata.isEmpty { textSection(L10n.text("元数据"), text: metadata, page: detail.metadata, field: "metadata") }
                         ForEach(detail.images, id: \.id) { image in
                             if let access {
                                 ConversationImageThumbnail(
@@ -193,7 +197,7 @@ struct ConversationToolSheet: View {
     private func textSection(_ title: String, text: String, page: ConversationTextPage, field: String) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(title).font(.headline)
-            if text.count > 2000 {
+            if text.utf16.count > 2000 {
                 ConversationToolText(text: text, identifier: "tool.text.\(field)")
                     .frame(height: 280)
             } else {
@@ -203,13 +207,26 @@ struct ConversationToolSheet: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             if let offset = page.nextOffset {
-                Button(L10n.text("加载更多")) {
+                Button {
                     requestedField = field
                     requestedOffset = offset
                     retryRevision += 1
+                } label: {
+                    Group {
+                        if requestedField == field && failure == nil {
+                            DuduLoadingRing(size: 16, color: DuduStyle.chatTertiary)
+                        } else {
+                            Text(L10n.text("加载更多"))
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(DuduStyle.chatTertiary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .contentShape(Rectangle())
                 }
-                    .disabled(loading)
-                    .accessibilityIdentifier("tool.more.\(field)")
+                .buttonStyle(DuduRowButtonStyle())
+                .disabled(loading || (requestedField != nil && failure == nil))
+                .accessibilityIdentifier("tool.more.\(field)")
             }
         }
     }
@@ -231,16 +248,12 @@ struct ConversationToolSheet: View {
                 detail = result
                 input = result.input.text
                 output = result.output.text
-                metadata = result.metadata.text
             } else if field == "input" {
                 input += result.input.text
                 detail?.input = result.input
             } else if field == "output" {
                 output += result.output.text
                 detail?.output = result.output
-            } else {
-                metadata += result.metadata.text
-                detail?.metadata = result.metadata
             }
             requestedField = nil
             requestedOffset = 0
@@ -286,9 +299,17 @@ private struct ConversationToolText: UIViewRepresentable {
 
     func updateUIView(_ view: UITextView, context: Context) {
         guard view.text != text else { return }
+        let previous = view.text ?? ""
         let offset = view.contentOffset
         view.text = text
-        view.setContentOffset(offset, animated: false)
+        let boundary = previous.utf16.count
+        if text.utf16.count > boundary && text.utf16.starts(with: previous.utf16) {
+            // The outer sheet stays put. Reveal the start of the new page in the text pane.
+            view.layoutIfNeeded()
+            view.scrollRangeToVisible((text as NSString).rangeOfComposedCharacterSequence(at: boundary))
+        } else {
+            view.setContentOffset(offset, animated: false)
+        }
     }
 }
 
@@ -314,8 +335,7 @@ struct ConversationDiffContent: View {
                     .frame(minHeight: max(0, viewport.size.height - 32), alignment: .topLeading)
                     .padding(16)
             }
-            .defaultScrollAnchor(.topLeading, for: .initialOffset)
-            .defaultScrollAnchor(.topLeading, for: .alignment)
+            .modifier(LegacyScrollAnchor(anchor: .topLeading, roles: .initialAndAlignment))
             .accessibilityIdentifier("changes.diff")
             .overlay {
                 if loading && diff == nil { DuduLoadingRing() }

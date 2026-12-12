@@ -201,6 +201,23 @@ lint、TypeScript typecheck 和签名 iOS Release 编译通过。
 安装日志与回执在同目录的 `preload-install.log` 和 `preload-installed-app.json`。
 实际离窗启动、点击接管、系统内存消耗及提速幅度仍需授权后的真机检查，不能由编译或纯逻辑测试推断。
 
+## 决定：手机上增加网页资源缓存（2026-12-09）
+
+主人决定做上文的第 2 项。2026-12-09 的核对：现在**没有**任何手机上的网页资源缓存（插件发 `no-store`，iPhone 用 `.nonPersistent()` 并忽略本地缓存，Android 是 `LOAD_NO_CACHE`）；预加载已在 2026-11-15 去掉。
+
+量到的基线（隔离 DSH 0.2.2-rc.5，压缩后服务器发出的字节，没用真实浏览器）：设置、插件、轨迹、上下文、编队、工具六种页面每次冷打开都是约 **5.0 MB**（页面本身 0.5 MB，三个插件包 4.4 MB，浏览器要解析 14.6 MB 的 JS），其中嘟嘟插件自己的 `client.js` 压缩后 2.9 MB。
+地址里有两层每次打开都会变的 UUID（页面 `/ui/<id>/` 和插件包 `/ui/<id>/ui/<另一个 id>/plugins/…`），所以即使开了缓存，现在的地址也命中不了。
+
+这一步只做静态资源（JS、CSS、字体、图片和插件包），页面文档、RPC、长轮询仍是 `no-store`：
+- **插件**：静态资源改用稳定的、带版本的地址（版本键覆盖 DSH release、各插件模块的 revision 和手机适配器内容）；单独的、只能读资源清单的资源会话 Cookie（HttpOnly、路径受限，不含配对凭据）；响应用 `Cache-Control: private, no-cache` 加准确的 ETag，每次先校验资源会话再回 304 或新内容，所以撤销设备时缓存立刻失效。
+- **iPhone**：每台已配对的电脑一个持久的 `WKWebsiteDataStore(forIdentifier:)`（iOS 17 起，项目最低 iOS 18），资源请求不再忽略本地缓存；删除电脑时清掉对应的存储。DSH 页面会不会把 localStorage 等也一起保存下来，实现前要核对。
+- **Android**：用持久的 WebView 配置和默认缓存模式，删除电脑时清缓存。
+- **兼容**：先插件、后 App。新 App 在 `connect` 里声明新能力（暂名 `pages.cache`）后，插件才给它稳定地址和缓存头；没声明的 App（含 143）照旧，行为不变。
+
+预期效果：同一版本第二次打开，只有一批很小的校验请求（约 12 个资源，加上随页面变的几个小文件），不再下载约 5 MB；DSH 或插件更新后第一次打开重新下载。第一次打开仍是 5 MB，不会变；要降低它，要靠去掉不需要的插件前端（见 `docs/relay.md`「DSH 网页有多重」）。
+验证：用同一个脚本量第二次打开的字节数；真机 WKWebView 的缓存行为要你另行要求才检查，浏览器不能代替它。
+经过 relay 时 DSH 网页仍然不开放（文字模式），这个缓存对内网和自己的公网地址生效。
+
 ## 官方资料
 
 - [Apple：WKWebsiteDataStore.init(forIdentifier:)](https://developer.apple.com/documentation/webkit/wkwebsitedatastore/init(foridentifier:))：按 identifier 取得持久化数据存储，iOS 17 起可用；项目最低 iOS 18 可使用。

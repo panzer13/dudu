@@ -3,6 +3,7 @@
 // `sampleResponses(root)` builds each answer with the plugin under `root/host`, over small fixed fixtures, so the same cases can be run against the plugin of a released
 // app (`scripts/record-app-contract.mjs <old checkout>` writes its shapes into tests/fixtures/app-contract-*-shapes.json) and against the plugin of today
 // (tests/native-app-contract.test.ts): whatever the old plugin answered, the new one must still answer, as a superset. Values do not matter, only which keys are there and of what type.
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -18,6 +19,104 @@ export function shapeOf(value, path = '', out = new Set()) {
   return out;
 }
 
+async function sampleVideoReply(load, cwd) {
+  const available = await load('host/native-markdown-videos.mjs').then(() => true, () => false);
+  if (!available) return {};
+  const { createNativeBridge, NATIVE_METHODS } = await load('host/native-bridge.mjs');
+  const conversationSync = await load('host/native-conversation-sync.mjs').catch(() => null);
+  const id = 'video-session';
+  const row = { sessionId: id, title: 'Movie', cwd, status: 'idle', updatedAt: NOW };
+  const bridge = createNativeBridge({ rpc: {
+    async call(_channel, endpoint) {
+      return endpoint === 'session/list' ? { items: [row] } : {};
+    },
+    async *open(_channel, endpoint) {
+      if (endpoint === 'workspace/follow') yield { type: 'baseline', value: { items: [], archivedSessionIds: [id] } };
+      if (endpoint === 'session/follow') yield {
+        type: 'snapshot', cursor: 1, projections: { values: {} },
+        records: [{ type: 'event', event: {
+          type: 'assistant/message', seq: 1, time: NOW, surfaceOp: 'append',
+          data: { message: { id: 'movie', content: [{ type: 'text', text: '[Movie](movie.mov)' }] } },
+        } }],
+      };
+    },
+  } });
+  const responses = {
+    'session.open (video links)': await bridge.dispatch('session.open', { id, transcript: true }, {
+      client: { capabilities: ['conversation.video-links'] },
+    }),
+    ...(NATIVE_METHODS.includes('session.summary') ? {
+      'session.summary (archived)': await bridge.dispatch('session.summary', { id }, {}),
+    } : {}),
+  };
+  if (conversationSync) {
+    const watchId = randomUUID();
+    const connection = {
+      client: { capabilities: [conversationSync.CONVERSATION_SYNC, 'conversation.video-links'] },
+      watchGeneration: 1, setWatch() { return true; }, sendEvent() {},
+    };
+    const initial = await bridge.dispatch('session.watch', { id, watchId, transcript: true }, connection, { watchGeneration: 1 });
+    responses['session.watch (conversation sync)'] = initial;
+    const sync = conversationSync.createConversationSync(watchId, initial, undefined, () => ({
+      ...initial,
+      transcript: { ...initial.transcript, throughSeq: 2,
+        entries: [...initial.transcript.entries, { id: 'next', type: 'user', seq: 2, text: 'Next message' }] },
+    }));
+    sync.changed();
+    responses['events (conversation sync)'] = { cursor: 0, events: [], conversation: sync.poll(sync.initial.conversationCursor) };
+    const { toolPayload } = await load('host/native-conversation.mjs');
+    responses['session.tool (conversation sync)'] = toolPayload(
+      { type: 'tool/call', data: { name: 'shell', callId: 'call', arguments: { command: 'echo example' } } },
+      { type: 'tool/result', data: { message: { toolCallId: 'call', content: [{ type: 'text', text: 'example' }] } } },
+      { callId: 'call' }, { compact: true, command: true },
+    );
+  }
+  return responses;
+}
+
+async function sampleNativeHTTP(load) {
+  const available = await load('host/native-video-cover.mjs').then(() => true, () => false);
+  if (!available) return {};
+  const { createNativeServer } = await load('host/native-server.mjs');
+  const token = 't'.repeat(43);
+  const server = await createNativeServer({
+    host: '127.0.0.1', port: 0, computer: { id: 'computer', name: 'Computer' },
+    pairingStore: { authenticate: async (value) => value === token ? 'phone' : undefined, proof: () => '' },
+    dispatch: async () => ({}),
+    prepareVideo: async () => ({ source: {}, assertCurrent() {} }),
+    readVideoCover: async () => ({ mediaType: 'image/jpeg', data: '/9j/' }),
+    relayInfo: () => ({ hostId: 'abcdefghijklmnop' }),
+  });
+  try {
+    async function post(route, body, relayAddress) {
+      const response = await fetch(`${relayAddress ?? server.address}/api/v1/${route}`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${token}`, 'content-type': 'application/json', 'x-dudu-request-id': randomUUID(),
+          ...(relayAddress ? { 'x-dudu-relay-mode': 'images' } : {}),
+        },
+        body: JSON.stringify(body),
+      });
+      return response.json();
+    }
+    const params = { id: 'movie', attachmentId: 'message:0', seq: 1 };
+    await post('connect', { capabilities: ['conversation.video-stream'] });
+    const responses = {
+      'file/video/cover': await post('file/video/cover', params),
+      'file/video/stream': await post('file/video/stream', params),
+    };
+    if (server.startRelayListener) {
+      const relayAddress = `http://127.0.0.1:${await server.startRelayListener()}`;
+      responses['connect (Relay images)'] = await post('connect', { capabilities: ['relay', 'relay.images'] }, relayAddress);
+      server.broadcast('routes.changed', { addresses: [{ kind: 'lan', url: 'http://192.0.2.20:3170' }], relayEnabled: false });
+      responses['events (routes.changed)'] = await post('events', { cursor: 0, waitMs: 0 }, relayAddress);
+    }
+    return responses;
+  } finally {
+    await server.close();
+  }
+}
+
 export async function sampleResponses(root) {
   const load = (file) => import(pathToFileURL(join(root, file)).href);
   const [{ createIssues }, { createIssuesApi }, { createInboxApi }, { normalizeRecords }, { createNativeBoard }, { createChatHome }, { createNavigationStore }, { createNativeSettings }] = await Promise.all([
@@ -29,14 +128,17 @@ export async function sampleResponses(root) {
   const modelChoices = await load('host/assistant/issues/models.mjs').then((module) => module, () => null);
   const issues = createIssues({ file: ':memory:', now: () => NOW, sessionState: () => 'idle' });
   try {
-    const api = createIssuesApi({ issues, onModels: modelChoices ? (params) => modelChoices.issueModels({
+    // `issueModels(dsh, params)` in the plugins of released apps; `createIssueModels(dsh)(params)` since 2026-12-11 (the default of a project is kept, not waited for).
+    const dsh = {
       models: async () => ({
         default: { provider: 'claude', model: 'sonnet' },
         groups: [{ id: 'claude', models: [{ id: 'sonnet', name: 'Sonnet', reasoning: {
           efforts: [{ id: 'high', name: 'High' }], defaultEffort: 'high',
         } }] }],
       }),
-    }, params) : undefined });
+    };
+    const issueModels = modelChoices?.createIssueModels ? modelChoices.createIssueModels(dsh) : modelChoices ? (params) => modelChoices.issueModels(dsh, params) : undefined;
+    const api = createIssuesApi({ issues, onModels: issueModels });
     const ask = (action, body) => api.execute(action, body);
     const collectors = () => ({ resolve: () => ({ outcome: 'success', collectors: [{ id: 'lark', name: '飞书', via: { id: 'lark-cli', via: 'lark' } }] }) });
     const inbox = createInboxApi({ issues, collectors, now: () => NOW, forward: async () => ({ outcome: 'success' }), fill: async () => ({ outcome: 'success', added: 0 }) });
@@ -116,9 +218,43 @@ export async function sampleResponses(root) {
 
     const forwardContext = { client: { capabilities: ['inbox.forward-note'] } };
     const forwardTargets = await board.dispatch('issue.pick', { withSession: true }, forwardContext);
+    const boardList = await board.dispatch('board.list', { layout: 'chat', tab: 'all', filterData: true });
+    const boardSyncModule = await load('host/native-board-sync.mjs').catch(() => null);
+    const boardSyncCases = {};
+    if (boardSyncModule) {
+      const connection = { client: { capabilities: [boardSyncModule.BOARD_SYNC] } };
+      let projection = boardList;
+      const sync = boardSyncModule.createNativeBoardSync(() => projection);
+      const snapshot = await sync.read(connection);
+      boardSyncCases['board.list (sync snapshot)'] = snapshot;
+      boardSyncCases['board.list (sync unchanged)'] = await sync.read(connection, snapshot.syncCursor);
+      boardSyncCases['inbox.list (summary)'] = await board.dispatch('inbox.list', { tab: 'todo', summary: true }, connection);
+      projection = { ...boardList, conversations: boardList.conversations.map((row) =>
+        row.id === 'assistant' ? { ...row, preview: 'a later reply' } : row) };
+      sync.changed();
+      boardSyncCases['events (board replay)'] = { cursor: 0, events: [], board: await sync.poll(connection, snapshot.syncCursor) };
+      boardSyncCases['events (board reset)'] = { cursor: 0, events: [], board: await sync.poll(connection, 'expired') };
+      if (boardSyncModule.BOARD_FIELDS) {
+        const compact = { client: { capabilities: [boardSyncModule.BOARD_SYNC, boardSyncModule.BOARD_FIELDS] } };
+        boardSyncCases['board.list (compact snapshot)'] = await sync.read(compact);
+        boardSyncCases['events (board field changes)'] = { cursor: 0, events: [], board: await sync.poll(compact, snapshot.syncCursor) };
+      }
+      if (boardSyncModule.BOARD_MESSAGES) {
+        const viewer = { client: { capabilities: [boardSyncModule.BOARD_SYNC, boardSyncModule.BOARD_MESSAGES] } };
+        const withMessages = boardSyncModule.createNativeBoardSync(() => ({
+          ...boardList, conversations: boardList.conversations.map((row) => row.id === 'assistant' ? {
+            ...row, previewSeq: 3, readSeq: 3, messageRead: { through: 2, manual: false, kind: 'message' },
+          } : row),
+        }), { readMessage: (_sessionId, seq) => ({ id: 'reply', type: 'assistant', seq, time: NOW, text: 'a reply' }) });
+        boardSyncCases['board.list (message records)'] = await withMessages.read(viewer);
+      }
+    }
     return {
+      ...await sampleVideoReply(load, root),
+      ...await sampleNativeHTTP(load),
       'session.team': await activity.dispatch('session.team', { id: 'parent' }),
-      'board.list (the chat list)': await board.dispatch('board.list', { layout: 'chat', tab: 'all', filterData: true }),
+      'board.list (the chat list)': boardList,
+      ...boardSyncCases,
       'issue.get': await board.dispatch('issue.get', { id: assigned.id }),
       ...(modelChoices ? {
         'issue.options (model selection)': await board.dispatch('issue.options', {}, { client: { capabilities: ['issues.models'] } }),

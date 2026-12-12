@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
-import { issueModels } from '../host/assistant/issues/models.mjs';
+import { deferred } from '../host/providers/async.mjs';
+import { createIssueModels } from '../host/assistant/issues/models.mjs';
 import { createAgentSessions } from '../host/assistant/home/agent-sessions.mjs';
 import { createAssignment } from '../host/assistant/home/assign.mjs';
 import { createIssues } from '../host/assistant/issues/index.mjs';
@@ -42,33 +46,96 @@ test('Codex defaults read native configuration for the project and always close 
   assert.equal(closed, 2);
 });
 
-test('creation defaults read the selected provider configuration even when the cached first model differs', async () => {
+test('creation defaults come from the selected provider configuration, read in the background and kept, and never waited for', async () => {
   const requested: any[] = [];
-  const options = await issueModels({
+  const read = deferred();
+  const issueModels = createIssueModels({
     models: async () => catalog,
     defaults: async (agent: string, options: any) => {
       requested.push([agent, options]);
+      await read.promise;
       return { model: 'configured', effort: 'high' };
     },
-  }, { agent: 'codex', project });
+  });
+  // The first answer does not wait for the read: the catalog's own default is the choice until the read is kept.
+  const first = await issueModels({ agent: 'codex', project });
   assert.deepEqual(requested, [['codex', { cwd: project.path }]]);
+  assert.equal(first.selection.model, 'cached');
+  assert.deepEqual(first.models.map((model: any) => model.name), ['Cached', 'Configured']);
+  assert.deepEqual(first.models[1].efforts, reasoning.efforts);
+  read.resolve();
+  await issueModels.idle();
+  const options = await issueModels({ agent: 'codex', project });
   assert.deepEqual(options.selection, { provider: 'codex', model: 'configured', reasoningEffort: 'high' });
-  assert.deepEqual(options.models.map((model: any) => model.name), ['Cached', 'Configured']);
-  assert.deepEqual(options.models[1].efforts, reasoning.efforts);
+  assert.equal(requested.length, 1, 'what is kept is not read again');
+});
+
+test('a kept default is read again in the background only after three hours, and a failed read is not repeated for fifteen minutes', async () => {
+  let clock = 1_000;
+  let reads = 0;
+  let failing = false;
+  const issueModels = createIssueModels({
+    models: async () => catalog,
+    defaults: async () => { reads++; if (failing) throw new Error('slow'); return { model: reads === 1 ? 'cached' : 'configured' }; },
+  }, { now: () => clock });
+  await issueModels({ agent: 'codex', project });
+  await issueModels.idle();
+  clock += 3 * 3600_000 - 1;
+  assert.equal((await issueModels({ agent: 'codex', project })).selection.model, 'cached');
+  assert.equal(reads, 1);
+  // Past three hours the kept one still answers; the new one is read meanwhile and answers from then on.
+  clock += 2;
+  assert.equal((await issueModels({ agent: 'codex', project })).selection.model, 'cached');
+  await issueModels.idle();
+  assert.equal(reads, 2);
+  assert.equal((await issueModels({ agent: 'codex', project })).selection.model, 'configured');
+  failing = true;
+  clock += 3 * 3600_000;
+  assert.equal((await issueModels({ agent: 'codex', project })).selection.model, 'configured', 'a failed read leaves what was kept');
+  await issueModels.idle();
+  clock += 14 * 60_000;
+  await issueModels({ agent: 'codex', project });
+  await issueModels.idle();
+  assert.equal(reads, 3);
+  clock += 60_000;
+  await issueModels({ agent: 'codex', project });
+  await issueModels.idle();
+  assert.equal(reads, 4);
+});
+
+test('a default that was read is kept in a file, so that a restart does not read it again, and a folder that is gone does not stop the choices', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'dudu-models-'));
+  try {
+    const file = join(directory, 'defaults.json');
+    const first = createIssueModels({ models: async () => catalog, defaults: async () => ({ model: 'configured', effort: 'high' }) }, { file });
+    await first({ agent: 'codex', project });
+    await first.idle();
+    let reads = 0;
+    const second = createIssueModels({ models: async () => catalog, defaults: async () => { reads++; return null; } }, { file });
+    assert.equal((await second({ agent: 'codex', project })).selection.model, 'configured');
+    assert.equal(reads, 0);
+    // The folder of a project was moved: the read fails, and the choices are there all the same.
+    const gone = createIssueModels({ models: async () => catalog, defaults: async () => { throw new Error('no folder'); } });
+    const options = await gone({ agent: 'codex', project: { name: 'old', path: '/work/old' } });
+    await gone.idle();
+    assert.equal(options.outcome, 'success');
+    assert.deepEqual(options.models.map((model: any) => model.model), ['cached', 'configured']);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
 test('DeepSeek choices retain their individual sources and use the configured DSH default', async () => {
-  const options = await issueModels({ models: async () => catalog }, { agent: 'deepseek', project });
+  const options = await createIssueModels({ models: async () => catalog })({ agent: 'deepseek', project });
   assert.deepEqual(options.models.map((model: any) => model.id), ['deepseek-official:same', 'custom:same']);
   assert.deepEqual(options.selection, { provider: 'deepseek-official', model: 'same', reasoningEffort: 'low' });
-  const invalid = await issueModels({ models() { throw new Error('Must not read'); } }, { agent: 'codex', project: { name: 'x', path: 'relative' } });
+  const invalid = await createIssueModels({ models() { throw new Error('Must not read'); } })({ agent: 'codex', project: { name: 'x', path: 'relative' } });
   assert.equal(invalid.code, 'invalid_arguments');
 });
 
 test('an unavailable configured default keeps the available model choices without silently choosing a different model', async () => {
-  const options = await issueModels({
-    models: async () => catalog, defaults: async () => ({ model: 'not-listed' }),
-  }, { agent: 'codex', project });
+  const issueModels = createIssueModels({ models: async () => catalog, defaults: async () => ({ model: 'not-listed' }) });
+  await issueModels({ agent: 'codex', project });
+  await issueModels.idle();
+  const options = await issueModels({ agent: 'codex', project });
   assert.equal(options.outcome, 'success');
   assert.equal(options.selection, null);
   assert.deepEqual(options.models.map((model: any) => model.model), ['cached', 'configured']);
@@ -81,7 +148,7 @@ function world(t: any) {
   const assignment = createAssignment({ issues, agentSessions: sessions });
   const api = createIssuesApi({
     issues, onAssign: (issue: any, options: any) => assignment.start(issue, options),
-    onModels: (params: any) => issueModels(fake.dsh, params),
+    onModels: createIssueModels(fake.dsh),
   });
   const board = createNativeBoard({
     issues: (action: string, args: any) => api.execute(action, args),

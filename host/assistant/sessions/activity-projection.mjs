@@ -9,6 +9,8 @@ const attentionSchema = z.object({
 });
 const schema = attentionSchema.extend({
   preview: z.string().default(''), messageAt: z.number().nonnegative().default(0),
+  messageSeq: z.number().int().nonnegative().optional(),
+  ownMessage: z.object({ text: z.string(), at: z.number().nonnegative(), seq: z.number().int().nonnegative() }).optional(),
   through: z.number().int().min(-1).default(-1),
   readableSeq: z.number().int().min(-1).default(-1),
   pending: attentionSchema.extend({ preview: z.string() }).nullable().default(null),
@@ -16,11 +18,18 @@ const schema = attentionSchema.extend({
 
 export const sessionActivityProjection = {
   key: 'duduSessionActivity',
-  stateVersion: 3,
+  stateVersion: 4,
   stateSchema: schema,
   init: () => ({ ...EMPTY_ATTENTION, preview: '', messageAt: 0, through: -1, readableSeq: -1, pending: null }),
   apply(state, event) {
     if (!Number.isSafeInteger(event?.seq) || event.seq <= Math.max(state.seq, state.through ?? -1)) return state;
+    if (event.type === 'user/message' && event.surfaceOp === 'append' && event.data?.source?.kind === 'user') {
+      const content = Array.isArray(event.data.content) ? event.data.content : [];
+      const text = content.filter((part) => part?.type === 'text' && typeof part.text === 'string')
+        .map((part) => part.text).join('').replace(/\s+/g, ' ').trim().slice(0, 300);
+      const at = Number.isFinite(event.time) && event.time >= 0 ? event.time : 0;
+      if (text) return { ...state, through: event.seq, ownMessage: { text, seq: event.seq, at } };
+    }
     if (event.type === 'turn/start') return { ...state, pending: null, through: event.seq };
     if (event.type === 'turn/end') {
       const pending = state.pending;
@@ -32,7 +41,7 @@ export const sessionActivityProjection = {
       if (!matches || !['completed', 'max-tokens'].includes(event.data?.reason?.kind)) return ended;
       const completedAt = Math.max(pending.at, Number.isFinite(event.time) ? event.time : 0);
       const { preview, ...attention } = pending;
-      return { ...ended, ...(pending.seq >= state.seq ? { ...attention, at: completedAt } : {}), preview, messageAt: completedAt };
+      return { ...ended, ...(pending.seq >= state.seq ? { ...attention, at: completedAt } : {}), preview, messageAt: completedAt, messageSeq: pending.seq };
     }
     const next = attentionForEvent(event);
     if (!next) return state;

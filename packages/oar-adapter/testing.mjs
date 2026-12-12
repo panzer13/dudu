@@ -9,3 +9,6 @@ export { killEntries, readProcessTable } from './.generated/oar/dist/shared/exec
 export { rememberOwnedProcess, recoveryDecision } from './.generated/oar/dist/shared/executable/process-recovery.js';
 export { createSessionKernel } from './.generated/oar/dist/shared/session-kernel.js';
 export { claudeCompaction } from './.generated/oar/dist/runtimes/claude/compaction.js';
+export { claudeProjectionProfile, initialClaudeProjection } from './.generated/oar/dist/runtimes/claude/projection.js';
+export { streamJsonSession } from './.generated/oar/dist/shared/stream-json/session.js';
+export { withSessionCredentials } from './.generated/oar/dist/shared/session-credentials.js';

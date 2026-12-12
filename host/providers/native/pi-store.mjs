@@ -53,8 +53,14 @@ async function fileOf(id, root) {
 }
 
 async function firstLine(file) {
-  const lines = createInterface({ input: createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
-  try { for await (const line of lines) return parse(line); } finally { lines.close(); }
+  const input = createReadStream(file, { encoding: 'utf8' });
+  const lines = createInterface({ input, crlfDelay: Infinity });
+  try {
+    for await (const line of lines) return parse(line);
+  } finally {
+    lines.close();
+    input.destroy();
+  }
   return undefined;
 }
 

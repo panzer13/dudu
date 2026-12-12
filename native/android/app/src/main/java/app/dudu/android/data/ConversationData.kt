@@ -56,6 +56,7 @@ data class Outgoing(
 /** A cached tail never contains actionable prompts or proof that its content was read. */
 fun cachedSession(raw: JSONObject): JSONObject = raw.copyJson().apply {
     remove("questions"); remove("approvals"); remove("readPosition"); remove("queuedMessages")
+    remove("conversationCursor"); remove("syncBase")
     optJSONObject("session")?.put("state", "idle")?.put("status", "idle")
     optJSONObject("transcript")?.apply { remove("live"); remove("pendingInputs") }
 }
@@ -63,18 +64,35 @@ fun cachedSession(raw: JSONObject): JSONObject = raw.copyJson().apply {
 /** Keep older loaded pages; replace the authoritative tail and resolve references by ID. */
 fun mergeTranscript(old: JSONObject?, fresh: JSONObject): JSONObject {
     if (old == null) return fresh
-    if (fresh.optLong("throughSeq", Long.MAX_VALUE) < old.optLong("throughSeq", Long.MIN_VALUE))
+    val synchronized = fresh.optBoolean("synchronized")
+    val incremental = fresh.optBoolean("incremental")
+    val previousEnd = old.optLong("throughSeq", -1)
+    val freshEnd = fresh.optLong("throughSeq", Long.MAX_VALUE)
+    if (synchronized && !incremental && (freshEnd < previousEnd || fresh.optLong("beforeSeq") > previousEnd + 1))
+        return fresh
+    if (freshEnd < previousEnd)
         return mergeTranscript(fresh, old)
-    val result = fresh.copyJson()
+    val result = fresh.copyJson().apply { remove("incremental"); remove("removed") }
     val boundary = fresh.optLong("beforeSeq",
         fresh.rows("entries").map { it.optLong("seq", Long.MAX_VALUE) }.minOrNull() ?: 0)
-    val prefix = old.rows("entries").filter { it.optLong("seq", boundary) < boundary }
+    val removed = fresh.optJSONArray("removed")?.strings()?.toSet().orEmpty()
+    val earlier = old.rows("entries").filter {
+        if (incremental) it.optString("id") !in removed else it.optLong("seq", boundary) < boundary
+    }
     fun hidden(o: JSONObject) = o.optJSONArray("hidden")?.let { a -> (0 until a.length()).map { a.get(it).toString() } }.orEmpty()
     val hidden = (hidden(old) + hidden(fresh)).toSet()
-    result.put("entries", JSONArray((prefix + fresh.rows("entries")).distinctBy { it.optString("id") }
+    result.put("entries", JSONArray((earlier + fresh.rows("entries")).associateBy { it.optString("id") }.values
+        .sortedBy { it.optLong("seq", -1) }
         .filter { it.optString("id") !in hidden && it.optLong("seq", -1).toString() !in hidden }))
     val tools = old.optJSONObject("tools")?.copyJson() ?: json()
-    fresh.optJSONObject("tools")?.let { next -> next.keys().forEach { tools.put(it, next.get(it)) } }
+    fresh.optJSONObject("tools")?.let { next ->
+        next.keys().forEach { id ->
+            val merged = tools.optJSONObject(id)?.copyJson() ?: json()
+            val call = next.getJSONObject(id)
+            call.keys().forEach { field -> if (!call.isNull(field)) merged.put(field, call.get(field)) }
+            tools.put(id, merged)
+        }
+    }
     result.put("tools", tools)
     val turns = linkedMapOf<Int, JSONObject>()
     (old.rows("turns") + fresh.rows("turns")).forEach { turn ->
@@ -94,7 +112,23 @@ fun mergeTranscript(old: JSONObject?, fresh: JSONObject): JSONObject {
     }
     result.put("turns", JSONArray(turns.toSortedMap().values.toList()))
     result.put("hidden", JSONArray(hidden.toList()))
-    if (old.optLong("beforeSeq", boundary) < boundary) {
+    val previousLive = old.optJSONObject("live")
+    result.optJSONObject("live")?.takeIf { it.optString("id") == previousLive?.optString("id") }?.let { live ->
+        for (field in listOf("text", "reasoning")) {
+            val append = live.remove("${field}Append") as? String ?: continue
+            live.put(field, previousLive?.optString(field).orEmpty() + append)
+        }
+        live.optJSONObject("callsDelta")?.let { delta ->
+            val removed = delta.optJSONArray("removed")?.strings()?.toSet().orEmpty()
+            val calls = linkedMapOf<String, JSONObject>()
+            previousLive?.rows("calls")?.filterNot { it.optString("id") in removed }
+                ?.forEach { calls[it.optString("id")] = it }
+            delta.rows("upsert").forEach { calls[it.optString("id")] = it }
+            live.put("calls", JSONArray(calls.values.toList()))
+            live.remove("callsDelta")
+        }
+    }
+    if (old.has("beforeSeq") && (incremental || old.optLong("beforeSeq", boundary) < boundary)) {
         result.put("beforeSeq", old.get("beforeSeq"))
         result.put("hasMore", old.optBoolean("hasMore"))
     }

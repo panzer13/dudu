@@ -96,6 +96,8 @@ test('the tabs: waiting rows (judged or not) are To do, a row with an issue or o
 
 test('marking a row handled takes it away from 嘟嘟 too, restoring gives it back, and a row that has an issue cannot be marked', (t) => {
   const { issues, inbox, api, ingest } = world(t);
+  const changed: number[] = [];
+  const unsubscribe = inbox.onChange(() => { changed.push(inbox.unreadCount()); });
   const [a, b] = ingest('mail', [raw('a'), raw('b')]);
   assert.equal(api.execute('done', { id: a.id }).outcome, 'success');
   assert.equal(api.execute('done', { id: a.id }).outcome, 'no_op', 'twice changes nothing');
@@ -109,6 +111,8 @@ test('marking a row handled takes it away from 嘟嘟 too, restoring gives it ba
   inbox.judge(b.id, { verdict: 'issue', issueId: issue.id, reason: '' });
   assert.equal(api.execute('done', { id: b.id }).outcome, 'no_op');
   assert.equal(api.execute('done', { id: 9999 }).outcome, 'needs_clarification');
+  assert.deepEqual(changed, [2, 1, 1, 0], 'list change events see committed state and skip no-op writes');
+  unsubscribe();
 });
 
 test('sharing adds the record to an open issue\'s activity as the owner\'s note and moves it to Done; a finished issue is refused', (t) => {

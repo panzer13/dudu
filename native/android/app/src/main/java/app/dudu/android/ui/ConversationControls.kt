@@ -3,8 +3,11 @@
 package app.dudu.android.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -16,7 +19,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -38,13 +43,14 @@ import org.json.JSONObject
 @Composable
 fun ComposerMenu(session: Session, state: UiState, model: DuduViewModel, dismiss: () -> Unit, pick: (AttachmentKind) -> Unit,
     goal: () -> Unit, plan: () -> Unit, compact: () -> Unit, stop: () -> Unit,
-    canAddPhotos: Boolean = true, canAddFiles: Boolean = true, planEnabled: Boolean = true) {
+    showsPlan: Boolean, canAddPhotos: Boolean = true, canAddFiles: Boolean = true, planEnabled: Boolean = true) {
     var page by remember { mutableStateOf("root") }
     var configuring by remember { mutableStateOf(false) }
     val models = conversationModels(state.catalog, session.raw.optJSONObject("session")?.nullableString("agent"), state.isAssistant)
     val current = models
         .find { it.optString("id") == session.raw.optString("modelId") }
     val efforts = current?.rows("efforts").orEmpty()
+    val speed = session.codexSpeed()
     DuduSheet(dismiss, containerColor = androidx.compose.ui.graphics.Color(0xFFF4F4F4), canDismiss = !configuring) {
         BackHandler(page != "root") { if (!configuring) page = "root" }
         when (page) {
@@ -58,7 +64,8 @@ fun ComposerMenu(session: Session, state: UiState, model: DuduViewModel, dismiss
                 listOf(Triple(DuduGlyphs.image, w("照片"), AttachmentKind.Photos),
                     Triple(DuduGlyphs.video, w("发送视频"), AttachmentKind.Video),
                     Triple(DuduGlyphs.attach, w("文件"), AttachmentKind.File)).forEach { (icon, label, kind) ->
-                    val enabled = !state.sending && if (kind == AttachmentKind.Photos) canAddPhotos else canAddFiles
+                    // Text mode (Relay) takes no picture, video or file to the computer: the three are greyed and cannot be pressed, as when the limit is reached or a file is on its way.
+                    val enabled = !state.sending && if (kind == AttachmentKind.Photos) state.allowsImages && canAddPhotos else !state.textOnly && canAddFiles
                     Surface(onClick = { pick(kind) }, enabled = enabled,
                         shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surface) {
                         Box(Modifier.size(80.dp), contentAlignment = Alignment.Center) {
@@ -67,13 +74,22 @@ fun ComposerMenu(session: Session, state: UiState, model: DuduViewModel, dismiss
                     }
                 }
             }
+            if (state.textOnly) {
+                Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    RelayLimitBadge()
+                    Text(if (state.allowsImages) w("Relay 连接无法传输视频和文件") else w("Relay 连接无法传输图片、视频等文件"),
+                        fontSize = 13.sp, color = chatSecondary())
+                }
+            }
             if (!state.isAssistant) {
                 Spacer(Modifier.height(30.5.dp))
                 InsetCard(radius = 27) {
                     ComposerCommand(w("目标"), DuduGlyphs.goal, chevron = false, action = goal)
-                    ComposerDivider()
-                    ComposerCommand(if (session.raw.optBoolean("planMode")) w("退出计划模式") else w("计划"),
-                        DuduGlyphs.plan, chevron = false, selected = session.raw.optBoolean("planMode"), enabled = planEnabled, action = plan)
+                    if (showsPlan) {
+                        ComposerDivider()
+                        ComposerCommand(if (session.raw.optBoolean("planMode")) w("退出计划模式") else w("计划"),
+                            DuduGlyphs.plan, chevron = false, selected = session.raw.optBoolean("planMode"), enabled = planEnabled, action = plan)
+                    }
                 }
             }
             Text(w("指令"), Modifier.padding(start = 24.dp, top = 20.dp, bottom = 8.dp),
@@ -88,11 +104,11 @@ fun ComposerMenu(session: Session, state: UiState, model: DuduViewModel, dismiss
                 ComposerDivider()
                 ComposerCommand(w("模型"), DuduGlyphs.model, current?.optString("name"), enabled = models.isNotEmpty(),
                     tag = "model-controls") { page = "models" }
-                if (efforts.isNotEmpty()) {
+                if (efforts.isNotEmpty() || speed != null) {
                     ComposerDivider()
                     ComposerCommand(w("推理等级"), DuduGlyphs.think, efforts.find {
                         it.optString("id") == session.raw.optString("reasoningEffort", current?.optString("defaultEffort").orEmpty())
-                    }?.optString("name")) { page = "efforts" }
+                    }?.optString("name"), speedTier = speed?.optString("tier")) { page = "efforts" }
                 }
                 if (session.processing) {
                     ComposerDivider()
@@ -122,7 +138,7 @@ private fun ComposerDivider() = HorizontalDivider(Modifier.padding(start = 51.dp
 
 @Composable
 private fun ComposerCommand(title: String, icon: Int, value: String? = null, chevron: Boolean = true,
-    selected: Boolean = false, enabled: Boolean = true, tag: String = "", action: () -> Unit) {
+    selected: Boolean = false, enabled: Boolean = true, tag: String = "", speedTier: String? = null, action: () -> Unit) {
     Surface(onClick = action, enabled = enabled, modifier = Modifier.fillMaxWidth().testTag(tag), color = MaterialTheme.colorScheme.surface) {
         Row(Modifier.height(60.dp).padding(start = 15.dp, end = 16.dp), verticalAlignment = Alignment.CenterVertically) {
             Glyph(icon, size = 24, tint = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant)
@@ -130,6 +146,10 @@ private fun ComposerCommand(title: String, icon: Int, value: String? = null, che
                 color = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant)
             value?.let { Text(it, Modifier.widthIn(max = 130.dp), fontSize = 15.sp, maxLines = 1,
                 overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            if (speedTier == "priority" || speedTier == "ultrafast") {
+                Spacer(Modifier.width(3.dp))
+                SpeedBolt(speedTier, 13, speedLabels[speedTier])
+            }
             if (selected || chevron) {
                 Spacer(Modifier.width(6.dp))
                 Glyph(if (selected) DuduGlyphs.check else DuduGlyphs.right, size = if (selected) 20 else 16,
@@ -185,6 +205,44 @@ fun PermissionControls(session: Session, state: UiState, model: DuduViewModel, d
     }
 }
 
+private val speedLabels = mapOf("standard" to "Standard", "priority" to "Fast", "ultrafast" to "Ultrafast")
+
+private fun Session.codexSpeed(): JSONObject? = raw.optJSONObject("codexSpeed")?.takeIf {
+    it.optString("modelId") == raw.optString("modelId") && (it.optJSONArray("tiers")?.length() ?: 0) > 0
+}
+
+@Composable
+private fun SpeedBolt(tier: String, height: Int, description: String? = null) {
+    val ultra = tier == "ultrafast"
+    Icon(androidx.compose.ui.res.painterResource(if (ultra) R.drawable.speed_ultrafast else R.drawable.speed_priority),
+        contentDescription = description, tint = Color(0xFF676974),
+        modifier = Modifier.size(width = (if (ultra) height * 1.25f else height.toFloat()).dp, height = height.dp))
+}
+
+@Composable
+private fun SpeedPicker(speed: JSONObject, enabled: Boolean, choose: (String) -> Unit) {
+    val offered = speed.getJSONArray("tiers")
+    val tiers = listOf("standard") + (0 until offered.length()).map { offered.getString(it) }
+    Row(Modifier.fillMaxWidth().selectableGroup().height(48.dp)
+        .background(Color(0xFFE9E9EB), RoundedCornerShape(14.dp)).padding(3.dp)) {
+        tiers.forEach { tier ->
+            val selected = tier == speed.optString("tier")
+            Row(Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(11.dp))
+                .background(if (selected) Color(0xFFFCFCFC) else Color.Transparent)
+                .selectable(selected, enabled = enabled, role = Role.RadioButton) { if (!selected) choose(tier) },
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
+                if (tier != "standard") {
+                    SpeedBolt(tier, 14)
+                    Spacer(Modifier.width(4.dp))
+                }
+                Text(speedLabels.getValue(tier), fontSize = 14.sp, maxLines = 1,
+                    fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                    color = MaterialTheme.colorScheme.onSurface)
+            }
+        }
+    }
+}
+
 @Composable
 fun ModelControls(session: Session, state: UiState, model: DuduViewModel, dismiss: () -> Unit,
     embedded: Boolean = false, combined: Boolean = true, effortsOnly: Boolean = false, back: (() -> Unit)? = null,
@@ -192,7 +250,7 @@ fun ModelControls(session: Session, state: UiState, model: DuduViewModel, dismis
     val actions = rememberActions()
     DisposableEffect(actions.busy) { onBusyChange(actions.busy); onDispose { onBusyChange(false) } }
     var catalog by remember { mutableStateOf(state.catalog) }
-    LaunchedEffect(actions.revision) { actions.run { catalog = model.request("catalog.get") } }
+    LaunchedEffect(actions.revision) { actions.run { catalog = model.catalog() } }
     val raw = session.raw
     val agent = raw.optJSONObject("session")?.nullableString("agent")
     val models = conversationModels(catalog, agent, state.isAssistant)
@@ -205,6 +263,13 @@ fun ModelControls(session: Session, state: UiState, model: DuduViewModel, dismis
     val content: @Composable () -> Unit = {
         ComposerSheetHeader(if (effortsOnly) w("推理等级") else w("模型"), back, enabled = !actions.busy)
         Form {
+            if (effortsOnly) session.codexSpeed()?.let { speed ->
+                SpeedPicker(speed, enabled = !actions.busy) { tier ->
+                    actions.run {
+                        model.request("session.codexSpeed", json("id" to session.id, "modelId" to selected, "tier" to tier))
+                    }
+                }
+            }
             if (!effortsOnly) {
             models.groupBy { it.optString("sourceName") }.forEach { (providerName, entries) ->
                 if (models.groupBy { it.optString("sourceName") }.size > 1) Section(providerName)
@@ -402,4 +467,21 @@ fun QuickCard(card: JSONObject, state: UiState, model: DuduViewModel, actions: A
     }
     }
 }
+
+/**
+ * The mark before the line that says a Relay connection takes no picture, video or file: an amber circle with the forbidden slash, because it is a limit and not an error (owner, 2026-12-10: the fifth of the drawn proposals,
+ * `.local/designs/relay-add-hint-2026-12-10/`). Drawn in code, as the toast draws its own badges, and as the iPhone's `RelayLimitBadge`: 15 dp, the slash from the top left to the bottom right.
+ */
+@Composable
+private fun RelayLimitBadge() {
+    Canvas(Modifier.size(15.dp)) {
+        drawCircle(chatWarningColor)
+        val reach = size.minDimension * 0.2f
+        drawLine(Color.White, Offset(center.x - reach, center.y - reach), Offset(center.x + reach, center.y + reach),
+            strokeWidth = size.minDimension * 0.109f, cap = StrokeCap.Round)
+    }
+}
+
+/** The iPhone's `DuduStyle.chatWarning`. */
+private val chatWarningColor = Color(0xFFF59E0B)
 

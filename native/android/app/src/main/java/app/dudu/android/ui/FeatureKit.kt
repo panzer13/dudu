@@ -572,17 +572,20 @@ fun FeatureScreen(route: Route, state: UiState, model: DuduViewModel, openDrawer
     }
 }
 
-fun DuduViewModel.navigateItem(item: JSONObject) {
+fun DuduViewModel.navigateItem(item: JSONObject, onOpen: () -> Unit = {}) {
     val open = item.optJSONObject("open") ?: return
     val title = item.optString("title")
+    val route = navigationRoute(item, state.value.session?.id)
+    if (route?.name == "web" && state.value.textOnly)
+        return toast("Relay 模式下无法打开此页面", ToastKind.Error, millis = 5_000, showsClose = false)
+    onOpen()
     when (open.optString("native")) {
         "assistant" -> state.value.home?.rows?.find { it.id == "assistant" }?.let(::open)
             ?: openSession(null, title, assistant = true)
         "board" -> selectHomeTab(HomeTab.Board)
         else -> {
-            // An entry the phone has no page for, or a conversation's page with no conversation open, says so, as the iPhone's drawer does.
-            val route = navigationRoute(item, state.value.session?.id)
-                ?: return toast(word("手机端暂不支持「{0}」"), ToastKind.Information, args = listOf(title)).also { DuduLog.record("navigation.unsupported") }
+            if (route == null)
+                return toast(word("手机端暂不支持「{0}」"), ToastKind.Information, args = listOf(title)).also { DuduLog.record("navigation.unsupported") }
             if (route.name == "web" && embeddedPageNeedsSession(route.params.optString("page")) && state.value.session == null)
                 return toast(word("先打开一个会话"), ToastKind.Information)
             DuduLog.record("navigation.open", state = route.name)

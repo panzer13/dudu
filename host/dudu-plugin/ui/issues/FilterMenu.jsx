@@ -77,7 +77,22 @@ export function FilterMenu({ open, anchor, onOpenChange, filter, counts, facets,
   buttonAnchor.current = anchor?.element ?? null;
   const fieldMenu = useRef(null);
   const menu = useRef(null);
+  const optionsMenu = useRef(null);
   const optionsInput = useRef(null);
+  const tabbing = useRef(false);
+  const rememberTab = (event) => {
+    if (event.key !== 'Tab') return;
+    tabbing.current = true;
+    requestAnimationFrame(() => { tabbing.current = false; });
+  };
+  const keepFilterFocus = (event) => {
+    const { target, relatedTarget } = event.detail.originalEvent;
+    // A conversation that finishes loading may autofocus its native editor while the filters are in use.
+    if (tabbing.current || !target?.closest?.('.dudu-host-conversation [contenteditable="true"]')
+      || !(menu.current?.contains(relatedTarget) || optionsMenu.current?.contains(relatedTarget))) return;
+    event.preventDefault();
+    relatedTarget.focus({ preventScroll: true });
+  };
   return (
     <Popover open={open} onOpenChange={onOpenChange}>
       <PopoverAnchor virtualRef={buttonAnchor} />
@@ -86,6 +101,8 @@ export function FilterMenu({ open, anchor, onOpenChange, filter, counts, facets,
         align={anchor?.align ?? 'end'} className="w-[232px]" aria-label={T.addFilter}
         onOpenAutoFocus={(event) => { event.preventDefault(); fieldMenu.current?.focus(); }}
         onCloseAutoFocus={(event) => { event.preventDefault(); anchor?.element?.focus(); }}
+        onKeyDownCapture={rememberTab}
+        onFocusOutside={keepFilterFocus}
       >
         <Command ref={fieldMenu} tabIndex={-1} className="outline-hidden" shouldFilter={false} value={hot} onValueChange={setHot}
           onKeyDown={(event) => { if (event.key === 'ArrowRight') { event.preventDefault(); optionsInput.current?.focus(); } }}>
@@ -116,6 +133,7 @@ export function FilterMenu({ open, anchor, onOpenChange, filter, counts, facets,
           <Popover open onOpenChange={(next) => { if (!next) onOpenChange(false); }}>
             <PopoverAnchor virtualRef={optionsAnchor} />
             <PopoverContent
+              ref={optionsMenu}
               side="left" align="start" alignOffset={-8} sideOffset={8} className="w-[232px]" aria-label={row.name}
               onOpenAutoFocus={(event) => event.preventDefault()}
               onFocusOutside={(event) => event.preventDefault()}

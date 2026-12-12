@@ -547,3 +547,36 @@ test('a changed access mode that the process cannot take starts a new process th
   assert.equal(natives[0].disposed, 1, 'the old process is closed');
   assert.deepEqual(launched.map((options) => options.permissionMode), ['default', 'bypassPermissions'], 'and the turn goes to a new one with the new access (the provider gives it the native id to resume)');
 });
+
+test('changing Codex speed reopens the same thread, including returning to Standard', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const launched: any[] = [];
+  const runtime = { session: async (_installation: unknown, options: any) => {
+    const native = nativeSession();
+    Object.assign(native.session, { configure: async () => ({ kind: 'accepted' }) });
+    launched.push({ native, options });
+    return native.session;
+  } };
+  let previous;
+  for (const tier of ['priority', 'ultrafast', 'default']) {
+    if (previous && tier === 'ultrafast') {
+      const original = previous.resident;
+      const busyResident = { alive: true, working: true, session: original.session, options: original.options,
+        resumeTurn() {}, finishTurn() {}, close() { assert.fail('background work was interrupted'); } };
+      await assert.rejects(startOarRun({ runtime, sessionOptions: { resume: previous.nativeSessionId, serviceTier: tier },
+        previous: { resident: busyResident }, name: 'ChatGPT' }), { code: 'HARNESS_BUSY' });
+      assert.equal(launched.length, 1);
+    }
+    const sessionOptions = { ...(previous && { resume: previous.nativeSessionId }), ...(tier && { serviceTier: tier }) };
+    const handle = await startOarRun({ runtime, installation: { kind: 'available', via: 'bundled' },
+      sessionOptions, previous, prompt: 'Go.', name: 'ChatGPT', normalizer: new CodexNormalizer({ name: 'ChatGPT', login: '' }) });
+    const seen = observe(handle);
+    launched.at(-1).native.emit([say('Done.'), end]);
+    await seen.done;
+    await handle.close({ preserveBackground: tier !== 'default' });
+    previous = handle;
+  }
+  assert.deepEqual(launched.map(({ options }) => [options.resume, options.serviceTier]), [
+    [undefined, 'priority'], [previous.nativeSessionId, 'ultrafast'], [previous.nativeSessionId, 'default'],
+  ]);
+});

@@ -279,7 +279,14 @@ private struct MessageImage: View {
     @Environment(\.conversationAccess) private var access
 
     var body: some View {
-        if let url, let access, sequence != nil || waitsForSourceSequence {
+        if let url, url.scheme == "dudu-video", url.pathComponents.count == 3, let sequence, let access {
+            let source = url.pathComponents[1]
+            ConversationVideoThumbnail(
+                attachment: TranscriptAttachment(kind: "video", name: url.lastPathComponent, id: "markdown:\(sequence):\(source)", seq: sequence),
+                target: access.target, canLoadAttachment: access.connected, markdownSource: source
+            )
+            .id(access.target)
+        } else if let url, let access, sequence != nil || waitsForSourceSequence {
             ConversationImageThumbnail(
                 attachment: TranscriptAttachment(kind: "markdown", name: L10n.text("图片"), id: url.absoluteString, seq: sequence),
                 target: access.target, canLoadAttachment: access.connected,

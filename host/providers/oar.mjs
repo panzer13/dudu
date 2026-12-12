@@ -2,10 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { AsyncQueue, abortReason, deferred } from './async.mjs';
+import { AsyncQueue, abortReason, deferred, withAbort } from './async.mjs';
 import { assertDirectory, harnessError, manualCompactionError } from './harness-bridge.mjs';
 import { inclusiveUsage, usageDelta } from './usage.mjs';
 import { OarResident } from './oar-resident.mjs';
+import { withInlineContext } from './handoff/context-handoff-delivery.mjs';
 
 // Claude Code and Codex are driven by OAR (@botiverse/oar). OAR starts the installed CLI, speaks its protocol, resumes
 // sessions and lists models. What lives here is DSH's side of it: reading OAR's record stream as the steps the bridge
@@ -26,7 +27,7 @@ const FIRST_WAIT_MS = 3_000;
 // DSH's client keeps the first model catalog it gets until it hears `llm/models-updated` (or reconnects), so a list that is read after the
 // answer it was given (the stand-in served to a first ask that ran out of patience, a new model) has to be announced (owner, 2026-11-24:
 // Antigravity's menu stayed on "Default": agy 1.5.16 takes 11 s to list its models). Two lists are the same when their menus would be.
-const modelsSignature = (models) => JSON.stringify(models.map((model) => [model.id, model.displayName, model.default === true, model.effortLevels ?? null, model.defaultEffort ?? null, model.resolvedId ?? null]));
+const modelsSignature = (models) => JSON.stringify(models.map((model) => [model.id, model.displayName, model.default === true, model.effortLevels ?? null, model.defaultEffort ?? null, model.resolvedId ?? null, model.serviceTiers ?? null]));
 // A tool result is kept in DSH's log with the conversation: past this many characters it is cut.
 const MAX_OUTPUT = 256 * 1024;
 // DSH durably stores the live stream. OAR only needs a bounded raw-payload tail
@@ -147,6 +148,11 @@ export class OarNormalizer {
     // Some runtimes put usage after turn_ended in the same frame. Read it before the terminal boundary.
     for (const event of record.body?.events ?? []) {
       if (event.kind !== 'usage') continue;
+      const context = event.usage?.context;
+      if (Number.isSafeInteger(context?.contextWindow) && context.contextWindow > 0
+          && Number.isFinite(context.tokens) && context.tokens >= 0) {
+        events.push({ type: 'context-usage', contextWindow: context.contextWindow, usedTokens: context.tokens });
+      }
       const usage = inclusiveUsage(event.usage?.total ?? event.usage?.tokens);
       if (!usage) continue;
       const delta = usageDelta(usage, this.#usage);
@@ -338,10 +344,14 @@ export async function compactOarSession({ runtime, installation, sessionOptions,
 }
 
 /** One DSH turn on an OAR session. The conversation's native process is kept between turns (`OarResident`) and taken up again by the next. */
-export async function startOarRun({ runtime, installation, sessionOptions, prompt, images, normalizer, name, signal, queuesSteer = false, steering = true, followUpMs = FOLLOW_UP_MS, onRecord, observeSubagents, observedSubagents = [], onInput, onTasks, previous, spawnRetryWait }) {
+export async function startOarRun({ runtime, installation, sessionOptions, prompt, images, history, normalizer, name, signal, queuesSteer = false, steering = true, followUpMs = FOLLOW_UP_MS, onRecord, observeSubagents, observedSubagents = [], onInput, onTasks, previous, spawnRetryWait }) {
   if (signal?.aborted) throw signal.reason ?? harnessError('The request was aborted.', 'ABORTED');
   let session;
   let resident = previous?.resident;
+  // An acknowledged stop can still end the native process. Keep the new input
+  // on the DSH side until the old turn or process has actually finished.
+  const pendingStop = resident?.alive ? resident.session.waitForStop?.() : undefined;
+  if (pendingStop) await (signal ? withAbort(pendingStop, signal) : pendingStop);
   if (resident && !resident.alive) resident = undefined;
   let reused = Boolean(resident);
   try {
@@ -362,7 +372,9 @@ export async function startOarRun({ runtime, installation, sessionOptions, promp
       } else if (JSON.stringify(settings(resident.options)) !== JSON.stringify(settings(sessionOptions))) {
         // OAR's Claude throws ("busy") rather than answers for what only a new process can take (its folder, permission mode, tool exclusions): that is a
         // refusal as well. Since processes are kept between turns (2026-11-23) a changed access mode always comes this way; before, it failed the turn.
-        const configured = session.configure
+        // Codex thread/settings/update only applies model and effort. A changed tier needs thread/resume.
+        const tierChanged = resident.options.serviceTier !== sessionOptions.serviceTier;
+        const configured = !tierChanged && session.configure
           ? await session.configure(sessionOptions).catch((error) => ({ kind: 'rejected', reason: error instanceof Error ? error.message : String(error) }))
           : { kind: 'unsupported' };
         if (configured.kind === 'rejected' || configured.kind === 'unsupported') {
@@ -384,6 +396,7 @@ export async function startOarRun({ runtime, installation, sessionOptions, promp
   catch (error) {
     resident?.finishTurn();
     if (signal?.aborted) throw abortReason(signal);
+    if (error?.code === 'HARNESS_BUSY') throw error;
     if (error?.code === 'OAR_PROCESS_RECOVERY') throw harnessError('busy', 'HARNESS_BUSY');
     throw harnessError(`Could not start ${name}: ${error instanceof Error ? error.message : String(error)}`, 'HARNESS_UNAVAILABLE');
   }
@@ -557,7 +570,14 @@ export async function startOarRun({ runtime, installation, sessionOptions, promp
       : delivered.result;
   }
   let outcome;
+  // A context handoff (host/providers/handoff/): written into the native history when the session takes it (Codex's
+  // thread/inject_items, as T3 Code does), otherwise put ahead of the prompt.
+  let historyDelivery;
   try {
+    if (history) {
+      if (typeof session.injectHistory === 'function' && await session.injectHistory(history.items)) historyDelivery = 'injected';
+      else { prompt = withInlineContext(history.inline, prompt); historyDelivery = 'inline'; }
+    }
     // The prompt can wait behind a turn of the harness's own: a process kept for background work may have opened one, and a process resumed after
     // the last one was cut meets what that one left running (Claude answers the notice of a command that "didn't finish" at once, as a turn with
     // no model call, and only then takes the prompt up). Such a turn's end is not this turn's end: it is held until the harness shows it took the prompt up.
@@ -588,6 +608,7 @@ export async function startOarRun({ runtime, installation, sessionOptions, promp
     get backgroundActive() { return resident.working; },
     get alive() { return resident.alive; },
     nativeSessionId: session.id,
+    historyDelivery,
     events: drain(events),
     yieldForInput,
     // A DSH turn held for native background work can have an idle root. OAR owns the prompt/steer race there.
@@ -722,7 +743,7 @@ export function createOarProvider({ id, name, runtime, runtimeFor, installation:
         loaded ??= { until: 0, models: fallbackModels, read: false };
         return give(loaded.models);
       };
-      const optionsFor = async ({ resume, cwd, model, effort, permission, signal, retained }) => {
+      const optionsFor = async ({ resume, cwd, model, effort, serviceTier, permission, signal, retained }) => {
         if (signal?.aborted) throw abortReason(signal);
         await assertDirectory(cwd);
         if (!retained) await before?.({ resume });
@@ -732,6 +753,7 @@ export function createOarProvider({ id, name, runtime, runtimeFor, installation:
           retainedBytes: RETAINED_BYTES,
           ...(model && model !== 'default' ? { model } : {}),
           ...(effort ? { effort } : {}),
+          ...(id === 'codex' && serviceTier ? { serviceTier } : {}),
           ...(resume ? { resume } : {}),
           ...specific,
           env: environmentOf(specific.env),
@@ -739,6 +761,8 @@ export function createOarProvider({ id, name, runtime, runtimeFor, installation:
       };
       return {
         id, name, route: id, tools,
+        // Codex takes a handoff's history as its own items (OAR patch codex-history); the others get it ahead of the prompt.
+        injectsHistory: id === 'codex',
         normalizer: () => normalizer({ name, login }),
         childUsage,
         configuration: typeof active.configuration === 'function'
@@ -757,6 +781,11 @@ export function createOarProvider({ id, name, runtime, runtimeFor, installation:
         warmModels() { load().catch(() => {}); },
         /** How much of the account's plan is left, for the provider that can say (`quota({ command, environment, version, signal })`; see `providers/quota/`). */
         ...(typeof quota === 'function' ? { quota } : {}),
+        serviceTiers(model) { return loaded?.models.find(item => item.id === model)?.serviceTiers ?? []; },
+        serviceTierCatalog() {
+          return Object.fromEntries((loaded?.models ?? []).flatMap(({ id, serviceTiers }) =>
+            serviceTiers?.length ? [[id, serviceTiers]] : []));
+        },
         async listModels() {
           const models = await load({ toDsh: true });
           // The harness's own default comes first: a provider's first model is what the provider chip selects.
@@ -768,6 +797,9 @@ export function createOarProvider({ id, name, runtime, runtimeFor, installation:
           const levels = Array.isArray(model?.effortLevels) ? model.effortLevels : [];
           return {
             id: modelId, name: model ? modelName(model) : modelId,
+            // The model's real capacity, for a dudu-rendered reading only: never forwarded as DSH's own
+            // adapter-declared contextWindow (host/providers/harness-bridge.mjs keeps that at its sentinel).
+            ...(Number.isInteger(model?.contextWindow) && model.contextWindow > 0 ? { contextWindow: model.contextWindow } : {}),
             ...(levels.length ? {
               reasoning: {
                 efforts: levels.map((level) => ({ id: level, name: titleCase(level) })),
@@ -776,7 +808,7 @@ export function createOarProvider({ id, name, runtime, runtimeFor, installation:
             } : {}),
           };
         },
-        async start({ prompt, images, signal, onRecord, observeSubagents, observedSubagents, onInput, onTasks, previous, hostTools, ...options }) {
+        async start({ prompt, images, history, signal, onRecord, observeSubagents, observedSubagents, onInput, onTasks, previous, hostTools, ...options }) {
           const sessionOptions = await optionsFor({ ...options, signal, retained: previous?.alive });
           // Tools the host serves to this session over MCP, and tools of the harness's own it takes away (providers/cron-tools.mjs). OAR does not remember them: every start gives them again.
           if (hostTools?.mcpServers?.length) sessionOptions.mcpServers = [...(sessionOptions.mcpServers ?? []), ...hostTools.mcpServers];
@@ -788,7 +820,7 @@ export function createOarProvider({ id, name, runtime, runtimeFor, installation:
           if ((onTasks || observeSubagents) && backgroundTasks) sessionOptions.backgroundTasks = true;
           if (id === 'codex' && observedSubagents?.length) sessionOptions.observedSubagents = observedSubagents;
           return startOarRun({
-            runtime: active, installation, sessionOptions, prompt, images, normalizer: normalizer({ name, login }),
+            runtime: active, installation, sessionOptions, prompt, images, history, normalizer: normalizer({ name, login }),
             name, signal, queuesSteer, steering, onRecord, observeSubagents, observedSubagents, onInput, onTasks, previous,
           });
         },

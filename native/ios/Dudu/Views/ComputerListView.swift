@@ -76,17 +76,18 @@ struct ComputerListView: View {
                     .foregroundStyle(DuduStyle.ink)
             }
             ToolbarItem(placement: .topBarTrailing) {
+                // Drawn as the ✕ beside it is (`SheetCloseButton`): a 22pt glyph in a 20pt box on the system's small circle. A 44pt box made the
+                // toolbar's own padding a capsule around it, an oval (owner, 2026-12-09: 「这个加号为什么不是圆形，是椭圆」).
                 Button {
                     isPairingPresented = true
                     DuduLog.record("pairing.add.open")
                 } label: {
-                    DuduIcon(.plus, size: 22)
-                        .foregroundStyle(DuduStyle.ink)
-                        .frame(width: DuduLayout.toolbarButtonSize, height: DuduLayout.toolbarButtonSize)
-                        .contentShape(Circle())
+                    DuduBarGlyph(.plus).frame(width: 20, height: 20)
                 }
-                .accessibilityLabel(L10n.text("添加电脑"))
+                .controlSize(.small)
+                .labelStyle(.iconOnly)
                 .buttonBorderShape(.circle)
+                .accessibilityLabel(L10n.text("添加电脑"))
                 .accessibilityIdentifier("computers.add")
             }
             if onClose != nil {

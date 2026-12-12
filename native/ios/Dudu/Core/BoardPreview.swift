@@ -26,9 +26,27 @@ enum BoardMessagePreview {
 actor BoardPreviewPreparation {
     private var cached: [String: String] = [:]
 
-    func prepare(_ rows: [BoardConversation]) -> [BoardConversation] {
-        rows.map { row in
+    func apply(_ patches: [BoardRowPatch], to held: [BoardConversation]) throws -> [BoardConversation] {
+        guard !patches.isEmpty else { throw DuduFailure.protocolError }
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        var rows = held
+        for patch in patches {
+            rows = try patch.apply(to: rows, id: { $0.id }) { previous, fields in
+                let base = try previous.map { try decoder.decode(JSONValue.self, from: encoder.encode($0)) }
+                let value = BoardRowPatch.merge(fields, into: base)
+                return try decoder.decode(BoardConversation.self, from: encoder.encode(value))
+            }
+        }
+        return rows
+    }
+
+    func prepare(_ rows: [BoardConversation], pins: [String]? = nil, sortByRecency: Bool = false) -> [BoardConversation] {
+        let pinned = pins.map(Set.init)
+        let prepared = rows.map { row in
             var row = row
+            row.projectMessages()
+            if let pinned { row.pinned = pinned.contains(row.id) }
             let raw = row.preview
             if let value = cached[raw] {
                 row.preview = value
@@ -39,6 +57,14 @@ actor BoardPreviewPreparation {
                 row.preview = value
             }
             return row
+        }
+        guard sortByRecency else { return prepared }
+        func time(_ row: BoardConversation) -> Double {
+            row.receivedAt > 0 ? row.receivedAt : row.issue?.createdAt ?? 0
+        }
+        return prepared.sorted { left, right in
+            let lhs = time(left), rhs = time(right)
+            return lhs != rhs ? lhs > rhs : left.id < right.id
         }
     }
 }

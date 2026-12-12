@@ -28,18 +28,30 @@ export function createNativeQuestions({ events, attachWait }) {
     let claimed;
     let upstreamError;
     let claimError;
-    let answered = false;
+    let settled = false;
     const mobile = new Promise((accept, refuse) => { resolve = accept; reject = refuse; });
     const onAbort = () => reject(signal.reason ?? new ConversationError('STALE_APPROVAL'));
+    const canSettle = () => {
+      if (signal.aborted) return false;
+      if (claimError) throw new ConversationError('UPSTREAM_UNAVAILABLE');
+      if (settled || !isWatched(sessionId)) throw new ConversationError('STALE_APPROVAL');
+      return true;
+    };
     const row = {
       sessionId, callId, questions: request.questions,
       answer(answers) {
-        if (signal.aborted) return false;
-        if (claimError) throw new ConversationError('UPSTREAM_UNAVAILABLE');
-        if (answered || !isWatched(sessionId)) throw new ConversationError('STALE_APPROVAL');
+        if (!canSettle()) return false;
         const validated = validateAnswers({ callId, questions: request.questions }, answers);
-        answered = true;
+        settled = true;
         resolve(validated);
+        return true;
+      },
+      dismiss() {
+        if (!canSettle()) return false;
+        settled = true;
+        reject(Object.assign(new Error('the user cancelled ask_user_question'), {
+          name: 'UserQuestionError', code: 'ASK_CANCELLED',
+        }));
         return true;
       },
       reconcile() {
@@ -116,6 +128,9 @@ export function createNativeQuestions({ events, attachWait }) {
       const row = pending.get(keyOf(sessionId, callId));
       if (!row) return false;
       return row.answer(answers);
+    },
+    dismiss(sessionId, callId) {
+      return pending.get(keyOf(sessionId, callId))?.dismiss() ?? false;
     },
     /** Blocking host tools have no timed-question projection. Merge their live
      * requests with the host's durable continued questions, once per call ID. */

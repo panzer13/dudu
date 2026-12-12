@@ -1,5 +1,6 @@
 import { Buffer } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
+import { answerVersion, versionedAnswer } from './native-answer-version.mjs';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DUDU_ICONS } from './native-navigation-icons.mjs';
@@ -280,6 +281,16 @@ const DUDU_SETTINGS = Object.freeze([
   Object.freeze({ id: 'dudu.dsh', title: '其他设置', order: -1000 + DUDU_SECTIONS.length, group: 'dudu', icon: DUDU_ICONS.dsh, open: { native: 'dsh-settings' }, source: 'dudu' }),
 ]);
 
+// ---- Version -------------------------------------------------------------------------------------
+
+/**
+ * The version of what `get()` answers, and what a phone that declared `navigation.version` is answered (host/native-answer-version.mjs). It is made from the answer itself, not from `updatedAt`:
+ * that does not move when a plugin update adds an entry of 嘟嘟's own, or when the language changes, and the phone must then be sent the new list. The list is 20 to 30 KB on a computer with a few
+ * plugins, mostly the icons of the entries, and a phone asks for it each time it connects and each time it opens the sidebar or the settings.
+ */
+export const navigationVersion = answerVersion;
+export const versionedNavigation = versionedAnswer;
+
 // ---- Store ---------------------------------------------------------------------------------------
 
 export async function createNavigationStore({ folder, now = Date.now } = {}) {
@@ -314,21 +325,23 @@ export async function createNavigationStore({ folder, now = Date.now } = {}) {
   };
 
   return {
-    /** What the phone receives: what DSH reported, with what 嘟嘟 adds in front. */
-    get() {
+    /** Legacy clients also receive the entries supplied by the app itself in newer builds. */
+    get({ includeDudu = true } = {}) {
       const owned = (entry) => ({ ...entry, title: nativeText(entry.title) });
       const registered = (entry) => {
         const { titles, ...item } = entry;
-        return { ...item, title: titles?.[nativeLocale() === 'en' ? 'en' : 'zh'] ?? item.title };
+        const title = titles?.[nativeLocale() === 'en' ? 'en' : 'zh'] ?? item.title;
+        if (includeDudu) return { ...item, title };
+        const { order: _order, source: _source, ...display } = item;
+        return { ...display, title };
       };
       return {
-        schemaVersion: NAVIGATION_SCHEMA_VERSION,
+        ...(includeDudu ? { schemaVersion: NAVIGATION_SCHEMA_VERSION } : {}),
         available: updatedAt > 0,
-        updatedAt,
-        ...current,
-        sidebar: [...DUDU_SIDEBAR.map(owned), ...current.sidebar.map(registered)],
+        ...(includeDudu ? { updatedAt } : {}),
+        sidebar: [...(includeDudu ? DUDU_SIDEBAR.map(owned) : []), ...current.sidebar.map(registered)],
         views: current.views.map(registered),
-        settings: [...DUDU_SETTINGS.map(owned), ...current.settings.map(registered)],
+        settings: [...(includeDudu ? DUDU_SETTINGS.map(owned) : []), ...current.settings.map(registered)],
       };
     },
     /** A snapshot read from DSH's registries; returns whether anything changed. */

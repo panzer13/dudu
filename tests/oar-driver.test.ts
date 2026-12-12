@@ -3,9 +3,11 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { scriptedRuntime } from '@dudu/oar-adapter/testing';
+import {
+  claudeProjectionProfile, initialClaudeProjection, scriptedRuntime, streamJsonSession, withSessionCredentials,
+} from '@dudu/oar-adapter/testing';
 import { ClaudeNormalizer, ENTRYPOINT, WRITING_TOOLS, createClaudeProvider } from '../host/providers/drivers/claude.mjs';
-import { sandboxOf } from '../host/providers/drivers/codex.mjs';
+import { CodexNormalizer, sandboxOf } from '../host/providers/drivers/codex.mjs';
 import { compactOarSession, startOarRun } from '../host/providers/oar.mjs';
 
 // ---- OAR's records, as the normalizers read them ----------------------------------------------------------------
@@ -22,6 +24,13 @@ const turnEnded = (outcome: any) => frame([{ kind: 'turn_ended', outcome }]);
 const claude = () => new ClaudeNormalizer({ name: 'Claude', login: 'Run `claude` in a terminal and sign in.' });
 const run = (normalizer: any, records: any[]) => records.flatMap((record) => normalizer.feed(record));
 const types = (events: any[]) => events.map((event) => event.type);
+
+test('a Codex context sample can arrive without a billing-token sample', () => {
+  const normalizer = new CodexNormalizer({ name: 'ChatGPT', login: '' });
+  assert.deepEqual(normalizer.feed(frame([{
+    kind: 'usage', usage: { context: { tokens: 12_345, contextWindow: 272_000 } },
+  }])), [{ type: 'context-usage', usedTokens: 12_345, contextWindow: 272_000 }]);
+});
 
 test('a Claude message is one step: reasoning and text stream in it, and the end of the message closes it', () => {
   const events = run(claude(), [thought('Let me think.'), said('Hi'), said('!'), messageStop(), turnEnded({ kind: 'completed' })]);
@@ -99,7 +108,7 @@ test('a turn through OAR streams the harness\'s words and tool calls, then ends 
   const handle = await driver.start({ prompt: 'list files', cwd, signal: new AbortController().signal });
   assert.ok(handle.nativeSessionId, 'the OAR session id is the harness\'s own session id');
   const events = await collect(handle);
-  assert.deepEqual(types(events), ['text-delta', 'tool-call', 'step-end', 'tool-result', 'text-delta', 'usage', 'step-end', 'turn-end']);
+  assert.deepEqual(types(events), ['text-delta', 'tool-call', 'step-end', 'tool-result', 'text-delta', 'context-usage', 'usage', 'step-end', 'turn-end']);
   assert.deepEqual(events[1], { type: 'tool-call', id: events[1].id, name: 'Bash', input: { command: 'ls' } });
   assert.equal(events[3].output, 'a.txt');
   assert.equal(turns[0].input, 'list files');
@@ -168,6 +177,93 @@ test('stopping interrupts the turn and it ends as interrupted', async (t) => {
   const seen = await events;
   assert.equal(seen.at(-1).error.code, 'ABORTED');
   await handle.close();
+});
+
+function claudeLineProcess() {
+  const inputs: { uuid: string; message: { content: { text: string }[] } }[] = [];
+  const exited = Promise.withResolvers<number>();
+  let receive: (line: string) => void;
+  let receiveExit: (code: number) => void;
+  let stopping = false;
+  const emit = (frame: unknown) => receive(JSON.stringify(frame));
+  const process = {
+    onLine(handler: typeof receive) { receive = handler; },
+    onExit(handler: typeof receiveExit) { receiveExit = handler; },
+    write(line: string) {
+      const frame = JSON.parse(line);
+      if (frame.type === 'user') inputs.push(frame);
+      if (frame.type === 'control_request' && frame.request.subtype === 'interrupt') {
+        queueMicrotask(() => emit({ type: 'control_response', response: { subtype: 'success', request_id: frame.request_id } }));
+      }
+    },
+    observeCancellation: async () => ({ commit() {}, complete() {} }),
+    stopping: () => stopping,
+    kill() { stopping = true; },
+    exited: exited.promise,
+  } as unknown as Parameters<typeof streamJsonSession>[0];
+  return {
+    inputs, process,
+    startInput(index: number) {
+      const input = inputs[index];
+      for (const state of ['queued', 'started']) emit({ type: 'command_lifecycle', state, command_uuid: input.uuid });
+      emit({ ...input, isReplay: true });
+    },
+    endTurn(index: number) {
+      emit({ type: 'result', subtype: 'success', is_error: false, user_message_uuid: inputs[index].uuid });
+    },
+    exit(code: number) { receiveExit(code); exited.resolve(code); },
+  };
+}
+
+test('Claude keeps the next input pending until a native stop settles or the old process exits', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const expires of [false, true]) {
+    const old = claudeLineProcess();
+    const replacement = claudeLineProcess();
+    const opened: (string | undefined)[] = [];
+    const runtime = { session: withSessionCredentials(async (_installation, options, credentials) => {
+      opened.push(options.resume);
+      const child = opened.length === 1 ? old : replacement;
+      return streamJsonSession(child.process, 'native-1', credentials, {
+        projection: claudeProjectionProfile, initial: initialClaudeProjection,
+        capabilities: { queue: { durable: false }, attribution: 'attributed', images: true },
+        steer: true, consume: () => false, open: async () => {}, exited() {}, disposing() {},
+      });
+    }) };
+    const base = { runtime, installation: BUNDLED, name: 'Claude', queuesSteer: true };
+    const previous = await startOarRun({ ...base, prompt: 'first', sessionOptions: {}, normalizer: claude() });
+    old.startInput(0);
+    await previous.interrupt();
+    assert.equal((await collect(previous)).at(-1).error.code, 'ABORTED');
+
+    t.mock.timers.tick(9_000);
+    const next = startOarRun({
+      ...base, previous, prompt: 'next', normalizer: claude(), sessionOptions: { resume: previous.nativeSessionId },
+    });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(old.inputs.length, 1, 'a stop acknowledgement does not admit new input');
+    if (expires) {
+      t.mock.timers.tick(1_000);
+      assert.equal(old.process.stopping(), true);
+    }
+    old.endTurn(0);
+    if (expires) {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.deepEqual(opened, [undefined], 'the final frame can arrive before the process exits');
+      assert.equal(old.inputs.length, 1);
+      old.exit(143);
+    }
+
+    const handle = await next;
+    assert.deepEqual(opened, expires ? [undefined, 'native-1'] : [undefined]);
+    const receiver = expires ? replacement : old;
+    assert.deepEqual(receiver.inputs.map(input => input.message.content[0].text), expires ? ['next'] : ['first', 'next']);
+    receiver.startInput(expires ? 0 : 1);
+    receiver.endTurn(expires ? 0 : 1);
+    assert.equal((await collect(handle)).at(-1).ok, true);
+    receiver.exit(0);
+    await handle.close();
+  }
 });
 
 test('input typed while the harness works is steered into the turn', async (t) => {

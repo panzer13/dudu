@@ -28,7 +28,8 @@ enum IssueQuickAction: String, CaseIterable, Identifiable, Hashable {
     }
     func isAvailable(for issue: BoardIssue) -> Bool {
         switch self {
-        case .agent, .project: return issue.agent == nil
+        // An assigned issue can be handed to another agent (or model); its project stays.
+        case .project: return issue.agent == nil
         default: return true
         }
     }
@@ -54,6 +55,11 @@ struct IssueActionsSheet: View {
     @State private var path = NavigationPath()
     @State private var activeAction: IssueQuickAction?
     @State private var assignmentProject: IssueProject?
+    /// The agent chosen on the 智能体 page, whose models and reasoning levels the next pages offer.
+    @State private var chosenAgent: SessionAgent?
+    @State private var chosenSelection: IssueModelSelection?
+    @State private var modelOptions: IssueModelOptions?
+    @State private var loadedModelTarget = ""
     @State private var selectedLabels: Set<Int> = []
     @State private var loading = true
     @State private var loadFailed = false
@@ -82,13 +88,20 @@ struct IssueActionsSheet: View {
             page(rootAction)
                 .navigationDestination(for: IssueQuickAction.self) { page($0) }
                 .navigationDestination(for: IssueCreationPicker.self) { picker in
-                    if picker == .newProject {
+                    switch picker {
+                    case .newProject:
                         IssueProjectCreatePage(board: board, store: store) { project in
                             if activeAction == .agent {
                                 assignmentProject = project
                                 path.removeLast()
                             } else { saveProject(project) }
                         }
+                    case .model:
+                        modelChoices
+                    case .modelEffort:
+                        effortChoices
+                    default:
+                        EmptyView()
                     }
                 }
                 .toolbar {
@@ -210,18 +223,91 @@ struct IssueActionsSheet: View {
         }
     }
 
+    /// The agents, with the current one ticked; each opens its models, as the new-issue sheet's model chip does.
     @ViewBuilder
     private var agentChoices: some View {
         if let project = assignmentProject, let folder = project.path, !folder.isEmpty {
             IssueChoiceList(title: L10n.text("智能体")) {
                 ForEach(store.agentChoices(keeping: issue.sessionAgent), id: \.rawValue) { agent in
-                    IssueChoiceRow(title: agent.name) { AgentLogo(agent: agent, size: 20) } action: {
-                        perform { await board.assign(issue, agent: agent, project: project, using: store) }
+                    Button {
+                        if chosenAgent != agent { chosenSelection = nil }
+                        chosenAgent = agent
+                        path.append(IssueCreationPicker.model)
+                    } label: {
+                        HStack(spacing: 12) {
+                            AgentLogo(agent: agent, size: 20).frame(width: 20, height: 20)
+                            Text(agent.name).font(.system(size: 15)).frame(maxWidth: .infinity, alignment: .leading)
+                            if agent == issue.sessionAgent { DuduIcon(.check, size: 18) }
+                            DuduIcon(.right, size: 16).foregroundStyle(DuduStyle.muted)
+                        }
+                        .foregroundStyle(DuduStyle.ink)
+                        .padding(.horizontal, 16).padding(.vertical, 12)
+                        .frame(minHeight: 48).contentShape(Rectangle())
                     }
+                    .buttonStyle(DuduRowButtonStyle())
+                    .accessibilityAddTraits(agent == issue.sessionAgent ? .isSelected : [])
                 }
             }
         } else {
             IssueProjectPicker(projects: options?.projects ?? [], selected: assignmentProject) { assignmentProject = $0 }
+        }
+    }
+
+    private var modelTarget: String { "\(chosenAgent?.rawValue ?? "")/\(assignmentProject?.path ?? "")" }
+    private var currentModels: [IssueModelChoice] { loadedModelTarget == modelTarget ? modelOptions?.models ?? [] : [] }
+    private var chosenModel: IssueModelChoice? { currentModels.first { $0.matches(chosenSelection) } }
+
+    @ViewBuilder
+    private var modelChoices: some View {
+        Group {
+            if currentModels.isEmpty {
+                IssueChoiceList(title: L10n.text("模型")) { DuduLoadingRing().padding(24) }
+            } else {
+                IssueCreationModelPicker(models: currentModels, selection: $chosenSelection,
+                                         chooseEffort: { path.append(IssueCreationPicker.modelEffort) },
+                                         finish: { assignChosen() })
+            }
+        }
+        .task(id: "\(modelTarget)/\(store.connectionRevision)/\(store.status)") { await loadModels() }
+    }
+
+    private var effortChoices: some View {
+        IssueChoiceList(title: chosenModel?.name ?? L10n.text("推理等级")) {
+            ForEach(chosenModel?.efforts ?? []) { effort in
+                IssueChoiceRow(title: effort.name, selected: chosenSelection?.reasoningEffort == effort.id) {
+                    EmptyView()
+                } action: {
+                    chosenSelection?.reasoningEffort = effort.id
+                    assignChosen()
+                }
+            }
+        }
+    }
+
+    private func assignChosen() {
+        guard let agent = chosenAgent, let project = assignmentProject, let selection = chosenSelection else { return }
+        perform { await board.assign(issue, agent: agent, project: project, selection: selection, using: store) }
+    }
+
+    private func loadModels() async {
+        guard let agent = chosenAgent, let project = assignmentProject, project.path?.isEmpty == false,
+              computerID == store.activeComputer?.id, store.status == .connected else { return }
+        let target = modelTarget
+        if loadedModelTarget != target { modelOptions = nil }
+        do {
+            let fresh = try await ReadRecovery.read(
+                while: { computerID == store.activeComputer?.id && modelTarget == target && store.status == .connected },
+                operation: {
+                    guard let value = await board.creationModels(agent: agent, project: project, using: store),
+                          value.outcome == "success", !value.models.isEmpty else { throw URLError(.badServerResponse) }
+                    return value
+                }
+            )
+            modelOptions = fresh
+            loadedModelTarget = target
+            if !fresh.models.contains(where: { $0.matches(chosenSelection) }) { chosenSelection = fresh.selection }
+        } catch {
+            if !Task.isCancelled { DuduLog.networkFailure("issue.models.fail", error: error) }
         }
     }
 

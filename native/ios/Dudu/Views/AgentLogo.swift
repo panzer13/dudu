@@ -6,7 +6,7 @@ struct AgentLogo: View {
     var size: CGFloat = 18
 
     /// What a mark of one colour is drawn in: Claude's orange, DeepSeek's blue, and ink for every other (the ChatGPT knot, Grok, OpenCode and the like).
-    private var tint: Color {
+    var tint: Color {
         switch agent.rawValue {
         case "claude": return Color(red: 217.0 / 255, green: 119.0 / 255, blue: 87.0 / 255)
         case "deepseek": return Color(red: 77.0 / 255, green: 107.0 / 255, blue: 254.0 / 255)

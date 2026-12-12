@@ -26,6 +26,16 @@ struct TranscriptCompaction: Codable, Equatable, Sendable {
     var summary: String?
 }
 
+/// An agent switch the message carried (`conversation.handoff`): the two agents, as the plugin names them (their ids are the logos' keys).
+struct TranscriptHandoff: Codable, Equatable, Sendable {
+    struct Side: Codable, Equatable, Sendable {
+        var agent: String
+        var name: String
+    }
+    var from: Side
+    var to: Side
+}
+
 struct TranscriptEntry: Codable, Identifiable, Equatable, Sendable {
     var type: String
     var id: String
@@ -33,6 +43,9 @@ struct TranscriptEntry: Codable, Identifiable, Equatable, Sendable {
     var time: Double?
     var text: String?
     var reasoning: String?
+    var reasoningMore: Bool? = nil
+    var reasoningSeq: Double? = nil
+    var reasoningLiveId: String? = nil
     var turn: Int?
     var step: Int?
     var calls: [TranscriptCall]?
@@ -47,10 +60,14 @@ struct TranscriptEntry: Codable, Identifiable, Equatable, Sendable {
     var items: Int?
     var tokens: Int?
     var requestId: String? = nil
+    var videoMarkdown: String? = nil
+    /// On a user message: the agent switch it carried, drawn above it.
+    var handoff: TranscriptHandoff? = nil
     /// The rows of a card of 嘟嘟's chat, on the entry of the command that made it (`QuickCard`).
     var card: QuickCardSlot? = nil
     /// A line of the group chat (the owner's @ message to an issue, its answer, the result of a scheduled task), on the entry of the command that made it (`GroupLine`).
     var group: GroupLineSlot? = nil
+    var fromBoard: Bool? = nil
 }
 
 struct TranscriptTurn: Codable, Equatable, Sendable {
@@ -71,9 +88,19 @@ struct TranscriptLive: Codable, Equatable, Sendable {
     var id: String
     var text: String?
     var reasoning: String?
+    var reasoningMore: Bool? = nil
+    var reasoningLiveId: String? = nil
     var calls: [TranscriptCall]?
     /// The host says the text is written to its end, though it has not recorded the message yet (it does so late while agents run in the background). Absent from an older host.
     var complete: Bool?
+    var textAppend: String? = nil
+    var reasoningAppend: String? = nil
+    var callsDelta: TranscriptCallDelta? = nil
+}
+
+struct TranscriptCallDelta: Codable, Equatable, Sendable {
+    var upsert: [TranscriptCall]
+    var removed: [String]
 }
 
 struct Transcript: Codable, Equatable, Sendable {
@@ -88,6 +115,30 @@ struct Transcript: Codable, Equatable, Sendable {
     var pendingInputs: [QueuedMessage]? = nil
     /// The lines of 嘟嘟's thread that the owner hid, by the sequence number of their event (only in the answer for that conversation): the interface does not show them.
     var hidden: [Double]? = nil
+    var synchronized: Bool? = nil
+    var incremental: Bool? = nil
+    var removed: [String]? = nil
+}
+
+extension Transcript {
+    /// Board messages are visible immediately, but do not extend the contiguous history cursor.
+    static func includingBoardMessages(_ messages: [TranscriptEntry], in history: Self?) -> Self? {
+        guard !messages.isEmpty else { return history }
+        var result = history ?? Self(entries: [], turns: [], live: nil)
+        let ids = Set(result.entries.map(\.id))
+        let hidden = Set(result.hidden ?? [])
+        let missing = messages.filter { entry in
+            !ids.contains(entry.id) && (entry.seq.map { !hidden.contains($0) } ?? true)
+        }
+        guard !missing.isEmpty else { return history }
+        result.entries.append(contentsOf: missing.map { entry in
+            var local = entry
+            local.fromBoard = true
+            return local
+        })
+        result.entries.sort { ($0.seq ?? -1) < ($1.seq ?? -1) }
+        return result
+    }
 }
 
 struct TranscriptToolReference: Codable, Equatable, Sendable {
@@ -294,6 +345,9 @@ struct ProcessGroup: Identifiable, Equatable, Sendable {
 struct ProcessThought: Identifiable, Equatable, Sendable {
     var id: String
     var text: String
+    var seq: Double? = nil
+    var liveId: String? = nil
+    var hasMore = false
 
     /// The collapsed row shows the first non-empty line without markdown emphasis markers.
     var summary: String {
@@ -347,6 +401,7 @@ struct TurnRow: Identifiable, Equatable, Sendable {
     var live: LiveStatus?
     var answerSeq: Double? = nil
     var messageSequences: [String: Double] = [:]
+    var videoMarkdown: [String: String] = [:]
     var files: [DeliveredFile] = []
     var changesSeq: Double? = nil
     var changesSummary: ConversationChangeSummary? = nil
@@ -387,6 +442,8 @@ struct UserRow: Identifiable, Equatable, Sendable {
     var seq: Double? = nil
     var isPending = false
     var requestId: String? = nil
+    /// The agent switch this message carried: a strip above it (`HandoffStrip`).
+    var handoff: TranscriptHandoff? = nil
 
     var presentationID: String { requestId.map { "submission:\($0)" } ?? id }
 }
@@ -476,7 +533,8 @@ enum TranscriptBuilder {
             case "user":
                 rows.append(.user(UserRow(
                     id: entry.id, text: entry.text ?? "",
-                    attachments: entry.attachments ?? [], time: entry.time, seq: entry.seq, requestId: entry.requestId
+                    attachments: entry.attachments ?? [], time: entry.time, seq: entry.seq, requestId: entry.requestId,
+                    handoff: entry.handoff
                 )))
             case "assistant", "turn-marker":
                 let turn = entry.turn ?? -1
@@ -549,6 +607,8 @@ enum TranscriptBuilder {
             row.performanceSeq = row.isLastFragment ? info?.lastSeq : nil
             row.messageSequences = Dictionary(steps.compactMap { entry in entry.seq.map { (entry.id, $0) } },
                                               uniquingKeysWith: { _, latest in latest })
+            row.videoMarkdown = Dictionary(steps.compactMap { entry in entry.videoMarkdown.map { (entry.id, $0) } },
+                                          uniquingKeysWith: { _, latest in latest })
             let usage = steps.compactMap(\.usage).reduce(0, +)
             row.usage = usage > 0 ? usage : nil
             if isRunningTurn {
@@ -671,9 +731,11 @@ enum TranscriptBuilder {
             thoughts = []
             order = []
         }
-        func absorb(id: String, reasoning: String?, text: String?, stepCalls: [TranscriptCall]?) {
+        func absorb(id: String, reasoning: String?, text: String?, stepCalls: [TranscriptCall]?,
+                    seq: Double? = nil, reasoningLiveId: String? = nil, reasoningMore: Bool? = nil) {
             if let reasoning, !reasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                thoughts.append(ProcessThought(id: id, text: reasoning))
+                thoughts.append(ProcessThought(id: id, text: reasoning, seq: seq, liveId: reasoningLiveId,
+                                               hasMore: reasoningMore == true))
                 order.append(.thought(id))
             }
             if let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -687,10 +749,12 @@ enum TranscriptBuilder {
         }
 
         for step in steps {
-            absorb(id: step.id, reasoning: step.reasoning, text: step.text, stepCalls: step.calls)
+            absorb(id: step.id, reasoning: step.reasoning, text: step.text, stepCalls: step.calls,
+                   seq: step.reasoningSeq ?? step.seq, reasoningMore: step.reasoningMore)
         }
         if let live {
-            absorb(id: live.id, reasoning: live.reasoning, text: live.text, stepCalls: live.calls)
+            absorb(id: live.id, reasoning: live.reasoning, text: live.text, stepCalls: live.calls,
+                   reasoningLiveId: live.reasoningLiveId, reasoningMore: live.reasoningMore)
         }
         flush(running: isRunningTurn)
         return segments

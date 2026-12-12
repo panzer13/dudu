@@ -159,13 +159,15 @@ struct SettingsView: View {
 
     private var dshSettingsRoot: some View {
         ZStack {
-            // Load DSH's section registry behind its list, retaining the same authenticated page session.
-            EmbeddedPageView(
-                store: store, page: .settings, session: embeddedSession,
-                retryToken: embeddedRetryToken, isVisible: false, isInteractive: false
-            )
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
+            if !store.isTextOnly {
+                // Load DSH's section registry behind its list, retaining the same authenticated page session.
+                EmbeddedPageView(
+                    store: store, page: .settings, session: embeddedSession,
+                    retryToken: embeddedRetryToken, isVisible: false, isInteractive: false
+                )
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
             dshSettingsPage
         }
         .navigationBarBackButtonHidden(false)
@@ -372,7 +374,7 @@ struct SettingsView: View {
                 settingsRow(row)
             }
 
-            if rows.isEmpty, !embeddedSession.hasReceivedSettingsCategories, embeddedSession.error == nil {
+            if rows.isEmpty, !store.isTextOnly, !embeddedSession.hasReceivedSettingsCategories, embeddedSession.error == nil {
                 HStack(spacing: 12) {
                     DuduIcon(.settings)
                         .foregroundStyle(DuduStyle.ink)
@@ -426,6 +428,10 @@ struct SettingsView: View {
 
     private func settingsRow(_ row: SettingsRow) -> some View {
         Button {
+            guard !store.isTextOnly else {
+                TopToast.shared.showWebPageUnavailable()
+                return
+            }
             selectedRow = row
             DuduLog.record("settings.dsh.section")
         } label: {

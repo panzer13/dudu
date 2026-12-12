@@ -336,7 +336,15 @@ struct ChatView: View {
             },
             downloadVideo: { parameters in
                 try await store.downloadConversationVideo(parameters, target: target)
-            }
+            },
+            loadVideoCover: { parameters, key in
+                try await store.conversationVideoCover(parameters, key: key)
+            },
+            openVideo: { parameters in
+                try await store.openConversationVideo(parameters, target: target)
+            },
+            isTextOnly: store.isTextOnly,
+            relayImages: store.relayImages
         )
     }
 
@@ -609,8 +617,7 @@ struct ChatView: View {
 
     private func loadEarlierHistory(target: DraftTarget) {
         guard historyRequestID == nil, store.historyLoadTarget != target,
-              store.transcript?.hasMore == true,
-              store.status == .connected, !store.isLoadingSession else { return }
+              store.transcript?.hasMore == true, store.canReadConversation else { return }
         let requestID = UUID()
         historyRequestID = requestID
         followsLatestMessage = false
@@ -888,14 +895,14 @@ struct ChatView: View {
     /// A conversation with nothing in it yet (and the new-task home) shows DSH's hero instead of a blank page.
     private var showsEmptyState: Bool {
         if store.isChoosingWorkspace { return true }
-        return !store.isRestoring && !hasConversationContent && sessionApprovals.isEmpty && !store.isLoadingSession
+        return !store.isAwaitingPreview && !store.isRestoring && !hasConversationContent && sessionApprovals.isEmpty && !store.isLoadingSession
             && store.status == .connected && !(store.selectedSession == nil && store.isLoading)
     }
 
     /// Nothing to show yet because the conversation (or the first one, right after connecting) is on its way.
     private var showsLoadingState: Bool {
         !hasConversationContent && !store.isChoosingWorkspace
-            && (store.status != .connected || store.isRestoring || store.isLoadingSession
+            && (store.isAwaitingPreview || store.status != .connected || store.isRestoring || store.isLoadingSession
                 || (store.selectedSession == nil && store.isLoading))
     }
 
@@ -1236,7 +1243,7 @@ struct ChatView: View {
     private var placeholder: String {
         switch composerIntent {
         case .goal: return L10n.text("输入目标，智能体将持续执行")
-        case .message: return store.planMode ? L10n.text("描述你的任务以生成计划") : L10n.text("发消息")
+        case .message: return store.supportsPlanMode && store.planMode ? L10n.text("描述你的任务以生成计划") : L10n.text("发消息")
         }
     }
 
@@ -1424,14 +1431,15 @@ struct ChatView: View {
         let requestID = attachmentSheetRequest?.id
         let rows = ComposerAttachmentSheet.commandRowCount(
             isTaskRunning: store.selectedSession?.status == "running",
-            hasReasoningLevels: !store.currentEfforts.isEmpty
+            hasReasoningLevels: !store.currentEfforts.isEmpty || store.currentCodexSpeed != nil
         )
         return ComposerAttachmentSheet(
             store: store,
             initialPage: page,
-            canAddPhotos: preparedPhotos.count < PhotoAttachments.maximumPhotoCount,
-            canAddVideos: preparedFiles.count < FileAttachments.maximumCount && uploadingFileName == nil,
-            canAddFiles: preparedFiles.count < FileAttachments.maximumCount && uploadingFileName == nil,
+            // Through Relay no picture, video or file is sent (the same grey as a full box): the computer carries text only.
+            canAddPhotos: preparedPhotos.count < PhotoAttachments.maximumPhotoCount && store.allowsImages,
+            canAddVideos: preparedFiles.count < FileAttachments.maximumCount && uploadingFileName == nil && !store.isTextOnly,
+            canAddFiles: preparedFiles.count < FileAttachments.maximumCount && uploadingFileName == nil && !store.isTextOnly,
             onAddPhotos: { dismissAttachmentSheet(then: .photos) },
             onAddVideos: { dismissAttachmentSheet(then: .videos) },
             onAddFiles: { dismissAttachmentSheet(then: .files) },
@@ -1449,7 +1457,12 @@ struct ChatView: View {
                     modelRows: store.currentProviderModels.count, effortRows: store.currentEfforts.count,
                     modelGroups: store.currentModelGroups.count
                 )
-                : ComposerAttachmentSheet.Layout.height(commandRows: rows, primaryRows: store.isAssistantConversation ? 0 : 2)
+                : ComposerAttachmentSheet.Layout.height(
+                    commandRows: rows,
+                    primaryRows: ComposerAttachmentSheet.primaryRowCount(
+                        isAssistant: store.isAssistantConversation, supportsPlanMode: store.supportsPlanMode
+                    ), relayHint: store.isTextOnly
+                )
         )])
         .presentationDragIndicator(.hidden)
         .presentationBackground(ComposerAttachmentSheet.background)
@@ -1466,14 +1479,15 @@ struct ChatView: View {
         pendingSheetAction = nil
         switch action {
         case .photos:
-            guard preparedPhotos.count < PhotoAttachments.maximumPhotoCount else { return }
+            guard preparedPhotos.count < PhotoAttachments.maximumPhotoCount, store.allowsImages else { return }
             DuduLog.record("photos.open")
             isPhotoPickerPresented = true
         case .videos:
-            guard preparedFiles.count < FileAttachments.maximumCount, uploadingFileName == nil else { return }
+            guard preparedFiles.count < FileAttachments.maximumCount, uploadingFileName == nil, !store.isTextOnly else { return }
             DuduLog.record("videos.open")
             isVideoPickerPresented = true
         case .files:
+            guard !store.isTextOnly else { return }
             DuduLog.record("files.open")
             isFileImporterPresented = true
         case .goal:
@@ -1545,7 +1559,7 @@ struct ChatView: View {
     }
 
     private func runPlanCommand(argument: String?) {
-        guard !store.isChangingPlanMode else { return }
+        guard store.supportsPlanMode, !store.isChangingPlanMode else { return }
         Task {
             let outcome = await store.runCommand(.plan, argument: argument)
             if outcome?.isError == true { reportCommand(.plan, argument: argument, outcome: outcome) }

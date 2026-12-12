@@ -1,0 +1,21 @@
+--- a/dist/runtimes/codex/session.js
++++ b/dist/runtimes/codex/session.js
+@@ -286,6 +286,18 @@
+                 }),
+             } : {}),
+             compact: compaction.compact,
++            // Dudu extension (T3 Code's Codex history injection): thread/inject_items appends Responses API items to the thread
++            // without starting a turn. False when this codex does not know the method (-32601), before any history changed.
++            injectHistory: async (items) => {
++                try {
++                    await client.request("thread/inject_items", { threadId, items });
++                    return true;
++                }
++                catch (error) {
++                    if (error?.cause?.native?.code === -32601) return false;
++                    throw error;
++                }
++            },
+             prompt: via(turnProcesses.prompting(promptPlan)),
+             steer: via(steerPlan),
+             queue: via(queuePlan),

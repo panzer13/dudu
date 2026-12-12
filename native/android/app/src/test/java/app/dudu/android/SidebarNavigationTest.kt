@@ -47,4 +47,13 @@ class SidebarNavigationTest {
         assertFalse(sidebarItemSelected(insight, schedulePage, false))
         assertFalse(sidebarItemSelected(tasks, schedulePage, false))
     }
+
+    @Test fun theListIsAskedForWithTheVersionHeldAndAnUnchangedAnswerIsNotAList() {
+        assertTrue("A list held without a version, or nothing yet, asks for the whole list", navigationRequest(json()).length() == 0)
+        assertEquals(0, navigationRequest(json("sidebar" to JSONArray(), "version" to "")).length())
+        assertEquals("a1b2c3d4e5f60718", navigationRequest(json("sidebar" to JSONArray(), "version" to "a1b2c3d4e5f60718")).getString("known"))
+        assertTrue(navigationUnchanged(json("unchanged" to true, "version" to "a1b2c3d4e5f60718")))
+        assertFalse(navigationUnchanged(json("sidebar" to JSONArray(), "version" to "a1b2c3d4e5f60718")))
+        assertFalse(navigationUnchanged(json()))
+    }
 }

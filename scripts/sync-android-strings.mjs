@@ -20,9 +20,11 @@ const keys = {
   send_failed: '回复没能发给会话：连接暂时不可用。',
   send: '发送', message: '发消息', empty: '暂无会话', more: '更多',
   yesterday: '昨天', image: '图片', save: '保存',
+  // The agent switch above a message (2026-12-09): 已交接 is the owner's word and takes the Desktop's English; the TalkBack description repeats it with the two agents' names, its English is the agent's.
+  handoff: '已交接', handoff_description: '已交接，从 {0} 到 {1}',
 };
 for (const [status, label] of Object.entries(DICTIONARIES.zh.status)) keys[`workflow_${status}`] = label;
-const pending = { mark_unread: 'Mark as unread', clear_unread: 'Clear unread' };
+const pending = { mark_unread: 'Mark as unread', clear_unread: 'Clear unread', handoff_description: 'Context handoff, from {0} to {1}' };
 const findHost = (zh, en, target) => {
   for (const key of Object.keys(zh)) {
     if (zh[key] === target && typeof en[key] === 'string') return en[key];

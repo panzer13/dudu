@@ -10,6 +10,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -27,6 +28,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import app.dudu.android.*
 import app.dudu.android.R
 import app.dudu.android.data.*
@@ -39,6 +41,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import android.content.ClipData
 import org.json.JSONArray
+import kotlin.math.roundToInt
 
 /**
  * The files a turn delivered (the iPhone's `TurnDeliveredFiles`): the chat panel's grey card, 16 dp corners and a hairline, the first three files and 「全部 N 个文件」 for the rest, hairlines from 48 dp.
@@ -168,33 +171,41 @@ fun FilesScreen(route: Route, state: UiState, model: DuduViewModel) {
 
 @Composable
 fun DetailScreen(route: Route, state: UiState, model: DuduViewModel) {
-    val actions = rememberActions()
-    val texts = remember { mutableStateMapOf<String, String>() }
-    val offsets = remember { mutableStateMapOf<String, Int>() }
-    var query by remember { mutableStateOf("") }
     val session = state.session ?: return
+    val actions = rememberActions()
+    val texts = remember(state.computerId, session.id, route) { mutableStateMapOf<String, String>() }
+    val offsets = remember(state.computerId, session.id, route) { mutableStateMapOf<String, Int>() }
+    var loadingField by remember(state.computerId, session.id, route) { mutableStateOf<String?>(null) }
+    var reveal by remember(state.computerId, session.id, route) { mutableStateOf<Pair<String, Int>?>(null) }
+    val listState = rememberLazyListState()
+    var query by remember { mutableStateOf("") }
     var result by remember(state.computerId, session.id, route) { mutableStateOf<JSONObject?>(null) }
     suspend fun load(section: String? = null) = actions.read {
         val params = route.params.copyJson().put("id", route.params.nullableString("id") ?: session.id)
         if (section != null) offsets[section]?.let { params.put("${section}Offset", it) }
         val next = model.read("session.${route.name}", params)
-        result = next
+        if (section == null) result = next
         if (route.name in listOf("changes", "diff")) DuduLog.record("conversation.${route.name}.loaded",
             counts = mapOf("rowCount" to if (route.name == "changes") next.rows("files").size.toLong()
                 else next.rows("hunks").sumOf { it.optJSONArray("lines")?.length()?.toLong() ?: 0L }),
             state = if (route.name == "diff")
                 next.optString("kind").takeIf { it in listOf("text", "binary", "oversized") } ?: "unknown" else null)
-        if (route.name == "tool") for (field in listOf("input", "output", "metadata")) {
+        if (route.name == "tool") for (field in listOf("input", "output")) {
             if (section != null && section != field) continue
             val page = next.optJSONObject(field) ?: continue
-            texts[field] = (if (section == field) texts[field].orEmpty() else "") + page.optString("text")
+            val previous = if (section == field) texts[field].orEmpty() else ""
+            val chunk = page.optString("text")
+            if (section == field && chunk.isNotEmpty()) reveal = field to previous.length
+            texts[field] = previous + chunk
             if (page.isNull("nextOffset")) offsets.remove(field) else offsets[field] = page.getInt("nextOffset")
         }
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val scope = rememberCoroutineScope()
     LaunchedEffect(actions.revision, route, session.id, model.connectionRevision, lifecycle) {
-        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { load() }
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            if (route.name != "tool" || result == null) load()
+        }
     }
     val resize = LocalSheetHeight.current
     val matching = result?.rows("files").orEmpty().withIndex().filter {
@@ -213,20 +224,43 @@ fun DetailScreen(route: Route, state: UiState, model: DuduViewModel) {
         }
         ReadStatus(loaded = result != null)
         if (result != null && route.name == "diff") DiffContent(result)
-        else if (result != null) LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
+        else if (result != null) LazyColumn(Modifier.fillMaxSize(), state = listState, contentPadding = PaddingValues(bottom = 24.dp)) {
             when (route.name) {
                 "tool" -> {
-                    listOf("input", "output", "metadata").forEach { field ->
-                        if (result != null && (field != "metadata" || !texts[field].isNullOrBlank())) {
-                            item { Text(when (field) { "input" -> w("输入"); "output" -> w("输出"); else -> w("元数据") },
-                                Modifier.padding(start = 20.dp, end = 20.dp, top = 20.dp, bottom = 10.dp), fontSize = 17.sp, fontWeight = FontWeight.SemiBold) }
-                            item { SelectionContainer {
-                                Text(texts[field].orEmpty().ifEmpty { "—" }, Modifier.padding(horizontal = 20.dp),
-                                    fontFamily = FontFamily.Monospace, fontSize = 13.sp, lineHeight = 20.sp)
-                            } }
-                            if (offsets[field] != null) item { TextButton(onClick = { scope.launch { load(field) } }, enabled = !actions.busy,
-                                modifier = Modifier.fillMaxWidth()) { Text(w("加载更多")) } }
+                    var textIndex = 1 // The first item is the input heading.
+                    for (field in listOf("input", "output")) {
+                        val fieldTextIndex = textIndex
+                        val hasMore = offsets[field] != null
+                        item(key = "$field.heading") { Text(if (field == "input") w("输入") else w("输出"),
+                            Modifier.padding(start = 20.dp, end = 20.dp, top = 20.dp, bottom = 10.dp), fontSize = 17.sp, fontWeight = FontWeight.SemiBold) }
+                        item(key = "$field.text") { SelectionContainer {
+                            Text(texts[field].orEmpty().ifEmpty { "—" }, Modifier.padding(horizontal = 20.dp),
+                                fontFamily = FontFamily.Monospace, fontSize = 13.sp, lineHeight = 20.sp,
+                                onTextLayout = { layout ->
+                                    val (target, offset) = reveal ?: return@Text
+                                    if (target == field && offset < layout.layoutInput.text.length) {
+                                        reveal = null
+                                        val line = layout.getLineForOffset(offset)
+                                        scope.launch {
+                                            listState.animateScrollToItem(fieldTextIndex, layout.getLineTop(line).roundToInt())
+                                        }
+                                    }
+                                })
+                        } }
+                        if (hasMore) item(key = "$field.more") {
+                            Box(Modifier.fillMaxWidth().heightIn(min = 44.dp).clickable(
+                                enabled = !actions.busy, role = Role.Button, onClick = {
+                                    scope.launch {
+                                        if (loadingField != null || actions.busy) return@launch
+                                        loadingField = field
+                                        try { load(field) } finally { loadingField = null }
+                                    }
+                                }), contentAlignment = Alignment.Center) {
+                                if (loadingField == field || actions.busy) DeliveryLoadingMark(size = 16, color = chatTertiary())
+                                else Text(w("加载更多"), fontSize = 12.sp, fontWeight = FontWeight.Medium, color = chatTertiary())
+                            }
                         }
+                        textIndex += if (hasMore) 3 else 2
                     }
                     items(result?.rows("images").orEmpty()) { image -> Attachment(session.id, image, image.optLong("seq"), model) }
                 }

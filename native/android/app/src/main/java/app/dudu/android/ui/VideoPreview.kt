@@ -1,6 +1,8 @@
 package app.dudu.android.ui
 
 import android.content.Intent
+import android.media.MediaPlayer
+import android.net.Uri
 import android.view.Gravity
 import android.widget.FrameLayout
 import android.widget.MediaController
@@ -15,14 +17,15 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -30,14 +33,12 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -48,6 +49,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.dudu.android.DuduViewModel
+import app.dudu.android.data.ToastKind
 import app.dudu.android.data.ApiFailure
 import app.dudu.android.data.retryConnectionRead
 import app.dudu.android.data.DuduLog
@@ -58,7 +60,12 @@ import app.dudu.android.media.VideoKey
 import app.dudu.android.media.VideoPreviewStorage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
@@ -70,7 +77,12 @@ import java.io.File
 @Composable
 internal fun VideoThumbnail(video: PreparedVideo?, modifier: Modifier = Modifier, playSize: Int = 44) {
     val picture = remember(video) { video?.thumbnail?.asImageBitmap() }
-    Box(modifier.background(chatPanel()), contentAlignment = Alignment.Center) {
+    VideoThumbnail(picture, modifier, playSize)
+}
+
+@Composable
+private fun VideoThumbnail(picture: ImageBitmap?, modifier: Modifier, playSize: Int = 44) {
+    Box(modifier.background(MaterialTheme.colorScheme.surfaceContainer), contentAlignment = Alignment.Center) {
         picture?.let { Image(it, null, Modifier.matchParentSize(), contentScale = ContentScale.Crop) }
         Box(Modifier.size(playSize.dp).background(Color.Black.copy(alpha = .45f), CircleShape), contentAlignment = Alignment.Center) {
             // SF Symbols' play.fill at 38 % of the circle, nudged right by 2.5 % as the iPhone does.
@@ -88,68 +100,83 @@ internal fun VideoThumbnail(video: PreparedVideo?, modifier: Modifier = Modifier
     }
 }
 
-/**
- * A video of the owner's own message (the iPhone's `ConversationVideoThumbnail`): 56 % of the screen wide, at most 260 dp, 4:5, 18 dp corners. It is read and kept on the phone as soon as it is
- * shown while the computer is connected, then its first frame is its picture; a tap opens it in the app's own player (`VideoFullScreenPreview`).
- */
+/** Read the cover in the conversation. Opening the full-screen player starts the video. */
 @Composable
 internal fun ConversationVideoThumbnail(attachment: JSONObject, computer: String, sessionId: String, seq: Long?, connected: Boolean,
-    model: DuduViewModel, pending: Boolean = false) {
+    model: DuduViewModel, pending: Boolean = false, markdownSource: String? = null) {
     val context = LocalContext.current
     val id = attachment.nullableString("id")
     val key = id?.let { VideoKey(computer, sessionId, it) }
     var video by remember(key) { mutableStateOf<PreparedVideo?>(null) }
-    var loading by remember(key) { mutableStateOf(false) }
-    var failure by remember(key) { mutableStateOf<String?>(null) }
+    var poster by remember(key) { mutableStateOf<ImageBitmap?>(null) }
+    var loaded by remember(key) { mutableStateOf(false) }
     var previewing by remember(key) { mutableStateOf(false) }
-    var retry by remember(key) { mutableIntStateOf(0) }
-    var opensWhenReady by remember(key) { mutableStateOf(false) }
     val attachmentSeq = if (attachment.has("seq") && !attachment.isNull("seq")) attachment.optLong("seq") else seq
-    var request by remember(key) { mutableIntStateOf(0) }
-    suspend fun load(open: Boolean) {
-        if (key == null) return
-        val mine = ++request
-        loading = true
-        failure = null
-        try {
-            val cached = VideoPreviewStorage.load(context, key)
-            if (cached != null) video = cached
-            else {
-                if (!connected || (attachmentSeq == null && !key.attachment.startsWith("queue:"))) return
-                val params = json("id" to sessionId, "attachmentId" to key.attachment).apply { attachmentSeq?.let { put("seq", it) } }
-                video = retryConnectionRead(isCurrent = { computer == model.state.value.computerId }) {
-                    VideoPreviewStorage.store(context, key, attachment.optString("name")) { file -> model.downloadVideo(params, file) }
-                }
-                DuduLog.record("video.download.complete")
+    val params = remember(key, markdownSource, attachmentSeq) {
+        key?.takeIf { attachmentSeq != null || it.attachment.startsWith("queue:") }?.let {
+            json("id" to sessionId).apply {
+                if (markdownSource == null) put("attachmentId", it.attachment) else put("source", markdownSource)
+                attachmentSeq?.let { value -> put("seq", value) }
             }
-            if (open && mine == request) { previewing = true; opensWhenReady = false }
-        } catch (error: Exception) {
-            if (error is CancellationException) throw error
-            DuduLog.failure("video.download.fail", error)
-            if (mine == request) failure = (error as? ApiFailure)?.code ?: "UNREADABLE"
-        } finally { if (mine == request) loading = false }
+        }
     }
-    LaunchedEffect(key, connected, retry, model.connectionRevision) { load(open = opensWhenReady) }
-    val shape = RoundedCornerShape(18.dp)
-    val width = minOf(LocalConfiguration.current.screenWidthDp * .56f, 260f).dp
-    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Box {
-            Box(Modifier.width(width).aspectRatio(.8f).clip(shape)
-                .clickable(enabled = video != null || !loading && connected, onClickLabel = attachment.optString("name")) {
-                    if (video != null) previewing = true else { opensWhenReady = true; retry++ }
-                }.testTag("chat-video"), contentAlignment = Alignment.Center) {
-                VideoThumbnail(video, Modifier.matchParentSize())
-                if (loading && video == null) Box(Modifier.size(44.dp).background(Color.Black.copy(alpha = .6f), CircleShape), contentAlignment = Alignment.Center) {
-                    DeliveryLoadingMark(modifier = Modifier.size(20.dp), color = Color.White)
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val phase by lifecycle.currentStateFlow.collectAsState()
+    // Text mode (Relay): the cover is not asked of the computer, and a video the phone holds no copy of is a grey tile with the video glyph, which explains the restriction when tapped.
+    val textOnly = LocalTextOnly.current
+    val isCurrent = {
+        val state = model.state.value
+        computer == state.computerId && sessionId == state.session?.id
+    }
+    LaunchedEffect(key, params, connected, model.connectionRevision, phase.isAtLeast(Lifecycle.State.STARTED), textOnly) {
+        if (key == null || loaded || !phase.isAtLeast(Lifecycle.State.STARTED)) return@LaunchedEffect
+        val cached = VideoPreviewStorage.load(context, key)
+        if (cached != null) {
+            video = cached
+            poster = cached.thumbnail?.asImageBitmap()
+        } else {
+            if (params == null || textOnly) return@LaunchedEffect
+            val cover = retryConnectionRead(isCurrent = isCurrent) {
+                try { model.videoCover(params) }
+                catch (error: ApiFailure) {
+                    if (error.code == "NOT_FOUND" || error.code == "BAD_REQUEST") null else throw error
                 }
+            }
+            poster = cover?.nullableString("data")?.let { decodeAttachmentImage(it, 800) }
+        }
+        loaded = true
+    }
+    Box(Modifier.fillMaxWidth(), contentAlignment = if (markdownSource == null) Alignment.CenterEnd else Alignment.CenterStart) {
+        Box {
+            Box(Modifier.conversationMediaThumbnailSize().clip(ConversationMediaThumbnailShape)
+                .background(MaterialTheme.colorScheme.surfaceContainer)
+                .clickable(enabled = textOnly || loaded && (video != null || connected && params != null),
+                    onClickLabel = attachment.optString("name")) {
+                    if (textOnly && video == null) model.toast("Relay 模式下无法传输视频", ToastKind.Error, millis = 5_000, showsClose = false)
+                    else previewing = true
+                }
+                .testTag("chat-video"), contentAlignment = Alignment.Center) {
+                if (textOnly && video == null) Glyph(DuduGlyphs.video, attachment.optString("name"), 24, chatTertiary())
+                else if (loaded) VideoThumbnail(poster, Modifier.matchParentSize())
+                else DeliveryLoadingMark(modifier = Modifier.size(20.dp))
             }
             if (pending) Box(Modifier.align(Alignment.BottomStart).offset(x = (-25).dp, y = (-6).dp)) {
                 DeliveryLoadingMark(15, Color(0xFFA6CFE7))
             }
         }
-        if (failure != null) ListFailure("", Modifier.padding(vertical = 14.dp)) { opensWhenReady = true; retry++ }
     }
-    if (previewing) video?.let { VideoFullScreenPreview(it.file) { previewing = false } }
+    if (previewing && key != null) {
+        val local = video
+        if (local != null) VideoFullScreenPreview(local.file) { previewing = false }
+        else if (params != null) {
+            val name = attachment.optString("name")
+            StreamVideoPreview(name, poster, isCurrent = isCurrent, open = { model.openVideo(params) },
+                download = {
+                    val cached = VideoPreviewStorage.load(context, key)
+                    (cached ?: VideoPreviewStorage.store(context, key, name) { file -> model.downloadVideo(params, file) }).file
+                }, dismiss = { previewing = false })
+        }
+    }
 }
 
 /**
@@ -161,9 +188,82 @@ internal fun VideoFullScreenPreview(file: File, dismiss: () -> Unit) {
     MediaPreviewPage(file, mediaType(file.name, "video/mp4"), dismiss) { VideoPlayer(file) }
 }
 
+@Composable
+private fun StreamVideoPreview(
+    name: String, poster: ImageBitmap?, isCurrent: () -> Boolean, open: suspend () -> Uri,
+    download: suspend () -> File, dismiss: () -> Unit
+) {
+    var local by remember { mutableStateOf<File?>(null) }
+    var source by remember { mutableStateOf<Uri?>(null) }
+    var buffering by remember { mutableStateOf(true) }
+    var unavailable by remember { mutableStateOf(false) }
+    val playbackFailures = remember { Channel<Boolean>(Channel.CONFLATED) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val phase by lifecycle.currentStateFlow.collectAsState()
+    val active = phase.isAtLeast(Lifecycle.State.RESUMED)
+    val originalLock = remember { Mutex() }
+    suspend fun original(): File = originalLock.withLock {
+        local ?: download().also { local = it }
+    }
+    LaunchedEffect(active) {
+        if (!active || unavailable) return@LaunchedEffect
+        retryConnectionRead(isCurrent = isCurrent, onRetry = {
+            source = null
+            buffering = true
+        }) {
+            try {
+                if (source == null) {
+                    val uri = local?.let { Uri.fromFile(it) } ?: try { open() }
+                    catch (error: ApiFailure) {
+                        if (error.code != "UNSUPPORTED") throw error
+                        Uri.fromFile(original())
+                    }
+                    currentCoroutineContext().ensureActive()
+                    if (!isCurrent()) throw CancellationException("Conversation switched")
+                    source = uri
+                }
+                if (playbackFailures.receive() && source?.scheme != "file") {
+                    throw ApiFailure("VIDEO_STREAM_INTERRUPTED")
+                }
+            } catch (error: CancellationException) {
+                currentCoroutineContext().ensureActive()
+                if (!isCurrent()) throw error
+                throw ApiFailure("DISCONNECTED")
+            } catch (error: ApiFailure) {
+                when (error.code) {
+                    "BAD_REQUEST", "NOT_FOUND", "UNSUPPORTED", "LIMIT_EXCEEDED",
+                    "UNAUTHORIZED", "AUTH_FAILED", "AUTH_REQUIRED", "PROTOCOL_ERROR" -> DuduLog.failure("video.play.fail", error)
+                    else -> throw error
+                }
+            }
+            unavailable = true
+            source = null
+        }
+    }
+    MediaPreviewPage(name, mediaType(name, "video/mp4"), dismiss, original = { original() }) {
+        source?.let { uri ->
+            key(uri) {
+                NativeVideoPlayer(uri, onBuffering = { buffering = it }, onError = { recoverable ->
+                    if (source == uri) playbackFailures.trySend(recoverable)
+                })
+            }
+        }
+        if (buffering || unavailable) {
+            poster?.let { Image(it, null, Modifier.matchParentSize(), contentScale = ContentScale.Fit) }
+            if (!unavailable) DeliveryLoadingMark(36, if (poster != null) Color.White else Color(0xFF18191B))
+        }
+    }
+}
+
 /** The system's player (`VideoView` and its `MediaController`), the video fitted in the middle; paused when the app leaves the front, stopped when it closes. */
 @Composable
 internal fun VideoPlayer(file: File, modifier: Modifier = Modifier) {
+    NativeVideoPlayer(Uri.fromFile(file), modifier)
+}
+
+@Composable
+private fun NativeVideoPlayer(uri: Uri, modifier: Modifier = Modifier, onBuffering: ((Boolean) -> Unit)? = null,
+    onError: ((Boolean) -> Unit)? = null) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var player by remember { mutableStateOf<VideoView?>(null) }
     DisposableEffect(lifecycle, player) {
@@ -177,14 +277,40 @@ internal fun VideoPlayer(file: File, modifier: Modifier = Modifier) {
             val view = VideoView(context)
             addView(view, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.CENTER))
             val controls = MediaController(context)
+            var hasFrame = false
             controls.setAnchorView(this)
             view.setMediaController(controls)
-            view.setOnPreparedListener { view.start(); controls.show() }
-            view.setOnErrorListener { _, what, _ -> DuduLog.record("video.play.fail", "warn", code = "MEDIA_$what".takeIf { what in -2000..2000 }); false }
-            view.setVideoPath(file.path)
+            view.setOnPreparedListener {
+                if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) view.start()
+                if (onBuffering == null) controls.show()
+            }
+            view.setOnInfoListener { _, what, _ ->
+                when (what) {
+                    MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START -> {
+                        hasFrame = true
+                        onBuffering?.invoke(false)
+                        if (onBuffering != null) controls.show()
+                    }
+                    MediaPlayer.MEDIA_INFO_BUFFERING_END -> if (hasFrame) onBuffering?.invoke(false)
+                    MediaPlayer.MEDIA_INFO_BUFFERING_START -> onBuffering?.invoke(true)
+                }
+                false
+            }
+            view.setOnErrorListener { _, what, extra ->
+                DuduLog.record("video.play.fail", "warn", code = "MEDIA_$what".takeIf { what in -2000..2000 },
+                    state = "media.$extra")
+                onError?.invoke(what == MediaPlayer.MEDIA_ERROR_SERVER_DIED ||
+                    extra == MediaPlayer.MEDIA_ERROR_IO || extra == MediaPlayer.MEDIA_ERROR_TIMED_OUT)
+                onError != null
+            }
+            view.setVideoURI(uri)
             player = view
         }
-    }, modifier.fillMaxSize(), onRelease = { player?.stopPlayback(); player = null })
+    }, modifier.fillMaxSize(), onRelease = { frame ->
+        val view = frame.getChildAt(0) as VideoView
+        view.stopPlayback()
+        if (player === view) player = null
+    })
 }
 
 private enum class MediaSave { Idle, Saving, Saved, Failed }
@@ -194,14 +320,22 @@ private enum class MediaSave { Idle, Saving, Saved, Failed }
  * from the sides and 10 dp under the status bar, 20 dp over what is shown. 下载 saves a copy where the person chooses and then shows ✓ (or ! when it failed); 更多 hands the file to the share sheet.
  */
 @Composable
-internal fun MediaPreviewPage(file: File, type: String, dismiss: () -> Unit, content: @Composable () -> Unit) {
+internal fun MediaPreviewPage(file: File, type: String, dismiss: () -> Unit, content: @Composable BoxScope.() -> Unit) =
+    MediaPreviewPage(file.name, type, dismiss, original = { file }, content = content)
+
+@Composable
+private fun MediaPreviewPage(
+    name: String, type: String, dismiss: () -> Unit, original: suspend () -> File, content: @Composable BoxScope.() -> Unit
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var saving by remember(file) { mutableStateOf(MediaSave.Idle) }
+    var saving by remember(name) { mutableStateOf(MediaSave.Idle) }
+    var sharing by remember(name) { mutableStateOf(false) }
     val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(type)) { uri ->
         if (uri == null) saving = MediaSave.Idle
         else scope.launch {
             saving = try {
+                val file = original()
                 withContext(Dispatchers.IO) {
                     context.contentResolver.openOutputStream(uri)?.use { output -> file.inputStream().use { it.copyTo(output) } }
                         ?: throw ApiFailure("NOT_FOUND")
@@ -238,9 +372,9 @@ internal fun MediaPreviewPage(file: File, type: String, dismiss: () -> Unit, con
                 Spacer(Modifier.weight(1f))
                 Surface(shape = RoundedCornerShape(22.dp), color = Color.White, shadowElevation = 3.dp, border = edge) {
                     Row {
-                        Box(Modifier.size(48.dp, 44.dp).clickable(enabled = saving != MediaSave.Saving) {
+                        Box(Modifier.size(48.dp, 44.dp).clickable(enabled = saving != MediaSave.Saving && !sharing) {
                             saving = MediaSave.Saving
-                            save.launch(file.name)
+                            save.launch(name)
                         }.testTag("media-save"), contentAlignment = Alignment.Center) {
                             when (saving) {
                                 MediaSave.Saving -> DeliveryLoadingMark(18, ink)
@@ -257,12 +391,24 @@ internal fun MediaPreviewPage(file: File, type: String, dismiss: () -> Unit, con
                                 MediaSave.Idle -> Glyph(MenuGlyphs.photoDownload, w("下载"), 21, ink)
                             }
                         }
-                        Box(Modifier.size(48.dp, 44.dp).clickable { share(context, file, type) }.testTag("media-share"),
-                            contentAlignment = Alignment.Center) { Glyph(DuduGlyphs.options, w("更多"), 21, ink) }
+                        Box(Modifier.size(48.dp, 44.dp).clickable(enabled = !sharing && saving != MediaSave.Saving) {
+                            sharing = true
+                            scope.launch {
+                                try { share(context, original(), type) }
+                                catch (error: Exception) {
+                                    if (error is CancellationException) throw error
+                                    DuduLog.failure("media.preview.share.fail", error)
+                                    saving = MediaSave.Failed
+                                } finally { sharing = false }
+                            }
+                        }.testTag("media-share"), contentAlignment = Alignment.Center) {
+                            if (sharing) DeliveryLoadingMark(18, ink)
+                            else Glyph(DuduGlyphs.options, w("更多"), 21, ink)
+                        }
                     }
                 }
             }
-            Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) { content() }
+            Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center, content = content)
         }
     }
 }

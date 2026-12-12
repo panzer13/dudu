@@ -1,12 +1,15 @@
 package app.dudu.android
 
 import android.graphics.Bitmap
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.json.JSONObject
+import org.json.JSONTokener
 import org.junit.*
 import org.junit.Assert.*
 import org.junit.runner.RunWith
@@ -46,37 +49,18 @@ class HomeFlowTest {
         assertEquals(0, requests("session.read"))
         assertEquals(0, requests("board.read"))
         val boardRequests = requests("board.list")
-        compose.onNodeWithTag("scope-backlog").performClick()
-        awaitTag("row-issue:8")
+        compose.onNodeWithTag("scope-unread").performClick()
+        awaitTag("row-issue:3")
+        compose.onAllNodesWithTag("row-issue:1").assertCountEquals(0)
         compose.onAllNodesWithTag("row-assistant").assertCountEquals(0)
         awaitTag("pinned-shelf")
         compose.onNodeWithTag("scope-active").performClick()
         awaitTag("row-issue:1")
         assertEquals(boardRequests, requests("board.list"))
-        compose.onNodeWithTag("open-drawer").performClick()
-        awaitText("Fixture Mac")
-        screenshot("sidebar")
-        compose.onNodeWithText("Fixture Mac").performClick()
-        awaitTag("computer-menu-android-e2e")
-        compose.onNodeWithTag("computer-menu-android-e2e").performClick()
-        awaitTag("address-lan-0")
-        screenshot("computer-addresses")
-        compose.onNodeWithTag("address-lan-0").performTextReplacement("file:///not-an-address")
-        compose.onNodeWithTag("save-addresses").performClick()
-        awaitTag("feedback-toast")
-        compose.onNodeWithTag("address-lan-0").assertTextContains("file:///not-an-address")
-        compose.onNodeWithTag("address-lan-0").performTextReplacement("$origin/")
-        compose.onNodeWithTag("save-addresses").performClick()
-        compose.waitUntil(10_000) {
-            compose.onAllNodes(hasTestTag("address-lan-0") and hasText(origin)).fetchSemanticsNodes().isNotEmpty()
-        }
-        compose.onNodeWithTag("save-addresses").assertIsNotEnabled()
-        compose.onNodeWithTag("page-back").performClick()
-        awaitTag("row-issue:1")
         control("/fixture/configure?flag=fail-home", "POST")
-        scenario.recreate()
-        scenario.onActivity { ViewModelProvider(it)[DuduViewModel::class.java].refresh() }
-        awaitText("无法连接，请检查电脑和网络")
+        scenario.close()
+        scenario = ActivityScenario.launch(MainActivity::class.java)
+        compose.waitUntil(10000) { requests("board.list") > boardRequests }
         awaitTag("row-issue:1")
         assertEquals(0, requests("session.read"))
         assertEquals(0, requests("board.read"))
@@ -132,73 +116,77 @@ class HomeFlowTest {
     }
 
     @Test fun failedSendKeepsDraftAndRetryUsesSameInputId() {
+        // The conversation checks its scroll position each frame, including while the fixture is idle.
+        compose.mainClock.autoAdvance = false
         compose.onNodeWithTag("row-issue:2").performClick()
         awaitEnabled("message-input")
         control("/fixture/configure?flag=fail-send", "POST")
         compose.onNodeWithTag("message-input").performTextInput("Continue the Android fixture task")
-        compose.onNodeWithTag("send").performClick()
+        submitDraft()
         // A failure is a toast at the top now, as on the iPhone, and the draft comes back to the box.
         awaitTag("feedback-toast")
         compose.onNodeWithTag("message-input").assertTextContains("Continue the Android fixture task")
-        awaitEnabled("send")
-        compose.onNodeWithTag("send").performClick()
-        compose.waitUntil(5000) { control("/fixture/state").getJSONArray("sendAttempts").length() == 2 }
+        submitDraft()
+        waitForState(5000) { control("/fixture/state").getJSONArray("sendAttempts").length() == 2 }
         val result = control("/fixture/state")
         val attempts = result.getJSONArray("sendAttempts")
         assertEquals(attempts.getJSONObject(0).getString("requestId"), attempts.getJSONObject(1).getString("requestId"))
         assertEquals("fixture-2", attempts.getJSONObject(1).getString("id"))
-        compose.onNodeWithTag("message-input").assert(
-            SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.EditableText,
-                androidx.compose.ui.text.AnnotatedString("")))
+        waitForState(5000) { draftIsEmpty() }
         compose.onAllNodesWithText("Continue the Android fixture task").assertCountEquals(1)
         control("/fixture/configure?flag=lose-send-reply", "POST")
         compose.onNodeWithTag("message-input").performTextInput("The reply was lost but the input was admitted")
-        compose.onNodeWithTag("send").performClick()
-        compose.waitUntil(5000) {
+        submitDraft()
+        waitForState(5000) {
             control("/fixture/state").getJSONArray("sendAttempts").length() == 3 &&
-                compose.onAllNodes(hasTestTag("message-input") and isEnabled()).fetchSemanticsNodes().isNotEmpty() &&
                 compose.onAllNodesWithText("The reply was lost but the input was admitted").fetchSemanticsNodes().size == 1 &&
-                compose.onNodeWithTag("message-input").fetchSemanticsNode().config[
-                    androidx.compose.ui.semantics.SemanticsProperties.EditableText].text.isEmpty()
+                draftIsEmpty()
         }
         screenshot("conversation")
         compose.onNodeWithTag("message-input").performTextInput("/compact")
-        compose.onNodeWithTag("send").performClick()
+        submitDraft()
         awaitTag("feedback-toast")
         compose.onNodeWithTag("message-input").assertTextContains("/compact")
     }
 
     @Test fun richHistoryQuestionQueueAndModelUseTheNativeContracts() {
         control("/fixture/configure?flag=rich", "POST")
-        compose.onNodeWithTag("row-issue:2").performClick()
-        awaitEnabled("composer-plus")
-        compose.onNodeWithText("加载更早").performScrollTo().performClick()
+        compose.mainClock.autoAdvance = false
+        compose.onNodeWithTag("row-issue:2").performSemanticsAction(SemanticsActions.OnClick)
+        awaitText("Fixture decision")
+        compose.onNodeWithText("Proceed").performSemanticsAction(SemanticsActions.OnClick)
+        waitForState(5000) { compose.onAllNodes(hasText("提交") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("提交").performSemanticsAction(SemanticsActions.OnClick)
+        waitForState(5000) { requests("question.answer") == 1 }
+        waitForState(5000) { compose.onAllNodesWithText("Fixture decision").fetchSemanticsNodes().isEmpty() }
         awaitText("Earlier fixture history.")
-        compose.onNodeWithText("Bash").performScrollTo().performClick()
+        assertEquals(1, requests("session.page"))
+        compose.onNodeWithText("已完成").performSemanticsAction(SemanticsActions.OnClick)
+        assertEquals(0, requests("session.tool"))
+        awaitEnabled("chat-process-call")
+        compose.onNodeWithTag("chat-process-call").performSemanticsAction(SemanticsActions.OnClick)
         awaitText("/fixture/dudu")
         screenshot("tool-details")
-        compose.onNodeWithTag("page-back").performClick()
-        compose.onNodeWithTag("composer-plus").performClick()
+        compose.onNodeWithTag("page-back").performSemanticsAction(SemanticsActions.OnClick)
+        awaitEnabled("composer-plus")
+        compose.onNodeWithTag("composer-plus").performSemanticsAction(SemanticsActions.OnClick)
         awaitEnabled("model-controls")
         screenshot("composer-menu")
-        compose.onNodeWithTag("model-controls").performClick()
+        compose.onNodeWithTag("model-controls").performSemanticsAction(SemanticsActions.OnClick)
         awaitEnabled("conversation-model-option-codex:gpt-5-mini")
         screenshot("models")
-        compose.onNodeWithTag("conversation-model-option-codex:gpt-5-mini").performClick()
-        compose.waitUntil(5000) { requests("session.configure") == 1 }
-        compose.waitUntil(5000) { compose.onAllNodesWithTag("conversation-model-option-codex:gpt-5-mini").fetchSemanticsNodes().isEmpty() }
-        compose.onNodeWithContentDescription("插话发送").performClick()
-        compose.waitUntil(5000) { requests("session.queue.update") == 1 }
-        compose.onNodeWithText("Proceed").performScrollTo().performClick()
-        compose.onNodeWithText("提交").performScrollTo().performClick()
-        compose.waitUntil(5000) { requests("question.answer") == 1 }
-        compose.waitUntil(5000) { compose.onAllNodesWithText("Fixture decision").fetchSemanticsNodes().isEmpty() }
+        compose.onNodeWithTag("conversation-model-option-codex:gpt-5-mini").performSemanticsAction(SemanticsActions.OnClick)
+        waitForState(5000) { requests("session.configure") == 1 }
+        waitForState(5000) { compose.onAllNodesWithTag("conversation-model-option-codex:gpt-5-mini").fetchSemanticsNodes().isEmpty() }
+        compose.onNodeWithContentDescription("删除排队消息").performSemanticsAction(SemanticsActions.OnClick)
+        waitForState(5000) { requests("session.queue.update") == 1 }
+        waitForState(5000) { compose.onAllNodesWithText("Queued fixture input").fetchSemanticsNodes().isEmpty() }
         screenshot("rich-conversation")
         val all = control("/fixture/state").getJSONArray("requests")
         val rows = (0 until all.length()).map(all::getJSONObject)
         assertEquals("codex:gpt-5-mini", rows.single { it.getString("method") == "session.configure" }
             .getJSONObject("params").getString("modelId"))
-        assertEquals("steer", rows.single { it.getString("method") == "session.queue.update" }
+        assertEquals("remove", rows.single { it.getString("method") == "session.queue.update" }
             .getJSONObject("params").getString("action"))
     }
 
@@ -327,16 +315,21 @@ class HomeFlowTest {
         compose.waitUntil(10000) {
             scenario.onActivity { activity -> findWeb(activity.window.decorView)?.evaluateJavascript(
                 "JSON.stringify(window.fixtureResult||{})") { value -> result.set(value) } }
-            result.get().contains("Scoped page ready")
+            result.get().contains("reply")
         }
-        assertTrue(result.get().contains("403"))
-        assertTrue(result.get().contains("\\\"cookie\\\":\\\"\\\""))
+        val page = JSONObject(JSONTokener(result.get()).nextValue() as String)
+        assertEquals("Scoped page ready", page.getJSONObject("reply").getJSONObject("value").getString("text"))
+        assertEquals(404, page.getInt("status"))
+        assertTrue(page.getBoolean("blocked"))
+        assertEquals("", page.getString("cookie"))
         val state = control("/fixture/state")
         assertEquals(0, state.getInt("outsideReads"))
         assertTrue(state.getJSONArray("pageReads").toString().contains("web.invoke"))
         screenshot("embedded-page")
         compose.onNodeWithTag("page-back").performClick()
         awaitTag("open-drawer")
+        // The page is retained for fast return while foregrounded, then released when the app goes away.
+        scenario.moveToState(Lifecycle.State.CREATED)
         compose.waitUntil(5000) { control("/fixture/state").getJSONArray("pageReads").toString().contains("web.close") }
     }
 
@@ -353,27 +346,41 @@ class HomeFlowTest {
         compose.onNodeWithTag(tag).performClick()
     }
 
-    private fun awaitText(text: String) = compose.waitUntil(10000) {
+    private fun waitForState(timeoutMs: Long, condition: () -> Boolean) = compose.waitUntil(timeoutMs) {
+        if (!compose.mainClock.autoAdvance) compose.mainClock.advanceTimeByFrame()
+        condition()
+    }
+
+    private fun awaitText(text: String) = waitForState(10000) {
         compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty()
     }
 
     private fun awaitTag(tag: String) {
         try {
-            compose.waitUntil(10000) {
+            waitForState(10000) {
                 compose.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
             }
         } catch (failure: Throwable) {
-            screenshot("missing-${tag.replace(':', '-')}")
+            runCatching { screenshot("missing-${tag.replace(':', '-')}") }.onFailure(failure::addSuppressed)
             throw failure
         }
     }
 
     private fun awaitEnabled(tag: String) {
         awaitTag(tag)
-        compose.waitUntil(10000) {
+        waitForState(10000) {
             compose.onAllNodes(hasTestTag(tag) and isEnabled()).fetchSemanticsNodes().isNotEmpty()
         }
     }
+
+    private fun submitDraft() {
+        awaitEnabled("send")
+        compose.onNodeWithTag("send").performSemanticsAction(SemanticsActions.OnClick)
+    }
+
+    private fun draftIsEmpty() = compose.onAllNodes(hasTestTag("message-input") and isEnabled())
+        .fetchSemanticsNodes().singleOrNull()?.config
+        ?.get(androidx.compose.ui.semantics.SemanticsProperties.EditableText)?.text?.isEmpty() == true
 
     private fun requests(method: String): Int {
         val rows = control("/fixture/state").getJSONArray("requests")

@@ -162,6 +162,8 @@ test('the built client gives the 嘟嘟 panel the interface and needs only what 
   try {
     plugin.apply(ctx);
     assert.ok(main, 'the panel registered a main page');
+    assert.ok(registrations.some(({ options }) =>
+      options.name === 'conversation.chat.turnTail' && options.id === 'dudu:conversation-videos'));
     const page = main();
     assert.equal(typeof page.type, 'function', 'with the interface built in, the panel shows it, not the old overview');
     assert.equal(typeof page.props.request, 'function', 'the interface posts through the shell\'s own request helper');

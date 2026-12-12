@@ -155,7 +155,7 @@ export async function createPairingStore({
       return data.devices.filter((device) => device.pairedAt)
         .sort((a, b) => b.lastSeenAt - a.lastSeenAt).map(publicDevice);
     },
-    async issue({ address, name, addresses }) {
+    async issue({ address, name, addresses, relay }) {
       if (addresses !== undefined && (!Array.isArray(addresses) || !addresses.length || addresses.length > 32)) {
         throw new Error('连接地址格式不正确。');
       }
@@ -190,6 +190,8 @@ export async function createPairingStore({
       const query = new URLSearchParams({ pair: token, computer: data.id, device: device.id });
       if (typeof name === 'string') query.set('name', name);
       for (const route of routes) query.append(route.kind, route.url);
+      // Relay's `hostId` is the whole of its route: the phone builds the address itself, which is never put in a link or shown (docs/relay.md, 「协议」). A phone that does not know it ignores the item.
+      if (typeof relay === 'string' && /^[a-z2-7]{16}$/u.test(relay)) query.set('relay', relay);
       const separator = pairingAddress.includes('?') ? '&' : '?';
       return { id: device.id, url: `${pairingAddress}${separator}${query}`, expiresAt: device.expiresAt };
     },

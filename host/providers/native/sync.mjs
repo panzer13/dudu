@@ -1,3 +1,4 @@
+import { providerFamily } from '../catalog.mjs';
 import { buildSessionEvents } from './session-events.mjs';
 import { canReadSessionHistory, readSessionHistory } from '../../dsh-session-history.mjs';
 import { IMAGE_MARKER, userContent } from './images.mjs';
@@ -6,6 +7,67 @@ import { IMAGE_MARKER, userContent } from './images.mjs';
 // a skill's expansion, a prompt the plugin sent for them) is a message both sides must agree on.
 const DSH_CONTEXT = new Set(['time-context', 'runtime-context', 'agent-instructions', 'skill-catalog', 'model-selection', 'user-approval', 'repeat-tool-reminder']);
 const typed = (event) => event.type === 'user/message' && event.surfaceOp === 'append' && !DSH_CONTEXT.has(event.data?.source?.kind);
+const SYNC_EVENTS = new Set(['user/message', 'assistant/message', 'turn/start', 'turn/end', 'request/header', 'model/selection', 'step/start', 'step/end']);
+const SYNC_PAGE_EVENTS = 128;
+const SYNC_LOOKBACK_EVENTS = 8192;
+
+function reconciliationEvent(event) {
+  if (event.type === 'user/message' && Array.isArray(event.data.content)) {
+    const content = event.data.content.map((block) => block.type === 'text' ? { type: 'text', text: block.text } : { type: block.type });
+    return { ...event, data: { ...event.data, content } };
+  }
+  if (event.type !== 'assistant/message') return event;
+  const { content, source } = event.data.message;
+  const blocks = content.map((block) => {
+    if (block.type === 'tool-call') return { type: block.type, id: block.id };
+    if (block.type === 'text') return { type: block.type, text: block.text };
+    return { type: block.type };
+  });
+  const replayState = source.replayState;
+  const origin = { provider: source.provider, model: source.model,
+    ...(replayState ? { replayState: { nativeTurnId: replayState.nativeTurnId, nativeComplete: replayState.nativeComplete } } : {}),
+  };
+  return { ...event, data: { turn: event.data.turn, step: event.data.step, message: { content: blocks, source: origin } } };
+}
+
+/** Read from the stored head back to the start of the newest imported user's turn. */
+export async function readIndexedSyncTail(store, sessionId, prefix) {
+  if (typeof store.openAtRevision !== 'function') return undefined;
+  const snapshot = await store.stat(sessionId);
+  const count = snapshot?.eventCount;
+  if (!Number.isSafeInteger(count) || count < 0) return undefined;
+  const handle = await store.openAtRevision(sessionId, 'read', snapshot.revision);
+  if (!handle) return (await store.stat(sessionId))?.revision === snapshot.revision ? undefined : { reason: 'busy' };
+  const events = [];
+  let anchor;
+  let lastTime = 0;
+  const window = () => ({ storeIdentity: store.identity, revision: snapshot.revision, count, lastTime, events: events.reverse(), anchor });
+  try {
+    const floor = Math.max(0, count - SYNC_LOOKBACK_EVENTS);
+    for (let end = count; end > floor;) {
+      const start = Math.max(floor, end - SYNC_PAGE_EVENTS);
+      const { events: page } = await handle.read(start, end - start);
+      if (page.length !== end - start) return { reason: 'busy' };
+      if (end === count) lastTime = page.at(-1).time;
+      for (let i = page.length - 1; i >= 0; i--) {
+        const event = page[i];
+        if (SYNC_EVENTS.has(event.type)) events.push(reconciliationEvent(event));
+        if (!anchor && typed(event) && typeof event.data.id === 'string' && event.data.id.startsWith(prefix)) {
+          anchor = { uuid: event.data.id.slice(prefix.length), seq: event.seq };
+        }
+        if (anchor && event.type === 'turn/start') return window();
+      }
+      end = start;
+    }
+    if (floor === 0 && anchor) return window();
+    return { reason: floor === 0 ? 'no-imported-message' : 'target-tail-too-large' };
+  } catch (error) {
+    if (error?.code === 'SESSION_STORAGE_REVISION_CHANGED') return { reason: 'busy' };
+    throw error;
+  } finally {
+    await handle.close();
+  }
+}
 
 // DSH and the harness may put pictures on either side of the words, and older imports may only have a marker for a picture.
 // Match the words and the number of pictures independently of their order.
@@ -84,36 +146,46 @@ const openTurn = (events) => {
 };
 
 /** Append only native history after the last shared user turn. Existing DSH events are never rewritten. */
-export function nativeUpdates({ events, history, route, sessionId }) {
+export function nativeUpdates({ events, history, route, sessionId, window }) {
   history = { ...history, turns: history.turns.map(available) };
   const users = events.filter(typed);
   if (!history.turns.length) return [];
   // A history that is only the end of the conversation (`partial`: a long one is read from its end) is matched against the end of what DSH has. From the start, its first
   // prompt would match an earlier, identical one ("go on") and the update would be missed.
   const inputs = history.turns.reduce((count, item) => count + 1 + item.steps.filter((step) => step.input).length, 0);
-  let cursor = history.partial ? Math.max(0, users.length - inputs) : 0;
+  let cursor = history.partial && !window ? Math.max(0, users.length - inputs) : 0;
   let matched = -1;
   let last;
   let first;
+  let matchedAnchor = !window;
   const known = new Set();
+  const findUser = (value) => {
+    const prompt = promptOf(userContent(value));
+    return users.findIndex((event, i) => i >= cursor
+      && (!window || (event.seq === window.anchor.seq) === (value.id === window.anchor.uuid))
+      && promptOf(event.data.content) === prompt);
+  };
   for (let index = 0; index < history.turns.length; index++) {
-    const prompt = promptOf(userContent(history.turns[index]));
-    const found = users.findIndex((event, i) => i >= cursor && promptOf(event.data.content) === prompt);
+    const turn = history.turns[index];
+    const found = findUser(turn);
     if (found < 0) continue;
     cursor = found + 1;
     matched = index;
     first = last = users[found];
-    for (const { input } of history.turns[index].steps) {
+    if (window && first.seq === window.anchor.seq) matchedAnchor = true;
+    for (const { input } of turn.steps) {
       if (!input) continue;
-      const next = users.findIndex((event, i) => i >= cursor && promptOf(event.data.content) === promptOf(userContent(input)));
+      const next = findUser(input);
       if (next < 0) break;
       cursor = next + 1;
       last = users[next];
+      if (window && last.seq === window.anchor.seq) matchedAnchor = true;
       known.add(input);
     }
   }
   // DSH has an input not yet visible in the TUI store, or the TUI was rewound onto another branch.
   if (users.length && (!last || last !== users.at(-1))) return [];
+  if (!matchedAnchor) return [];
   const opened = openTurn(events);
   if (opened && (!first || opened.seq < first.seq && events.findLast((event) => event.type === 'request/header')?.seq > first.seq)) return [];
   const steps = first ? remainingSteps(history.turns[matched], events.filter((event) => event.seq > first.seq), known) : [];
@@ -129,11 +201,13 @@ export function nativeUpdates({ events, history, route, sessionId }) {
     ...history.turns.slice(matched + 1),
   ] : history.turns;
   if (!turns.length) return [];
-  const selection = events.findLast((event) => event.type === 'model/selection')?.data;
+  const selection = events.findLast((event) => event.type === 'model/selection' && event.data?.provider && providerFamily(event.data.provider) === route)?.data;
+  const replied = events.findLast((event) => event.type === 'assistant/message' && event.data?.message?.source?.provider && providerFamily(event.data.message.source.provider) === route)?.data?.message?.source;
   const turnOffset = events.reduce((number, event) => Math.max(number, event.data?.turn ?? 0), 0);
   return buildSessionEvents({
-    history: { ...history, turns }, route, sessionId, model: selection?.model ?? history.model ?? 'default',
-    configure: false, reserveHead: !events.some((event) => event.surfaceOp), offset: events.length, turnOffset, after: events.at(-1)?.time ?? 0,
+    history: { ...history, turns }, route, sessionId, model: selection?.model ?? replied?.model ?? history.model ?? 'default',
+    configure: false, reserveHead: !events.some((event) => event.surfaceOp),
+    offset: window?.count ?? events.length, turnOffset, after: window?.lastTime ?? events.at(-1)?.time ?? 0,
     ...(opened ? { resume: { step: events.reduce((number, event) => event.data?.turn === opened.data.turn ? Math.max(number, event.data.step ?? 0) : number, 0) } } : {}),
   }).events;
 }
@@ -150,7 +224,7 @@ const putOff = (reason = 'busy') => ({ deferred: true, reason });
 /** Use the live Session's publication path when attached; cold sessions use an exclusively owned persistence handle. */
 export function createNativeSync({ persistence, controller = () => undefined, query = () => undefined, agents = () => undefined, refresh, onHistoryAppended, pollMs = 5000 }) {
   const held = new Map();
-  return async ({ sessionId, history, route, checkpoint }) => {
+  return async ({ sessionId, history, route, checkpoint, window }) => {
     let live = agents()?.get(sessionId);
     const store = persistence();
     // Attach before publishing an open tail: the standard resume path otherwise treats it as a crash.
@@ -223,12 +297,20 @@ export function createNativeSync({ persistence, controller = () => undefined, qu
       void job.catch(ready.reject);
       return ready.promise;
     }
-    const handle = await store.open(sessionId, 'write');
+    let handle;
+    try {
+      if (window && store.identity !== window.storeIdentity) return putOff();
+      handle = window ? await store.openAtRevision(sessionId, 'write', window.revision) : await store.open(sessionId, 'write');
+    } catch (error) {
+      if (window && error?.name === 'SessionAlreadyOwnedError') return putOff();
+      throw error;
+    }
+    if (!handle) return putOff();
     try {
       // A resume may have started while the persistence writer was being acquired.
       if (agents()?.get(sessionId)) return putOff();
-      const { events } = await handle.read();
-      const updates = nativeUpdates({ events, history, route, sessionId });
+      const events = window?.events ?? (await handle.read()).events;
+      const updates = nativeUpdates({ events, history, route, sessionId, window });
       if (updates.length) {
         await handle.append(updates);
         await handle.flush();

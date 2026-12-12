@@ -1,4 +1,5 @@
 import { basename, isAbsolute, resolve } from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 import { imageFromBlock } from './native-images.mjs';
 import { firstToken, isHarnessMessage, withoutHarnessTiming } from './conversation-timing.mjs';
 
@@ -233,12 +234,39 @@ export function textPage(value, offset = 0, length = 32_000) {
   return { text: value.slice(offset, end), offset, total: value.length, ...(end < value.length ? { nextOffset: end } : {}) };
 }
 
-export function toolPayload(call, result, params) {
+function readableToolInput(value, command) {
+  if (!command) return value;
+  try {
+    const args = JSON.parse(value);
+    const input = args?.command ?? args?.cmd ?? args?.script;
+    if (typeof input === 'string') return input;
+    if (Array.isArray(input) && input.every((part) => typeof part === 'string')) return input.join(' ');
+  } catch { /* a literal command is already readable */ }
+  return value;
+}
+
+function readableToolOutput(block, command) {
+  const value = typeof block === 'string' ? block : block?.text;
+  if (typeof value !== 'string') return '';
+  let output = value;
+  if (command && value.trimStart().startsWith('{')) {
+    try {
+      const envelope = JSON.parse(value);
+      if (typeof envelope.output === 'string' && ('exitCode' in envelope || 'durationMs' in envelope)) output = envelope.output;
+    } catch { /* command output may itself be written as JSON */ }
+  }
+  return stripVTControlCharacters(output);
+}
+
+export function toolPayload(call, result, params, { compact = false, command = false } = {}) {
   const id = string(call?.data?.callId);
   if (call?.type !== 'tool/call' || !id || id !== params.callId) fail('NOT_FOUND');
   if (result && (result.type !== 'tool/result' || callID(result.data) !== id)) fail('NOT_FOUND');
-  const input = typeof call.data.arguments === 'string' ? call.data.arguments : JSON.stringify(call.data.arguments ?? {});
-  const rawContent = result?.data?.message?.content ?? [];
+  const argumentsText = typeof call.data.arguments === 'string' ? call.data.arguments : JSON.stringify(call.data.arguments ?? {});
+  const input = compact ? readableToolInput(argumentsText, command) : argumentsText;
+  const inputOnly = compact && params.inputOffset !== undefined;
+  const outputOnly = compact && params.outputOffset !== undefined;
+  const rawContent = inputOnly ? [] : result?.data?.message?.content ?? [];
   const content = Array.isArray(rawContent) ? rawContent : [rawContent];
   const images = [];
   const output = content.map((block, index) => {
@@ -248,7 +276,19 @@ export function toolPayload(call, result, params) {
     }
     return block;
   });
-  const outputText = output.map((block) => typeof block?.text === 'string' ? block.text : JSON.stringify(block, null, 2)).join('\n');
+  const outputText = compact
+    ? output.map((block) => readableToolOutput(block, command)).filter(Boolean).join('\n')
+    : output.map((block) => typeof block?.text === 'string' ? block.text : JSON.stringify(block, null, 2)).join('\n');
+  if (compact) {
+    // Follow-up pages carry just the requested field. Attachment bytes are
+    // still read through the existing authenticated attachment endpoint.
+    return {
+      id, name: string(call.data.name), status: result ? result.data.message?.isError ? 'error' : 'done' : 'running',
+      input: textPage(outputOnly ? '' : input, params.inputOffset ?? 0, 8_000),
+      output: textPage(inputOnly ? '' : outputText, params.outputOffset ?? 0, 8_000),
+      images: inputOnly || outputOnly ? [] : images,
+    };
+  }
   const metadata = result?.data?.meta === undefined ? '' : JSON.stringify(result.data.meta, null, 2);
   return {
     id, name: string(call.data.name), status: result ? result.data.message?.isError ? 'error' : 'done' : 'running',

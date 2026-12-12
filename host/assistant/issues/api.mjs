@@ -52,11 +52,19 @@ async function reply(issues, { id, text, ...rest }, scope) {
 // Naming an agent gives the issue to it. `onAssign(issue)` is the plugin's start of the work (a session for the agent). Naming the agent the
 // issue has already, while it has a session, changes nothing: the session that works is not thrown away for a click on the same name.
 async function assign(issues, { id, agent, session, project, selection, ...rest }, scope) {
-  const { onAssign } = scope;
+  const { onAssign, onSwitch } = scope;
   if (!validIssueSelection(selection, agent)) return { outcome: 'needs_clarification', code: 'invalid_model' };
   if (agent && session === undefined) {
     const current = issues.get(id, { logLimit: 1 });
-    if (current.outcome === 'success' && current.issue.agent === agent && current.issue.session && (!project || project.path === current.issue.project?.path)) {
+    const live = current.outcome === 'success' && current.issue.agent && current.issue.session && (!project || project.path === current.issue.project?.path);
+    // Another agent, or another model, for an issue whose session works: the same conversation goes on with it (T3 Code's provider
+    // switch, `onSwitch`); no new session and nothing sent until the next message.
+    if (live && onSwitch && (selection || current.issue.agent !== agent)) {
+      const switched = await hand(onSwitch, current.issue, agent, selection, meta(rest, scope));
+      if (switched?.outcome !== 'success') return switched ?? { outcome: 'error', message: 'The agent could not be changed.' };
+      return { outcome: 'success', issue: issues.get(id, { logLimit: 1 }).issue ?? switched.issue ?? current.issue };
+    }
+    if (live && current.issue.agent === agent) {
       return { outcome: 'no_op', message: 'The issue has this agent and its session already.', issue: current.issue };
     }
   }

@@ -330,6 +330,39 @@ export function createAgentSessions({ dsh, now = Date.now, log = console } = {})
     return { outcome: 'success', key, access };
   }
 
+  /** The session's model (of its own agent, or another agent's when the conversation switches); DSH applies it from the next turn. */
+  // Without a selection the agent's own default model, as start() picks it.
+  async function selectModel(key, agent, selection) {
+    const id = idOf(key);
+    if (!id) return clarify(`"${key}" is not a DSH session key (dsh:<id>).`);
+    if (!AGENTS[agent]) return clarify(`"${agent}" is not an agent. The agents are: ${Object.keys(AGENTS).join(', ')}.`);
+    if (selection !== undefined && (!selection?.provider || !selection?.model || !validIssueSelection(selection, agent))) return { outcome: 'needs_clarification', code: 'invalid_model' };
+    const entry = entries.get(id);
+    let catalog;
+    let defaults;
+    try {
+      catalog = await dsh.models();
+      defaults = await dsh.defaults?.(agent, { cwd: entry?.cwd, model: selection?.model });
+    } catch (error) { return failure(error, 'DSH could not read the agent configuration; try again.'); }
+    let chosen;
+    if (selection) {
+      const available = catalog.groups.find((group) => group.id === selection.provider)?.models.some((item) => item.id === selection.model);
+      chosen = available ? { provider: selection.provider, model: selection.model } : null;
+    } else {
+      chosen = modelFor(agent, catalog, defaults?.model);
+    }
+    if (!chosen) return { outcome: 'error', message: `${AGENTS[agent]} is not available.`, next: 'Check that it is installed and enabled in Settings > 供应商.' };
+    const selectedModel = catalog.groups.find((group) => group.id === chosen.provider)?.models.find((item) => item.id === chosen.model);
+    const effort = selection?.reasoningEffort ?? defaults?.effort ?? selectedModel?.reasoning?.defaultEffort;
+    if (selection?.reasoningEffort && !selectedModel?.reasoning?.efforts?.some((level) => level.id === selection.reasoningEffort)) {
+      return { outcome: 'needs_clarification', code: 'invalid_model' };
+    }
+    if (effort && (!selection && !selectedModel?.reasoning || selectedModel?.reasoning?.efforts?.some((level) => level.id === effort))) chosen.reasoningEffort = effort;
+    try { await dsh.selectModel(id, chosen); } catch (error) { return failure(error); }
+    if (entry) entry.agent = agent;
+    return { outcome: 'success', key, selection: chosen };
+  }
+
   async function stop(key) {
     const id = idOf(key);
     if (!id) return clarify(`"${key}" is not a DSH session key (dsh:<id>).`);
@@ -409,7 +442,7 @@ export function createAgentSessions({ dsh, now = Date.now, log = console } = {})
   };
 
   return {
-    start, send, setAccess, stop, close, resume, adopt, stateOf, snapshotOf, runner, reader,
+    start, send, setAccess, selectModel, stop, close, resume, adopt, stateOf, snapshotOf, runner, reader,
     forget(key) {
       const id = idOf(key);
       const entry = entries.get(id);

@@ -146,8 +146,9 @@ export function createInboxApi({ issues, collectors = () => null, forward = null
     return got?.record ?? null;
   }
 
-  function list({ tab = 'todo', filter = {}, limit, cursor } = {}) {
+  function list({ tab = 'todo', filter = {}, limit, cursor, summary = false } = {}) {
     if (!TABS.includes(tab)) return needs('Choose todo or done.', 'invalid_tab');
+    if (summary === true) return { outcome: 'success', total: inbox.tabCount(tab), unreadCount: inbox.unreadCount() };
     const span = SPAN[filter?.date?.[0]];
     // Counted back from the hour, so that the request, and with it the list, does not change at every look.
     const since = span ? Math.floor(now() / HOUR) * HOUR - span : undefined;

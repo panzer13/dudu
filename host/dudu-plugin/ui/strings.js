@@ -14,6 +14,7 @@ const NEEDS_YOU_COLORS = {
 const CONVERSATION_FIND = { label: '搜索当前会话', empty: '无匹配', previous: '上一处', next: '下一处' };
 
 const en = {
+  codexSpeed: { standard: 'Standard', priority: 'Fast', ultrafast: 'Ultrafast' },
   conversationFind: { label: 'Search this conversation', empty: 'No matches', previous: 'Previous match', next: 'Next match' },
   needsYouColors: {
     mist: 'Mist blue', indigo: 'Indigo', teal: 'Teal', mauve: 'Mauve', 'rose-gray': 'Rose gray', slate: 'Slate', gold: 'Gold',
@@ -177,6 +178,7 @@ const en = {
   // The dashboard. "Edit layout", "Add widget", "Restore default" and "Done" are the design's words; the rest is mine (NEW).
   dashboard: {
     menu: 'Dudu menu', // NEW
+    updatePlugin: 'Update', updatingPlugin: 'Updating',
     editLayout: 'Edit layout', editHint: 'Drag to move, pull an edge to resize', addWidget: 'Add widget', restoreDefault: 'Restore default', done: 'Done', // the hint is the design's line
     settings: 'Settings', board: 'Dashboard', remove: 'Remove widget', addTitle: 'Add widget', addDescription: 'Pick a widget to put on the dashboard.', added: 'Added',
     searchWidgets: 'Search widgets', fullWidth: 'Full width', fullHeight: 'Full height', // design/ui.html gallery; Chinese translations await review; Full height is NEW (2026-11-01)
@@ -401,6 +403,7 @@ const en = {
   },
   attachments: { download: 'Download', copyImage: 'Copy image', copyLink: 'Copy link' }, // NEW: issue attachment controls, pending wording review
   issuePin: { on: 'Pin', off: 'Unpin' },
+  handoff: { pending: 'Context handoff pending', done: 'Context handoff', switchTitle: 'Switch agent', switchBody: 'Switching agents triggers a context handoff', confirm: 'Confirm' }, // NEW: T3 Code's two rows: before the next message (at the end of the conversation) and above the message that carried it
   noAgent: 'No agent',
   today: 'Today',
   // NEW: the hint shown when the mouse rests on a due date (the doc asks for date and days left or overdue).
@@ -434,12 +437,21 @@ const en = {
     guideInstallBefore: 'On iOS, search the App Store for “', guideAppName: 'Dudu - Multi-Agent Assistant',
     guideInstallAfter: '”, or install the latest version through TestFlight. On Android, install the apk from GitHub Release.',
     guideOpen: 'Open Dudu and tap “Scan pairing code”', guideScan: 'Tap “Generate QR code” at the top right and scan it with Dudu',
-    guideNetwork: 'When the phone and the computer are on the same network, pair over the LAN address; otherwise add a public address under “Connection addresses” first.',
+    guideNetwork: 'When the phone and the computer are on the same network, pair over the LAN address; otherwise add a public address under “Connection addresses” first, or turn on Relay.',
     scanHint: 'Tap “Scan pairing code” and point it at the QR code below',
+    // NEW (2026-12-09, updated 2026-12-10): Relay, the card of Phone control that lets the phone reach this computer from any network (docs/relay.md). The Chinese is approved by the owner
+    // (`.local/designs/relay-desktop-confirm-2026-12-10/boards/board-v4.png`), the English is the agent's. Its address is not shown anywhere.
+    relay: 'Relay', relayIntro: 'A free relay server that lets the phone connect to Dudu on this computer at any time',
+    relayConnecting: 'Connecting…', relayConnected: 'Connected',
+    relayConfirmTitle: 'Turn on Relay?', relayConfirmBody: 'Data goes via Dudu’s relay server. Text only, no images or videos',
+    relayTurnOn: 'Turn on',
+    // NEW (2026-12-10): delete confirmation for manually added connection addresses in Phone control (`.local/designs/public-address-delete-2026-12-10/boards/board-v1.png`, option B; Chinese title and body approved).
+    removeRouteTitle: 'Confirm deletion', removeRouteBody: (address) => `Remove ${address}`,
   },
 };
 
 const zh = {
+  codexSpeed: { standard: 'Standard', priority: 'Fast', ultrafast: 'Ultrafast' },
   conversationFind: CONVERSATION_FIND,
   needsYouColors: NEEDS_YOU_COLORS,
   tasks: {
@@ -555,6 +567,7 @@ const zh = {
   },
   addTo: (name) => `在${name}中新建事项`, lane: { options: '列选项', collapse: '折叠列', expand: '展开列' },
   dashboard: {
+    updatePlugin: '更新', updatingPlugin: '正在更新',
     menu: '嘟嘟菜单', // NEW
     editLayout: '编辑版面', editHint: '拖动移动，拉边调整大小', addWidget: '添加小组件', restoreDefault: '恢复默认', done: '完成', settings: '设置', board: '仪表盘',
     remove: '移除小组件', addTitle: '添加小组件', addDescription: '选择要放到仪表盘上的小组件。', added: '已添加', add: '添加', source: (name) => `来自 ${name}`,
@@ -736,6 +749,7 @@ const zh = {
       memory_remember: '已记录', memory_forget: '已忘记', connector_register: '已添加连接器', collector_register: '已添加收集器', dashboard_add: '已添加小组件', dashboard_remove: '已移除小组件', dashboard_reset: '已恢复版面' },
   },
   issuePin: { on: '置顶', off: '取消置顶' },
+  handoff: { pending: '待交接', done: '已交接', switchTitle: '切换智能体', switchBody: '切换智能体会触发会话交接', confirm: '确认' }, // the owner's words (2026-12-09: 「嘟嘟也区分待交接已交接」)
   noAgent: '未分配', today: '今天', dueIn: (n) => `${n} 天后`, overdue: (n) => `逾期 ${n} 天`, empty: '没有事项', loadFailed: '事项没能加载', retry: '重试',
   shell: {
     unavailable: '连接暂时不可用。', reading: '正在读取连接配置…', loading: '正在读取…', busy: '处理中…', phone: '手机控制',
@@ -753,8 +767,15 @@ const zh = {
     guideInstallBefore: 'iOS 在 App Store 搜索「', guideAppName: 'Dudu-多智能体协作助手',
     guideInstallAfter: '」，也可以通过 TestFlight 安装最新版；安卓从 GitHub Release 安装 apk。',
     guideOpen: '打开嘟嘟，点「扫描配对码」', guideScan: '点右上角的「生成二维码」，用嘟嘟扫描',
-    guideNetwork: '手机和电脑在同一个网络时，用内网地址配对；不在同一个网络，请先在「连接地址」里添加公网地址。',
+    guideNetwork: '手机和电脑在同一个网络时，用内网地址配对；不在同一个网络，请先在「连接地址」里添加公网地址，或开启 Relay。',
     scanHint: '点「扫描配对码」，对准下面的二维码',
+    // NEW (2026-12-09, updated 2026-12-10), see the English
+    relay: 'Relay', relayIntro: '免费中继服务器，让手机可以随时连接到这台电脑的 Dudu',
+    relayConnecting: '正在连接…', relayConnected: '已连接',
+    relayConfirmTitle: '确认开启', relayConfirmBody: '数据将经过 Dudu 的中继服务器，只支持文字，不支持图片和视频',
+    relayTurnOn: '开启',
+    // NEW (2026-12-10), see the English
+    removeRouteTitle: '确认删除', removeRouteBody: (address) => `将移除 ${address}`,
   },
 };
 

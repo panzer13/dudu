@@ -16,6 +16,11 @@ const DEFAULT_NAMES = {
   in_review: ['In Review', '待审核'], done: ['Done', '已完成'], canceled: ['Canceled', '已取消'],
 };
 
+export function statusChoices(statuses) {
+  return statuses.filter((status) => !status.archived)
+    .map(({ id, type, name, color, iconProgress, isDefault }) => ({ id, type, name, color, iconProgress, isDefault }));
+}
+
 export function migrateWorkflow(db) {
   db.exec(`
     CREATE TABLE issue_statuses (

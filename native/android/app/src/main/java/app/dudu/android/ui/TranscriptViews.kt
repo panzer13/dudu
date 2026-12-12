@@ -1,6 +1,7 @@
 package app.dudu.android.ui
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -21,17 +22,26 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.res.imageResource
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.dudu.android.R
@@ -300,7 +310,7 @@ internal fun ToolCallRow(call: JSONObject, session: Session, open: (JSONObject) 
     val reference = session.transcript?.optJSONObject("tools")?.optJSONObject(call.optString("id"))
     val status = reference?.nullableString("status") ?: call.nullableString("status")
     val color = if (status == "error") MaterialTheme.colorScheme.error else chatTertiary()
-    val seq = reference?.optLong("seq", -1) ?: call.optLong("seq", -1)
+    val seq = reference?.optLong("seq", -1)?.takeIf { it >= 0 } ?: call.optLong("seq", -1)
     Row(Modifier.fillMaxWidth().heightIn(min = 24.dp).testTag("chat-process-call")
         .clickable(enabled = seq >= 0 && !session.cached, role = Role.Button) { open(call) },
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -330,6 +340,115 @@ internal fun TimeSeparated(time: Long?, content: @Composable () -> Unit) {
         Text(transcriptClock(time, appLocale()), Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 4.dp),
             fontSize = 13.sp, color = chatTertiary(), textAlign = TextAlign.Center)
         content()
+    }
+}
+
+/**
+ * The row of an owner's message that carried an agent switch (`conversation.handoff`): the strip of the switch directly above the message, in the same row of the history and 18 dp apart, as the row
+ * stacks its time over it (`TimeSeparated`, the iPhone's row `VStack(spacing: 18)`), so a time over the row stays above both. A message without a handoff is drawn as it is.
+ */
+@Composable
+internal fun HandoffAbove(handoff: Handoff?, content: @Composable () -> Unit) {
+    if (handoff == null) { content(); return }
+    Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
+        HandoffStrip(handoff)
+        content()
+    }
+}
+
+/**
+ * The line of an agent switch, the Desktop's ⇄ 已交接 row as the owner chose it for the phones (C of `.local/designs/phone-handoff-strip-2026-12-09/`): a hairline, ⇄ 已交接, the agent before → the agent
+ * now, a hairline. 24 dp high, one line that never wraps, with no touch of its own. It spans the history's side margins. Its words are the 13 sp of the time over a row in the tertiary grey (the word in
+ * medium weight); the marks are the agents' own (`AgentLogo`, 14 dp) and the names are as the computer sent them, in the conversation's ink for every agent (owner, 2026-12-09). What is too wide gives way in this order: the two hairlines, with
+ * their 8 dp gaps, shrink to nothing; then the names are cut with … (`HandoffAgents`); the word, the marks and the arrow stay whole. One element for TalkBack, described by the switch.
+ */
+@Composable
+internal fun HandoffStrip(handoff: Handoff) {
+    val tertiary = chatTertiary()
+    val rule = chatDivider()
+    val description = stringResource(R.string.handoff_description, handoff.from.name, handoff.to.name)
+    Row(Modifier.fillMaxWidth().heightIn(min = 24.dp).clearAndSetSemantics { contentDescription = description },
+        verticalAlignment = Alignment.CenterVertically) {
+        HorizontalDivider(Modifier.weight(1f).padding(end = 8.dp), thickness = .5.dp, color = rule)
+        // Not weighted, so it is measured before the hairlines, which take what is left of the width.
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            StrokeGlyph(13.dp, tertiary, arrowRightLeft)
+            Spacer(Modifier.width(6.dp))
+            Text(stringResource(R.string.handoff), fontSize = 13.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium, color = tertiary,
+                maxLines = 1, softWrap = false)
+            Spacer(Modifier.width(8.dp))
+            HandoffAgents(handoff.from, handoff.to, chatInk(), tertiary)
+        }
+        HorizontalDivider(Modifier.weight(1f).padding(start = 8.dp), thickness = .5.dp, color = rule)
+    }
+}
+
+/** An agent of the strip: its mark at 14 dp, 6 dp, then its name on one line in 13 sp, cut with … when it has less room than it needs. */
+@Composable
+private fun HandoffEnd(side: HandoffSide, ink: Color) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        AgentLogo(side.agent, 14)
+        Spacer(Modifier.width(6.dp))
+        Text(side.name, fontSize = 13.sp, lineHeight = 18.sp, color = ink, maxLines = 1, softWrap = false,
+            overflow = TextOverflow.Ellipsis)
+    }
+}
+
+/**
+ * The agent before, an arrow of 12 dp with 10 dp on each side, and the agent now. The arrow and the marks keep their width; the names share what is left. Nothing is cut while both fit; when they
+ * do not, the one that needs less than half keeps all it needs and the other is cut to the rest, and two that both need more are cut to half each (a plain Row would cut the later one first,
+ * or give each half and cut a long name next to a short one that left room).
+ */
+@Composable
+private fun HandoffAgents(from: HandoffSide, to: HandoffSide, ink: Color, arrow: Color) {
+    Layout(content = {
+        HandoffEnd(from, ink)
+        Box(Modifier.padding(horizontal = 10.dp)) { StrokeGlyph(12.dp, arrow, arrowRight) }
+        HandoffEnd(to, ink)
+    }) { measurables, constraints ->
+        val middle = measurables[1].measure(Constraints(maxHeight = constraints.maxHeight))
+        val room = (constraints.maxWidth - middle.width).coerceAtLeast(0)
+        val wantFrom = measurables[0].maxIntrinsicWidth(constraints.maxHeight)
+        val wantTo = measurables[2].maxIntrinsicWidth(constraints.maxHeight)
+        val half = room / 2
+        val widthFrom = when {
+            wantFrom + wantTo <= room || wantFrom <= half -> wantFrom
+            wantTo <= half -> room - wantTo
+            else -> half
+        }
+        val widthTo = if (wantFrom + wantTo <= room) wantTo else room - widthFrom
+        val first = measurables[0].measure(Constraints(maxWidth = widthFrom, maxHeight = constraints.maxHeight))
+        val last = measurables[2].measure(Constraints(maxWidth = widthTo, maxHeight = constraints.maxHeight))
+        val height = maxOf(first.height, middle.height, last.height)
+        layout(first.width + middle.width + last.width, height) {
+            first.placeRelative(0, (height - first.height) / 2)
+            middle.placeRelative(first.width, (height - middle.height) / 2)
+            last.placeRelative(first.width + middle.width, (height - last.height) / 2)
+        }
+    }
+}
+
+/** Lucide's `arrow-right-left` and `arrow-right` (lucide-react 1.65.0), as the points of their straight strokes in the 24 × 24 box. */
+private val arrowRightLeft = listOf(
+    listOf(16f to 3f, 20f to 7f, 16f to 11f), listOf(20f to 7f, 4f to 7f),
+    listOf(8f to 21f, 4f to 17f, 8f to 13f), listOf(4f to 17f, 20f to 17f))
+private val arrowRight = listOf(listOf(5f to 12f, 19f to 12f), listOf(12f to 5f, 19f to 12f, 12f to 19f))
+
+/**
+ * A Lucide glyph of straight strokes, drawn from its 24 × 24 source with round ends and joins. `strokeWidth` is in the units of that box, as Lucide's own prop is, so the line scales with the glyph:
+ * 1.8 is 0.98 dp at 13 dp, the line of the Desktop's row and of the picture the owner chose. (The bitmaps of `DuduGlyphs` are made at Lucide's 2.)
+ */
+@Composable
+private fun StrokeGlyph(side: Dp, color: Color, strokes: List<List<Pair<Float, Float>>>, strokeWidth: Float = 1.8f) {
+    Canvas(Modifier.size(side)) {
+        val unit = size.minDimension / 24f
+        val line = Stroke(width = strokeWidth * unit, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        strokes.forEach { points ->
+            drawPath(Path().apply {
+                moveTo(points[0].first * unit, points[0].second * unit)
+                points.drop(1).forEach { lineTo(it.first * unit, it.second * unit) }
+            }, color, style = line)
+        }
     }
 }
 

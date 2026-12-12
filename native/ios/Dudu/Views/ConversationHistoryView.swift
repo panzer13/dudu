@@ -144,7 +144,7 @@ struct ConversationHistoryView<Content: View>: View {
         .scrollDismissesKeyboard(.interactively)
         .accessibilityIdentifier("chat.history")
         // OpenClaw `ChatView.handleTranscriptDistanceChange`.
-        .onScrollGeometryChange(for: CGFloat.self) { geometry in
+        .onChatScrollGeometryChange(hub: scroll.legacyScroll, key: "history.distance", for: CGFloat.self) { geometry in
             geometry.contentSize.height - geometry.visibleRect.maxY
         } action: { _, distanceFromBottom in
             let isAtLiveEdge = distanceFromBottom <= 48
@@ -152,7 +152,7 @@ struct ConversationHistoryView<Content: View>: View {
             scroll.isAtLiveEdge = isAtLiveEdge
             scroll.hasNewerContentBelow = !isAtLiveEdge
         }
-        .onScrollGeometryChange(for: Bool.self) { geometry in
+        .onChatScrollGeometryChange(hub: scroll.legacyScroll, key: "history.away", for: Bool.self) { geometry in
             // While the keyboard is up, a reader who is not following must be measured against the viewport
             // they were actually reading at, not the one the keyboard just shrank it to: shrinking alone must
             // not swing this away-from-end reading across its threshold over content that never moved.
@@ -166,7 +166,7 @@ struct ConversationHistoryView<Content: View>: View {
         }
         // Every change of the geometry, the first one of a conversation that opens at its end included: a `Bool` of its own is told only when it flips, and a history that
         // opens and stays at its end would never say so (the read receipt waits for it).
-        .onScrollGeometryChange(for: HistoryGeometry.self) { HistoryGeometry($0) } action: { _, geometry in
+        .onChatScrollGeometryChange(hub: scroll.legacyScroll, key: "history.geometry", for: HistoryGeometry.self) { HistoryGeometry($0) } action: { _, geometry in
             lastGeometry.value = geometry
             if !keyboardVisible { scroll.stableViewportHeight = geometry.visibleHeight }
             let atEnd = geometry.isAtEnd
@@ -175,8 +175,8 @@ struct ConversationHistoryView<Content: View>: View {
                 onLatestVisibilityChange(atEnd)
             }
         }
-        .onScrollPhaseChange { _, phase, context in
-            handleScrollPhase(phase, geometry: context.geometry)
+        .onChatScrollPhaseChange(hub: scroll.legacyScroll, key: "history.phase") { _, phase, metrics in
+            handleScrollPhase(phase, geometry: metrics)
         }
         .chatBehaviorProbeScroll()
         .onChange(of: jumpToken) { _, _ in jumpToLatest() }
@@ -201,7 +201,7 @@ struct ConversationHistoryView<Content: View>: View {
     }
 
     /// OpenClaw `ChatView.handleTranscriptScrollPhase` (iOS), with Dudu's rule for where a drag lands.
-    private func handleScrollPhase(_ phase: ScrollPhase, geometry: ScrollGeometry) {
+    private func handleScrollPhase(_ phase: ChatScrollPhase, geometry: ChatScrollMetrics) {
         if phase == .interacting {
             // The owner takes the chat in hand: the end of the thread is the end again.
             if cardFromTop { cardFromTop = false }
@@ -260,7 +260,7 @@ struct ConversationHistoryView<Content: View>: View {
     }
 }
 
-private extension ScrollGeometry {
+private extension ChatScrollMetrics {
     /// The frame less the top bar and the keyboard (`ChatScrollPosition.visibleHeight`).
     var visibleHeight: CGFloat {
         ChatScrollPosition.visibleHeight(containerHeight: containerSize.height, topInset: contentInsets.top, bottomInset: contentInsets.bottom)
@@ -281,7 +281,7 @@ private struct HistoryGeometry: Equatable {
     let topInset: CGFloat
     let bottomInset: CGFloat
 
-    init(_ geometry: ScrollGeometry) {
+    init(_ geometry: ChatScrollMetrics) {
         contentHeight = geometry.contentSize.height
         contentOffset = geometry.contentOffset.y
         viewportHeight = geometry.containerSize.height

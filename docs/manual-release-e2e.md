@@ -76,6 +76,12 @@ run_simulator_flow image -dudu-review-chat-image
 DUDU_ANDROID_TEST_CASES=nativeMemorySettingsShowsComputerData npm run android:e2e
 ```
 
+## Relay 真机验收（本版涉及 Relay 时）
+
+1. 在测试电脑的 Desktop 插件中开启 Relay，核对标题旁的 16 位 ID、复制后的勾号，以及关闭后 ID 和按钮一起隐藏。再次开启，确认 ID 与之前一致。由机主在 DSH 手动生成配对码。
+2. 用 iPhone 和 Android 候选版分别走蜂窝网络首次扫码，确认连接详情显示「已连接 · Relay」。收发文字，断网再恢复后继续同一会话。用一张手机尚未加载的照片核对文字模式的占位和禁用的照片入口。
+3. 用加入白名单的测试电脑重新连接，两端分别收图、打开大图、发图，再验证视频与普通文件双向收发。用该电脑的完整 ID 核对采样期间的流量增量。恢复局域网并重新连接后，核对直连的媒体功能。
+
 ## 验收记录
 
 在发布分支的 `docs/manual-e2e/<version>.md` 记录候选提交、日期、插件与 DSH 版本、iOS 和安卓的版本及 build。逐项记下操作、预期、实测、证据和结果（通过、失败或待补验）。注明用了哪些测试替身，以及定向自动检查、全量套件和 CI 的实际状态。截图和日志可放在 `.local/manual-e2e/<version>-<commit>/`，提交到仓库的记录只包含脱敏后的内容。

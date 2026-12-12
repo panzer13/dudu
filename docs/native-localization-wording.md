@@ -44,6 +44,8 @@
 | @ 后面还要写要说的话。 | Add a message after the mention. | 复用 detail.messageErrors.empty_request | AssistantComposer.swift |
 | API 密钥无效 | Invalid API key | 新增，待审 | ConversationFeatureViews.swift |
 | DSH 进程在本轮完成前退出（例如被强制结束、崩溃或关闭超时），重新启动后本轮已中止。未完成的工具调用结果未知。 | DSH exited before this turn finished, for example after a force quit, crash, or shutdown timeout. The turn was aborted on restart. Results of unfinished tool calls are unknown. | 新增，待审 | ConversationFeatureViews.swift |
+| Relay 模式下无法打开此页面 | This page can’t be opened over Relay. | 中文为主人 2026-12-10 指定（两句顶部胶囊「Relay 模式下无法传输图片 / 视频」的同一句式）；英文新增，待审 | TopToast.swift；FeatureKit.kt（走普通 Relay 时点到要打开网页的入口，原先显示「页面未能打开」） |
+| 本月 Relay 流量已用完 | This month’s Relay traffic is used up. | 中文为主人 2026-12-10 在三个候选里选定；英文新增，待审 | ConnectionModels.swift；Home.kt（Relay 回 429 QUOTA：这台电脑本月的流量用完。原先显示通用的「电脑暂时无法完成请求。」） |
 | Token 用量 | Token usage | 新增，待审 | ConversationFileStorage.swift |
 | [图片] | [Image] | 新增，待审 | native-bridge.mjs |
 | 每周 | Weekly | 新增，待审 | Quota.swift |
@@ -730,7 +732,7 @@
 | 需要登录 | Needs sign-in | 复用 settings.connectorsPage.state.needsLogin | native-settings.mjs |
 | 需要相机权限才能扫描配对码。 | Camera access is required to scan the pairing code. | 新增，待审 | QRScannerView.swift |
 | 青色 | Teal | 复用 labels.colors.teal | IssuePropertyIcons.swift |
-| 页面未能打开 | Could not open the page | 新增，待审 | EmbeddedPageSession.swift |
+| 页面未能打开 | Could not open the page | 新增，待审；现在只用于页面真的没能加载（Relay 下点网页入口改用「Relay 模式下无法打开此页面」） | EmbeddedPageSession.swift；Embedded.kt |
 | 页面请求未能完成。 | The page request could not be completed. | 新增，待审 | Navigation or embedded pages |
 | 项目 | Project | 复用 fields.project | ChatView.swift、IssueActionsSheet.swift、IssueCreationPickers.swift、NewIssueSheet.swift、WorkPanelView.swift、native-settings.mjs |
 | 项目名称 | Project name | 新增，待审 | IssueCreationPickers.swift |

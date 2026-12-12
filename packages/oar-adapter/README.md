@@ -70,6 +70,7 @@ are grouped by implementation area because several features share session module
 | `process-ownership.patch` | Exit/signal cleanup and idle hook removal |
 | `crash-recovery.patch` | Private Claude process identities and verified orphan recovery before resume |
 | `model-listing-sessions.patch` | Delete Kimi model probes and keep CodeBuddy model probes in memory |
+| `codex-history.patch` | Codex `injectHistory(items)`: `thread/inject_items`, for T3 Code-style context handoffs (2026-12-09) |
 
 ## Upstream provenance
 

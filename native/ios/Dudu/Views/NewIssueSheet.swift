@@ -288,10 +288,10 @@ struct NewIssueSheet: View {
                 Divider()
                 Button { choose(.due) } label: { DuduLabel(L10n.text("截止日期"), icon: .dueDate, ink: 16) }
                 Button { choose(.parent) } label: { DuduLabel(L10n.text("设置父事项…"), icon: .open, ink: 16) }
-                // Pictures are offered only where the computer can keep them (an older plugin does not say so), and the row greys out at nine.
+                // Pictures are offered only where the computer can keep them (an older plugin does not say so), and the row greys out at nine, and through Relay (text only: the pictures travel inside `issue.create`).
                 if options?.attachments == true {
                     Button { choosePhotos() } label: { DuduLabel(L10n.text("添加图片"), icon: .plus, ink: 16) }
-                        .disabled(draft.photos.count >= PhotoAttachments.maximumPhotoCount)
+                        .disabled(draft.photos.count >= PhotoAttachments.maximumPhotoCount || !store.allowsImages)
                         .accessibilityIdentifier("newissue.more.photos")
                 }
             } label: {
@@ -322,13 +322,15 @@ struct NewIssueSheet: View {
     private var addPhotoTile: some View {
         Button { choosePhotos() } label: {
             DuduIcon(.plus, size: 24, strokeWidth: 1.5)
-                .foregroundStyle(DuduStyle.chatInk)
+                // Through Relay (text only) no picture is added: the same grey as the chat box's tiles when they cannot be used.
+                .foregroundStyle(store.allowsImages ? DuduStyle.chatInk : DuduStyle.muted)
                 .frame(width: AttachmentTile.size, height: AttachmentTile.size)
                 .background(DuduStyle.sheet, in: AttachmentTile.shape)
                 .overlay { AttachmentTile.shape.stroke(DuduStyle.chatBorder, lineWidth: 0.5) }
                 .contentShape(AttachmentTile.shape)
         }
         .buttonStyle(DuduQuietPressStyle())
+        .disabled(!store.allowsImages)
         .accessibilityLabel(L10n.text("添加图片"))
         .accessibilityIdentifier("newissue.photos.add")
     }
@@ -472,6 +474,7 @@ struct NewIssueSheet: View {
     #endif
 
     private func choosePhotos() {
+        guard store.allowsImages else { return }
         focusedField = nil
         photosSkipped = false
         isPhotoPickerPresented = true

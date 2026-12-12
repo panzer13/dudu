@@ -126,14 +126,25 @@ export async function startAndroidFixture({ port = 0, reviewResponses = {} } = {
       return `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head>
         <body><h1>Fixture embedded page</h1><p id="result">Loading</p><script src="fixture.js"></script></body></html>`;
     },
-    resourceHttp: async () => { pageReads.push('resource'); return { mimeType: 'application/javascript', data: Buffer.from(`
-      Promise.all([fetch('rpc',{method:'POST',headers:{'Content-Type':'application/json','X-Dudu-Page':'1'},
-        body:JSON.stringify({method:'web.invoke',params:{method:'fixture'}})}).then(r=>r.json()),
-        fetch('/fixture/outside').then(r=>r.status)]).then(([r,status])=>{
-          window.fixtureResult={text:r.text,status,cookie:document.cookie};
-          document.getElementById('result').innerText=r.text+' '+status;
-        });`) }; },
-    dispatch: async method => { pageReads.push(method); return { text: 'Scoped page ready' }; },
+    resourceHttp: async ({ path }) => {
+      if (!path.endsWith('/fixture.js')) fail('NOT_FOUND');
+      pageReads.push('resource');
+      return { mimeType: 'application/javascript', data: Buffer.from(`
+        (async () => {
+          const reply = await window.__DSH_TRANSPORT__.rpc.call('/api', 'pluginManager/list', { args: {} });
+          const { status } = await fetch('/fixture/outside');
+          const blocked = await fetch('/ui/other/').then(() => false, () => true);
+          window.fixtureResult = { reply, status, blocked, cookie: document.cookie };
+          document.getElementById('result').innerText = reply.value?.text ?? 'RPC failed';
+          await window.__DUDU_NATIVE__.ready();
+        })();`) };
+    },
+    dispatch: async (method, params) => {
+      pageReads.push(method);
+      if (method === 'web.close') return {};
+      if (method !== 'web.invoke' || params.endpoint !== 'pluginManager/list') fail('BAD_REQUEST');
+      return { ok: true, value: { text: 'Scoped page ready' } };
+    },
     closeConnection: async () => {},
   } });
   function detail(id, watchId) {

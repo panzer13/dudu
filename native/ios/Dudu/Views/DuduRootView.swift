@@ -333,7 +333,7 @@ struct DuduRootView: View {
             isBoardSearching = false
             boardSearch.reset()
         }
-        .onChange(of: "\(notifications.target?.id.uuidString ?? "")/\(store.isRestoring)/\(store.status)/\(store.navigationAvailability)/\(store.navigation.sidebar.count)", initial: true) { _, _ in
+        .onChange(of: "\(notifications.target?.id.uuidString ?? "")/\(store.isRestoring)/\(store.status)/\(isBoardTransitioning)", initial: true) { _, _ in
             Task { await openCollectorNotification() }
         }
         .onChange(of: pageConnectionKey, initial: true) { _, key in
@@ -345,6 +345,7 @@ struct DuduRootView: View {
             // A board the phone wrote while it was woken in the background (`BoardWake`) is shown at once, before the connection is back.
             if phase == .active { Task { await board.adoptNewerSnapshot() } }
         }
+        .task(id: store.activeComputer?.id) { await store.restoreStatuses() }
         .onChange(of: store.status) { _, status in
             if status != .connected { pagePool.discardReleasedPages() }
         }
@@ -370,6 +371,9 @@ struct DuduRootView: View {
             // Back from a conversation to the search page: what its rows say (a red dot, the time) may have changed while it was read.
             else if isBoardSearching { boardSearch.retry() }
         }
+        .onChange(of: navigation.root.showsChat, initial: true) { _, shows in
+            store.setConversationOpen(shows)
+        }
         .onReceive(store.visibleSessionReads) { receipt in
             board.receiveVisibleRead(receipt, using: store)
         }
@@ -385,7 +389,14 @@ struct DuduRootView: View {
             async let navigation: Void = store.refreshNavigation()
             async let count: Void = collector.refreshCount(using: store)
             async let taskList: Void = tasks.refresh(using: store)
-            _ = await (navigation, count, taskList)
+            async let workspaces: Void = store.supportsBoardSync ? store.refreshWorkspaces() : ()
+            _ = await (navigation, count, taskList, workspaces)
+        }
+        .task(id: destination.showsChat && store.status == .connected && store.supportsBoardSync ? store.connectionRevision : nil) {
+            guard destination.showsChat, store.status == .connected, store.supportsBoardSync else { return }
+            async let workspaces: Void = store.refreshWorkspaces()
+            await store.refreshCatalog()
+            await workspaces
         }
         // A native TabView covers inactive roots. Keep shared badge facts current
         // outside those roots' appearance-scoped tasks.
@@ -393,10 +404,12 @@ struct DuduRootView: View {
             guard scenePhase == .active, store.status == .connected else { return }
             var firstRead = true
             while !Task.isCancelled {
-                async let inbox: Void = collector.refreshCount(using: store)
+                let asksInbox = firstRead || Date().timeIntervalSince(collector.lastCountRefresh) >= (store.supportsListUpdates ? 30 : 5) - 0.5
+                async let inbox: Void = asksInbox ? collector.refreshCount(using: store) : ()
                 // The computer says when the board changes (`board.changed`, below); once it has, this is only the safety net, asked for when nothing has read the board for 30 s.
                 // Until then, and with a computer that does not say so, it is the timer of old: every 5 s.
-                if firstRead || Date().timeIntervalSince(board.lastRefreshAt) >= (store.boardPushSeen ? 30 : 5) - 0.5 {
+                let needsBoardRead = !store.supportsBoardSync || board.needsSyncRecovery
+                if firstRead || needsBoardRead && Date().timeIntervalSince(board.lastRefreshAt) >= (store.boardPushSeen ? 30 : 5) - 0.5 {
                     firstRead = false
                     await board.refresh(using: store)
                 }
@@ -404,9 +417,34 @@ struct DuduRootView: View {
                 do { try await Task.sleep(for: .seconds(5)) } catch { return }
             }
         }
-        .onReceive(store.boardChanges) { _ in
+        .onReceive(store.boardChanges) { update in
             guard scenePhase == .active, store.status == .connected else { return }
-            Task { await board.refresh(using: store) }
+            let connection = store.connectionRevision
+            Task {
+                guard connection == store.connectionRevision else { return }
+                await board.refresh(using: store, update: update)
+            }
+        }
+        .onChange(of: store.inboxPages, initial: true) { _, _ in
+            collector.restorePages(using: store)
+        }
+        .onReceive(store.inboxChanges) { updates in
+            guard scenePhase == .active, store.status == .connected else { return }
+            let connection = store.connectionRevision
+            if store.supportsBoardSync, updates["todo"] == nil {
+                Task {
+                    guard connection == store.connectionRevision else { return }
+                    await collector.refreshCount(using: store)
+                }
+            }
+            for tab in CollectorTab.allCases {
+                if let update = updates[tab.rawValue] {
+                    Task {
+                        guard connection == store.connectionRevision else { return }
+                        await collector.refresh(tab, using: store, update: update)
+                    }
+                }
+            }
         }
         .onChange(of: store.showsConnectionGuide) { _, showsGuide in
             if showsGuide {
@@ -655,8 +693,8 @@ struct DuduRootView: View {
                 : DuduLayout.toolbarHeight + (showsBoardConnectionNotice
                     ? BoardConnectionNotice.toolbarSpacing + BoardConnectionNotice.height : 0),
             isActive: isActive,
-            onOpen: { issue, trace in await openIssue(issue, trace: trace) },
-            onOpenAssistant: { trace in await openHomeAssistant(trace: trace) },
+            onOpen: { issue, position, trace in await openIssue(issue, position: position, trace: trace) },
+            onOpenAssistant: { position, trace in await openHomeAssistant(position: position, trace: trace) },
             onDetail: { issue in issueDetail = issue }
         )
         .id(store.activeComputer?.id)
@@ -1128,7 +1166,6 @@ struct DuduRootView: View {
                 DuduLabel(L10n.text("事项"), icon: .plus, ink: 17)
             }
             .accessibilityIdentifier("board.new")
-            Divider()
             Button {
                 dismissKeyboard()
                 showsQuota = true
@@ -1136,7 +1173,6 @@ struct DuduRootView: View {
                 DuduLabel(L10n.text("额度"), icon: .quota, ink: 17)
             }
             .accessibilityIdentifier("board.quota")
-            Divider()
             Button {
                 dismissKeyboard()
                 showsBoardProperties = true
@@ -1167,9 +1203,11 @@ struct DuduRootView: View {
                 onDetailIssue: { issueDetail = $0 },
                 onOpenIssue: { id in Task { await openIssueConversation(id: id) } },
                 onOpenSession: { sessionID in
-                    guard let session = store.sessions.first(where: { $0.id == sessionID }) else { return }
-                    showConversation(returningToHome: true)
-                    Task { await store.selectSession(session) }
+                    Task {
+                        guard let session = await store.findSession(sessionID) else { return }
+                        showConversation(returningToHome: true)
+                        await store.selectSession(session)
+                    }
                 }
             )
             .transition(.opacity)
@@ -1186,14 +1224,14 @@ struct DuduRootView: View {
     private func openSearchedConversation(_ entry: BoardConversation) {
         dismissKeyboard()
         guard let issue = entry.issue else {
-            Task { await openHomeAssistant(trace: BoardOpenTrace()) }
+            Task { await openHomeAssistant(position: entry.messagePosition, trace: BoardOpenTrace()) }
             return
         }
         if issue.agent == nil {
             board.report?(DuduToastMessage(text: L10n.text("请分配智能体"), kind: .information))
             return
         }
-        Task { await openIssue(issue, trace: BoardOpenTrace()) }
+        Task { await openIssue(issue, position: entry.messagePosition, trace: BoardOpenTrace()) }
     }
 
     /// The tasks page's "+": the editor of a new task, which the page presents.
@@ -1334,9 +1372,11 @@ struct DuduRootView: View {
                 .padding(.top, DuduScrollEdges.usesSystemEffect ? 0 : safeAreaTop)
         case .tasks:
             TasksView(model: tasks, store: store, topInset: toolbarInset) { sessionID in
-                guard let session = store.sessions.first(where: { $0.id == sessionID }) else { return }
-                showConversation(returningToHome: true)
-                Task { await store.selectSession(session) }
+                Task {
+                    guard let session = await store.findSession(sessionID) else { return }
+                    showConversation(returningToHome: true)
+                    await store.selectSession(session)
+                }
             }
         case .duduSettings:
             NativeSettingsView(navigator: settingsNav, store: store, topInset: toolbarInset) { pageToast = $0 }
@@ -1360,6 +1400,14 @@ struct DuduRootView: View {
         sidebarNavigationRevision &+= 1
         guard target != .unsupported else {
             store.notice = L10n.text("手机端暂不支持「{0}」", "\(item.title)")
+            return
+        }
+        if case .web = target, store.isTextOnly {
+            TopToast.shared.showWebPageUnavailable()
+            return
+        }
+        if target == .dshSettings {
+            presentedSheet = .dshSettings
             return
         }
         if case let .web(page, _) = target, page.needsSession, store.selectedSession == nil {
@@ -1452,14 +1500,12 @@ struct DuduRootView: View {
         }
         if store.activeComputer?.id != computer.id { await store.selectComputer(computer) }
         guard !Task.isCancelled, notifications.target?.id == target.id,
-              store.activeComputer?.id == computer.id, store.status == .connected,
-              let item = store.navigation.sidebar.first(where: { $0.target == .collector }) else { return }
+              store.activeComputer?.id == computer.id, store.status == .connected, !isBoardTransitioning else { return }
         presentedSheet = nil
         quickSheetRequest = nil
         returningQuickSheet = nil
         isSearchActive = false
-        collector.stopSelecting()
-        open(item, in: .sidebar)
+        selectHomeTab(.inbox)
         notifications.consumed(target.id)
         await collector.refresh(using: store)
     }
@@ -1570,25 +1616,25 @@ struct DuduRootView: View {
         }
     }
 
-    private func openHomeAssistant(trace: BoardOpenTrace? = nil) async {
+    private func openHomeAssistant(position: BoardMessagePosition? = nil, trace: BoardOpenTrace? = nil) async {
         guard destination.target == .board, !isBoardTransitioning else {
             trace?.record("blocked", state: "transition_or_page"); return
         }
         trace?.record("resolve", state: "assistant")
         let computer = store.activeComputer?.id
         let revision = sidebarNavigationRevision
-        guard let session = await store.assistantSession(), computer == store.activeComputer?.id,
+        guard let session = await store.assistantSession(position: position), computer == store.activeComputer?.id,
               revision == sidebarNavigationRevision, destination.target == .board, !isBoardTransitioning else {
             trace?.record("blocked", state: "resolve_unavailable"); return
         }
         assistantReturnsToBoard = true
         SearchMemory.shared.recordOpen("assistant", computer: computer)
-        await selectIssueSession(session, returningToAssistant: false, trace: trace)
+        await selectIssueSession(session, returningToAssistant: false, position: position, trace: trace)
     }
 
     /// The conversation of an issue, over the board. A session the phone already lists opens at once; one that DSH folded away is put back first.
     /// An issue nobody has yet has no conversation: what it says is shown instead.
-    private func openIssue(_ issue: BoardIssue, trace: BoardOpenTrace? = nil) async {
+    private func openIssue(_ issue: BoardIssue, position: BoardMessagePosition? = nil, trace: BoardOpenTrace? = nil) async {
         guard !isBoardTransitioning else { trace?.record("blocked", state: "transition"); return }
         dismissKeyboard()
         let origin = destination
@@ -1619,7 +1665,7 @@ struct DuduRootView: View {
             return
         }
         SearchMemory.shared.recordOpen("issue:\(issue.id)", computer: computer)
-        await selectIssueSession(session, returningToAssistant: fromAssistant, trace: trace)
+        await selectIssueSession(session, returningToAssistant: fromAssistant, position: position, trace: trace)
     }
 
     /// The conversation of an issue known by its number, opened from 嘟嘟's chat: the way back is that chat (the same chrome as one opened from a card).
@@ -1637,12 +1683,14 @@ struct DuduRootView: View {
         await selectIssueSession(session, returningToAssistant: fromAssistant)
     }
 
-    private func selectIssueSession(_ session: SessionSummary, returningToAssistant: Bool, trace: BoardOpenTrace? = nil) async {
+    private func selectIssueSession(
+        _ session: SessionSummary, returningToAssistant: Bool, position: BoardMessagePosition? = nil, trace: BoardOpenTrace? = nil
+    ) async {
         trace?.record("select_begin")
         if destination.target == .board {
             let navigationRevision = sidebarNavigationRevision
             let computer = store.activeComputer?.id
-            await store.selectSession(session) {
+            await store.selectSession(session, position: position) {
                 guard destination.target == .board, navigationRevision == sidebarNavigationRevision,
                       let computer, computer == store.activeComputer?.id, !isBoardTransitioning else {
                     trace?.record("blocked", state: "preparation_stale"); return
@@ -1661,7 +1709,7 @@ struct DuduRootView: View {
             assistantReturnsToBoard = assistantOrigin
             conversationFromBoard = true
             returnsToAssistant = returningToAssistant
-            await store.selectSession(session)
+            await store.selectSession(session, position: position)
         }
         trace?.record("select_finished")
     }
@@ -1698,9 +1746,9 @@ struct DuduRootView: View {
             case .issueID(let id):
                 await openIssueConversation(id: id)
             case .session(let id):
-                if !store.sessions.contains(where: { $0.id == id }) { await store.refreshSessions() }
+                let found = await store.findSession(id)
                 guard sheet.isCurrent(store) else { return }
-                if let session = store.sessions.first(where: { $0.id == id }) {
+                if let session = found {
                     await selectIssueSession(session, returningToAssistant: true)
                 } else {
                     store.error = DuduFailure.remote("NOT_FOUND").localizedDescription

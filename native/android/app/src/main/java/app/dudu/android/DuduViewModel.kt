@@ -80,10 +80,13 @@ data class UiState(
     val refreshing: Boolean = false, val problem: String? = null, val panel: Panel? = null,
     val busy: Boolean = false, val options: Options? = null, val draft: IssueDraft = IssueDraft(),
     val session: Session? = null, val conversationTitle: String? = null, val opening: Boolean = false,
+    val awaitingPreview: Boolean = false,
     val message: String = "", val sending: Boolean = false, val pending: Message? = null,
     val quota: JSONObject? = null, val quotaLoading: Boolean = false,
     val computers: List<SavedComputer> = emptyList(), val computerId: String = "",
     val route: Route? = null, val navigation: JSONObject = json(), val catalog: JSONObject = json(),
+    val sidebarData: JSONObject = json(), val inboxPages: JSONObject = json(), val supportsListUpdates: Boolean = false,
+    val archiveRevision: Int = 0,
     val attachments: List<JSONObject> = emptyList(), val outbox: List<Outgoing> = emptyList(),
     val issueId: Long? = null, val pageLoading: Boolean = false, val language: String = "",
     /** Why the page of earlier history could not be read: shown at the top of the history with 重试 (the iPhone's `historyFailure`), not over the box. */
@@ -97,6 +100,7 @@ data class UiState(
     val preferences: JSONObject = json(),
     val conversationKey: String = "",
     val boardFilters: BoardFilters = BoardFilters(),
+    val configStatuses: List<Status>? = null,
     val boardDisplayProperties: BoardDisplayProperties = BoardDisplayProperties(),
     val computerUnavailable: Boolean = false,
     // Connection recovery must survive dismissing a panel or clearing its transient error.
@@ -112,9 +116,14 @@ data class UiState(
     val changing: Set<String> = emptySet(),
     /** The plugin on the computer predates `navigation.get` (the iPhone's `NavigationAvailability.unsupported`): the drawer says why DSH's entries are missing. */
     val navigationUnsupported: Boolean = false,
+    /** A restricted Relay connection. Pictures may be enabled separately by the Relay operator. */
+    val textOnly: Boolean = false,
+    val relayImages: Boolean = false,
     /** What the search page remembers for this computer: the words searched for and when each conversation was opened (`SearchMemory`). */
     val searchMemory: SearchMemory = SearchMemory(),
 ) {
+    val allowsImages: Boolean get() = !textOnly || relayImages
+
     /** The connection guide stands in for the board (the iPhone's `needsConnectionGuide`): no computer yet, or one the app must not try again by itself (pairing, or a plugin to update). */
     val showsConnectionGuide: Boolean
         get() = conversationTitle == null &&
@@ -124,6 +133,8 @@ data class UiState(
 class DuduViewModel(application: Application) : AndroidViewModel(application) {
     private var inboxReadRevision = 0
     private val vault = Vault(application)
+    private val configCache = NativeConfigCache(vault)
+    private var configJob: Job? = null
     private val mutable = MutableStateFlow(UiState())
     val state = mutable.asStateFlow()
     private var api: DuduApi? = null
@@ -138,9 +149,6 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
     private val inboxChangesFlow = MutableStateFlow<Pair<Int, Long?>>(0 to null)
     /** Counts the records that left the inbox other than by its own lists' marks (an issue made of one, the record's id second): the lists read again and that record in full goes back to them. */
     val inboxChanges = inboxChangesFlow.asStateFlow()
-    /** The first page of 待处理 as last read, with the computer it came from: read again every 5 s while the app is in front (`HomeRoots`), so the inbox shows a new record by itself, as the iPhone's. */
-    private val inboxTodoFlow = MutableStateFlow<Pair<String, JSONObject>?>(null)
-    val inboxTodo = inboxTodoFlow.asStateFlow()
     /** A quick sheet of 嘟嘟's chat that 打开会话 / 打开事项 / 关联会话 left (the iPhone's `returningQuickSheet`): it comes back as it was when 嘟嘟's chat is shown again. */
     private var quickSheetReturn: QuickSheetReturn? = null
     val collectorNotifications = CollectorNotifications(viewModelScope, { generation }) { body ->
@@ -154,10 +162,15 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
     private var eventJob: Job? = null
     private var connectionJob: Job? = null
     private var refreshJob: Job? = null
+    private var boardRefreshPending = false
+    private var inboxAsked = 0L
     private var quotaJob: Job? = null
     private var quotaRevision = 0
     private var watchJob: Job? = null
     private var watchId: String? = null
+    private var conversationCursor: String? = null
+    private var conversationPosition: BoardMessagePosition? = null
+    private var openingSessionId: String? = null
     private var visible = false
     private val homes = mutableMapOf<Scope, Home>()
     private var savedHomeJson: String? = null
@@ -171,6 +184,7 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
     private val cachedSessions = mutableMapOf<String, Session>()
     private val outboxes = mutableMapOf<String, List<Outgoing>>()
     private val outboxWrites = Mutex()
+    private val sessionWrites = Mutex()
     // A snapshot rebuilds every message's JSONObject from scratch, so an attachment row backed by a new object still names the same
     // picture; without this, scrolling or an unrelated event during a long poll re-downloaded and re-decoded it each time (measured:
     // one photo fetched seven times in a minute). Keyed by the exact request this image would send, which already names it uniquely.
@@ -244,9 +258,16 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
                     val filters = savedBoardFilters(computerId)
                     val display = savedBoardDisplay(computerId)
                     val searched = savedSearchMemory(computerId)
+                    val cachedNavigation = readListCache(navigationCacheName(computerId))
+                    val cachedStatuses = configCache.cached(computerId)
+                    val sidebar = readListCache("sidebar-$computerId")
+                    val inbox = readListCache("inbox-$computerId")
                     mutable.update { it.copy(computer = data.getString("name"),
                         home = cachedHome(it.scope), computerId = computerId, boardFilters = filters,
-                        boardDisplayProperties = display, searchMemory = searched) }
+                        boardDisplayProperties = display, searchMemory = searched, navigation = cachedNavigation,
+                        configStatuses = cachedStatuses,
+                        sidebarData = sidebar, inboxPages = inbox) }
+                    inbox.optJSONObject("todo")?.let { countInbox(it) }
                     val endpoint = try { Endpoint.parse(link) } catch (error: Exception) {
                         DuduLog.record("connection.restore.fail", "warn", code = "INVALID_LINK",
                             detail = DuduLog.describe(error), at = DuduLog.place(error))
@@ -328,37 +349,33 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
         val shown = state.value
         val active = shown.session
         if (active == null) {
-            if (shown.issueId == null && !shown.isAssistant) {
+            if (openingSessionId == null && shown.issueId == null && !shown.isAssistant) {
                 mutable.update { it.copy(conversationTitle = null, opening = false) }
                 return
             }
             val kept = routes.toList()
-            openSession(null, shown.conversationTitle.orEmpty(), shown.issueId, shown.isAssistant, subagentAddress, rememberReturn = false)
+            openSession(openingSessionId, shown.conversationTitle.orEmpty(), shown.issueId, shown.isAssistant, subagentAddress,
+                rememberReturn = false, position = conversationPosition)
             routes.clear(); routes.addAll(kept)
             mutable.update { it.copy(route = shown.route) }
             return
         }
         watchJob?.cancel()
-        watchId = active.watchId
         watchJob = viewModelScope.launch {
             try {
-                val params = json("id" to active.id, "watchId" to active.watchId, "transcript" to true)
-                subagentAddress?.let { params.put("subagent", it) }
-                val detail = client.request("session.watch", params)
-                if (currentGeneration != generation || watchId != active.watchId) return@launch
-                receiveSession(detail, active.watchId, active.id)
-                mutable.update { it.copy(opening = false) }
+                rewatchConversation(client, active, currentGeneration)
                 DuduLog.record("conversation.resume", requestId = active.watchId)
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 DuduLog.failure("conversation.resume.fail", error, requestId = active.watchId)
-                if (currentGeneration == generation && watchId == active.watchId)
+                if (currentGeneration == generation && state.value.session?.id == active.id)
                     mutable.update { it.copy(opening = false, problem = code(error)) }
             }
         }
     }
 
     fun foreground(active: Boolean) {
+        val resumed = active && !visible
         if (visible != active) DuduLog.record(if (active) "app.foreground" else "app.background",
             state = if (state.value.connected) "connected" else if (state.value.connecting) "connecting" else "disconnected")
         visible = active
@@ -366,6 +383,7 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
         app.dudu.android.background.DuduConnectionService.appVisible = active
         if (!active) {
             eventJob?.cancel()
+            configJob?.cancel()
             mutable.update { it.copy(computerUnavailable = false) }
             return
         }
@@ -375,19 +393,29 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
             val retake = api
             if (app.dudu.android.background.DuduConnectionService.holding && retake != null) {
                 // The service held this phone's connection while the app was away: taking it back is a request of its own, not an events poll that is refused and waits (which showed a refresh every 30 s).
+                val current = generation
                 viewModelScope.launch {
-                    try { retake.connect(); eventCursor = 0 }
+                    try {
+                        retake.connect()
+                        persistConnectedRoutes(retake, current)
+                        if (current != generation) return@launch
+                        eventCursor = 0
+                        conversationCursor = null
+                        mutable.update { it.copy(textOnly = retake.textOnly, relayImages = retake.relayImages, supportsListUpdates = retake.supportsListUpdates) }
+                        refreshConfigStatuses()
+                        if (state.value.conversationTitle != null) resumeConversation(retake, current)
+                    }
                     catch (error: Exception) { if (error is CancellationException) throw error; DuduLog.failure("connection.retake.fail", error) }
                     if (visible) {
                         startEvents()
-                        if (state.value.conversationTitle == null) refresh(quiet = true)
+                        if (state.value.conversationTitle == null && retake.needsBoardRead()) refresh(quiet = true)
                     }
                 }
                 return
             }
             startEvents()
-            // Back in front: what it shows may be a long time old, and the events it missed are gone.
-            if (state.value.conversationTitle == null) refresh(quiet = true)
+            if (resumed) refreshConfigStatuses()
+            if (state.value.conversationTitle == null && retake?.needsBoardRead() == true) refresh(quiet = true)
         }
         // Back in front, the computer is tried again, a plugin that asked to be updated too (it may have been), as the iPhone's `resume` does; never a pairing that failed.
         else if (state.value.initialized && api != null && connectionJob?.isActive != true
@@ -424,6 +452,7 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
         eventJob?.cancel()
         refreshJob?.cancel()
         watchJob?.cancel()
+        configJob?.cancel()
         stopQuota()
         val previousApi = api
         previousApi?.retire()
@@ -437,9 +466,7 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
         }
         // A scan or a form submission is a pairing even when we have seen that code before.
         val previousLink = if (pairing) state.value.computers.firstOrNull { it.id == computerId }?.link else null
-        val editedEndpoint = savedComputer?.takeIf { it.addressesEdited }?.let { Endpoint.parse(it.link) }
-            ?.takeIf { it.computerId == endpoint.computerId && it.deviceId == endpoint.deviceId }
-        val candidate = DuduApi(editedEndpoint ?: endpoint, endpoint.computerId ?: known, editedEndpoint != null)
+        val candidate = DuduApi(endpoint, endpoint.computerId ?: known)
         candidate.language = state.value.language
         // The computer already on screen, connected again (重新连接, the app back in front, a change of network): what is open stays open, as the iPhone's `reconnect` keeps it.
         val resuming = !pairing && known != null && known == computerId && state.value.computerId == known
@@ -448,7 +475,7 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
         else it.copy(connecting = true, retrying = false, connected = false, busy = false, sending = false, refreshing = false,
             session = null, conversationTitle = null, opening = false, problem = null, computerUnavailable = false,
             boardLoadFailed = false, homeTab = HomeTab.Board, inboxWaiting = 0, inboxUnread = 0, changing = emptySet(),
-            navigationUnsupported = false) }
+            navigationUnsupported = false, textOnly = false, relayImages = false, supportsListUpdates = false) }
         connectionJob = viewModelScope.launch {
             try {
                 previousApi?.let { runCatching { it.disconnect() } }
@@ -460,6 +487,7 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
                 if (computerId != id) {
                     homes.clear(); savedHomeJson = null; sessions.clear(); cachedSessions.clear(); outboxes.clear()
                     attachmentCache.clear()
+                    catalogVersion = null
                 }
                 computerId = id
                 if (!resuming) {
@@ -468,7 +496,10 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
                     conversationBack.clear(); subagentAddress = null
                     quickSheetReturn = null
                     watchId = null
+                    conversationPosition = null
+                    openingSessionId = null
                 }
+                conversationCursor = null
                 api = candidate
                 eventCursor = 0
                 restoreHomes()
@@ -476,38 +507,51 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
                 val savedLink = candidate.endpoint.storedLink()
                 vault.write("computer", json("id" to id, "name" to name, "link" to savedLink).toString())
                 if (next != generation) return@launch
-                val allComputers = state.value.computers.updating(SavedComputer(id, name, savedLink, candidate.preserveAddresses))
+                val allComputers = state.value.computers.updating(SavedComputer(id, name, savedLink))
                 vault.write("computers", JSONArray(allComputers.map { it.json() }).toString())
                 if (next != generation) return@launch
-                val cachedNavigation = vault.read("navigation-$id-${java.util.Locale.getDefault().language}")?.let { runCatching { JSONObject(it) }.getOrNull() } ?: json()
+                val cachedNavigation = readListCache(navigationCacheName(id))
+                val cachedStatuses = if (candidate.supportsNativeConfig) configCache.cached(id) else null
+                val sidebar = readListCache("sidebar-$id")
+                val inbox = readListCache("inbox-$id")
                 val keptFilters = savedBoardFilters(id)
                 val keptDisplay = savedBoardDisplay(id)
                 val keptSearch = savedSearchMemory(id)
                 if (next != generation) return@launch
+                candidate.restoreLists(savedHomeJson?.let(::JSONObject), sidebar, inbox)
+                inboxAsked = 0
+                boardRefreshPending = false
                 mutable.update {
                     // Reconnected to the same computer, the page, the sheet and the conversation on screen stay; anything else starts on the board.
                     val kept = if (resuming) it.copy(navigation = if (it.navigation.length() > 0) it.navigation else cachedNavigation)
                     else it.copy(panel = null, session = null, conversationTitle = null, message = "", pending = null, route = null,
                         attachments = emptyList(), outbox = emptyList(), navigation = cachedNavigation, catalog = json())
                     kept.copy(initialized = true, computer = name,
+                    textOnly = candidate.textOnly, relayImages = candidate.relayImages,
                     connected = true, connecting = false, retrying = false, home = cachedHome(it.scope),
+                    sidebarData = sidebar, inboxPages = inbox, supportsListUpdates = candidate.supportsListUpdates,
                     // Another computer has another board: it opens on 进行中, as the iPhone's `BoardModel.reset` does.
                     scope = if (it.computerId == id) it.scope else Scope.Active,
                     // …with the filter last chosen on it (nothing when none was kept).
                     boardFilters = if (it.computerId == id) it.boardFilters else keptFilters,
+                    configStatuses = cachedStatuses,
                     boardDisplayProperties = if (it.computerId == id) it.boardDisplayProperties else keptDisplay,
                     searchMemory = if (it.computerId == id) it.searchMemory else keptSearch,
                     computers = allComputers, computerId = id, computerUnavailable = false,
                     connectionFailure = null, pairingRequired = false, pairingAttempt = retainedAttempt,
                     quota = if (it.computerId == id) it.quota else null) }
+                inbox.optJSONObject("todo")?.let { countInbox(it) }
                 DuduLog.record("connection.ready", elapsedMs = (System.nanoTime() - began) / 1_000_000,
                     state = if (resuming) "resumed" else "fresh")
                 syncBackgroundNotifications(restart = !resuming)
                 pendingNotification?.let { target -> if (target == id) { pendingNotification = null; selectHomeTab(HomeTab.Inbox) } }
                 if (pairing) DuduLog.record("pairing.success", counts = mapOf("computerCount" to allComputers.size.toLong()))
-                refresh()
-                loadCatalog()
-                if (visible) startEvents()
+                if (candidate.needsBoardRead() || !visible) refresh()
+                loadInitialNavigation(includeCatalog = !candidate.supportsBoardSync || state.value.conversationTitle != null)
+                if (visible) {
+                    refreshConfigStatuses()
+                    startEvents()
+                }
                 if (resuming && state.value.conversationTitle != null) resumeConversation(candidate, next)
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
@@ -575,10 +619,44 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
     suspend fun request(method: String, params: JSONObject = json(), timeoutSeconds: Long? = null) =
         value(method, params, timeoutSeconds) as? JSONObject ?: throw ApiFailure("PROTOCOL_ERROR")
 
-    /** Passive reads keep retrying for the same computer until their screen stops them. */
-    suspend fun read(method: String, params: JSONObject = json(), onRetry: () -> Unit = {}): JSONObject {
+    private var catalogVersion: String? = null
+
+    private fun refreshConfigStatuses() {
+        configJob?.cancel()
+        val client = api ?: return
+        if (!client.supportsNativeConfig) {
+            mutable.update { it.copy(configStatuses = null) }
+            return
+        }
+        val current = generation
         val computer = state.value.computerId
-        return retryConnectionRead(isCurrent = { computer == state.value.computerId }, onRetry = onRetry) {
+        configJob = viewModelScope.launch {
+            val statuses = retryConnectionRead(isCurrent = { visible && current == generation && client.supportsNativeConfig }) {
+                configCache.read(computer) { version ->
+                    client.request("config.get", if (version == null) json() else json("v" to version))
+                }
+            }
+            if (current == generation) mutable.update { it.copy(configStatuses = statuses) }
+        }
+    }
+
+    /**
+     * The model catalog, asked again each time a conversation opens. A computer that knows `catalog.version` answers "unchanged" while the catalog held is
+     * the one it has (the version is a digest of the catalog itself, so a match means the same content); an older one sends it whole, as before (2026-12-11).
+     */
+    suspend fun catalog(): JSONObject {
+        val held = state.value.catalog.takeIf { it.length() > 0 }
+        val known = catalogVersion
+        val result = request("catalog.get", JSONObject().apply { if (held != null && known != null) put("known", known) })
+        if (result.optBoolean("unchanged") && held != null) return held
+        catalogVersion = result.optString("version").ifEmpty { null }
+        return result
+    }
+
+    /** Passive reads keep retrying for the same computer until their screen stops them, or `stillWanted` says the answer is no longer to be had (a connection that turned text-only). */
+    suspend fun read(method: String, params: JSONObject = json(), stillWanted: () -> Boolean = { true }, onRetry: () -> Unit = {}): JSONObject {
+        val computer = state.value.computerId
+        return retryConnectionRead(isCurrent = { computer == state.value.computerId && stillWanted() }, onRetry = onRetry) {
             try {
                 request(method, params)
             } catch (error: CancellationException) {
@@ -596,13 +674,17 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
     suspend fun refreshNavigation(): Boolean {
         val current = generation
         return try {
-            val result = request("navigation.get")
+            val result = request("navigation.get", navigationRequest(mutable.value.navigation))
             if (current != generation) return false
-            mutable.update { it.copy(navigation = result, navigationUnsupported = false) }
-            vault.write("navigation-${mutable.value.computerId}-${java.util.Locale.getDefault().language}", result.toString())
+            if (navigationUnchanged(result)) return true
+            if (result.toString() != state.value.navigation.toString() || state.value.navigationUnsupported) {
+                mutable.update { it.copy(navigation = result, navigationUnsupported = false) }
+                writeListCache(navigationCacheName(state.value.computerId), result)
+            }
             true
         } catch (error: Exception) {
             if (error is CancellationException) throw error
+            if (current == generation && isUnsupportedMethod(code(error))) mutable.update { it.copy(navigationUnsupported = true) }
             DuduLog.failure("navigation.load.fail", error)
             false
         }
@@ -613,7 +695,7 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
         if (!state.value.connected) return
         val current = generation
         viewModelScope.launch {
-            runCatching { request("catalog.get") }.onSuccess { result ->
+            runCatching { catalog() }.onSuccess { result ->
                 if (current == generation) mutable.update { it.copy(catalog = result) }
             }.onFailure { if (it is CancellationException) throw it }
         }
@@ -663,10 +745,18 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
     suspend fun attachment(method: String, params: JSONObject): JSONObject {
         val key = "$method:$params"
         attachmentCache[key]?.let { return it }
-        val result = read(method, params)
+        // Stop retrying an attachment read if the current route no longer permits it.
+        fun refused() = api?.let { it.textOnly && TextMode.refuses(method, params, it.relayImages) } == true
+        if (refused()) throw ApiFailure("FORBIDDEN")
+        val result = read(method, params, stillWanted = { !refused() })
+        rememberAttachment(key, result)
+        return result
+    }
+
+    private suspend fun rememberAttachment(key: String, result: JSONObject) {
         // Pictures are small, but a delivered file read for its preview can be tens of MB: the cache holds at most 40 answers and 48 MB of data, and none over 8 MB.
         val bytes = result.optString("dataBase64", result.optString("data")).length.toLong()
-        if (bytes > 8L * 1024 * 1024) return result
+        if (bytes > 8L * 1024 * 1024) return
         attachmentWrites.withLock {
             attachmentCache[key] = result
             var held = attachmentCache.values.sumOf { it.optString("dataBase64", it.optString("data")).length.toLong() }
@@ -675,7 +765,6 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
                 held -= attachmentCache.remove(oldest)?.let { it.optString("dataBase64", it.optString("data")).length.toLong() } ?: 0
             }
         }
-        return result
     }
 
     suspend fun openPage(page: String, target: String?, sessionId: String?): OpenPage {
@@ -764,9 +853,25 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
             inboxUnread = unread.coerceAtLeast(0)) }
     }
 
-    suspend fun refreshInboxCount() {
+    private fun countInbox(result: JSONObject, todo: Boolean = true) {
+        receiveInboxCount(result.optInt("total", result.rows("items").size).takeIf { todo }, result.optInt("unreadCount"))
+    }
+
+    suspend fun refreshInboxCount(ifDue: Boolean = false) {
+        val interval = if (state.value.supportsListUpdates) 30_000_000_000L else 5_000_000_000L
+        if (ifDue && inboxAsked != 0L && System.nanoTime() - inboxAsked < interval - 500_000_000L) return
         try {
-            inboxList(json("tab" to "todo"))
+            val client = api ?: return
+            if (client.supportsBoardSync) {
+                val asked = System.nanoTime()
+                inboxAsked = asked
+                val current = generation
+                val revision = inboxReadRevision
+                val summary = client.request("inbox.list", json("tab" to "todo", "summary" to true))
+                if (current == generation && revision == inboxReadRevision && inboxAsked == asked) {
+                    receiveInboxCount(summary.getInt("total"), summary.getInt("unreadCount"))
+                }
+            } else inboxList(json("tab" to "todo"))
         } catch (error: Exception) {
             if (error is CancellationException) throw error
             DuduLog.failure("inbox.count.fail", error)
@@ -774,15 +879,115 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     suspend fun inboxList(params: JSONObject): JSONObject {
+        val client = api ?: throw ApiFailure("CONNECTION_FAILED")
         val current = generation
         val revision = inboxReadRevision
-        val result = request("inbox.list", params)
-        if (current == generation && revision == inboxReadRevision) {
-            val firstTodoPage = params.optString("tab", "todo") == "todo" && !params.has("connector")
-            receiveInboxCount(result.optInt("total", result.rows("items").size).takeIf { firstTodoPage }, result.optInt("unreadCount"))
-            if (firstTodoPage && !params.has("cursor")) inboxTodoFlow.value = computerId to result
+        val tab = params.optString("tab", "todo")
+        val firstPage = !params.has("cursor") && !params.has("connector")
+        if (firstPage && tab == "todo") inboxAsked = System.nanoTime()
+        val result = client.inboxPage(params)
+        if (current != generation) throw CancellationException("Computer switched")
+        if (revision == inboxReadRevision) {
+            countInbox(result, tab == "todo" && !params.has("connector"))
+            if (firstPage) keepInbox(tab, result)
         }
         return result
+    }
+
+    private suspend fun keepInbox(tab: String, result: JSONObject) {
+        val before = state.value.inboxPages
+        if (before.optJSONObject(tab)?.toString() == result.toString()) return
+        val updated = before.copyJson().put(tab, result)
+        mutable.update { it.copy(inboxPages = updated) }
+        writeListCache("inbox-$computerId", updated)
+    }
+
+    private suspend fun applyInboxUpdates(client: DuduApi, updates: JSONObject, current: Int) {
+        for (tab in listOf("todo", "done")) {
+            if (!updates.has(tab) || current != generation) continue
+            try {
+                val revision = inboxReadRevision
+                val page = updates.optJSONObject(tab)?.let { client.applyInbox(tab, it) }
+                if (current != generation) return
+                if (page == null) inboxList(json("tab" to tab))
+                else if (revision == inboxReadRevision) {
+                    if (tab == "todo") inboxAsked = System.nanoTime()
+                    countInbox(page, tab == "todo")
+                    keepInbox(tab, page)
+                }
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                DuduLog.failure("inbox.update.fail", error)
+            }
+        }
+    }
+
+    suspend fun refreshSidebar(includeArchive: Boolean = false) {
+        val client = api ?: throw ApiFailure("CONNECTION_FAILED")
+        val current = generation
+        val workspaces = client.array("workspace.list")
+        val active = client.sessionList()
+        if (current != generation) throw CancellationException("Computer switched")
+        saveSidebar(active, workspaces)
+        if (includeArchive && active.has("archived") && current == generation) {
+            val archive = client.sessionList(archived = true)
+            if (current == generation) saveSidebar(archive = archive)
+        }
+    }
+
+    suspend fun findSessionSummary(id: String): JSONObject? {
+        val data = state.value.sidebarData
+        for (list in listOf("active", "archive")) {
+            data.optJSONObject(list)?.rows("sessions")?.firstOrNull { it.optString("id") == id }?.let { return it }
+        }
+        return try {
+            request("session.summary", json("id" to id)).takeIf { it.optString("id") == id }
+        } catch (error: ApiFailure) {
+            if (error.code !in listOf("UNSUPPORTED", "METHOD_NOT_ALLOWED")) throw error
+            // The legacy list includes archived conversations.
+            (value("session.list") as? JSONArray)?.objects()?.firstOrNull { it.optString("id") == id }
+        }
+    }
+
+    private suspend fun saveSidebar(active: JSONObject? = null, workspaces: JSONArray? = null, archive: JSONObject? = null) {
+        val current = state.value.sidebarData
+        val updated = current.copyJson()
+        if (active != null) updated.put("active", active)
+        if (workspaces != null) updated.put("workspaces", workspaces)
+        if (archive != null) updated.put("archive", archive)
+        if (updated.toString() == current.toString()) return
+        val previous = current.optJSONObject("active")
+        val removedFromActive = if (active?.has("archived") == true && previous?.has("archived") == true) {
+            val ids = active.rows("sessions").mapTo(mutableSetOf()) { it.optString("id") }
+            previous.rows("sessions").any { it.optString("id") !in ids }
+        } else false
+        mutable.update { it.copy(sidebarData = updated, archiveRevision = it.archiveRevision + if (removedFromActive) 1 else 0) }
+        writeListCache("sidebar-$computerId", updated)
+    }
+
+    private suspend fun applySessionListUpdate(client: DuduApi, updates: JSONObject, current: Int) {
+        if (!updates.has("sessions")) return
+        try {
+            val active = updates.optJSONObject("sessions")?.let { client.applySessions(it) } ?: client.sessionList()
+            if (current == generation) saveSidebar(active)
+        } catch (error: Exception) {
+            if (error is CancellationException) throw error
+            DuduLog.failure("sidebar.sessions.update.fail", error)
+        }
+    }
+
+    private fun navigationCacheName(id: String) = "navigation-$id-${java.util.Locale.getDefault().language}"
+
+    private suspend fun readListCache(name: String): JSONObject =
+        vault.read(name)?.let { runCatching { JSONObject(it) }.getOrNull() } ?: json()
+
+    private suspend fun writeListCache(name: String, data: JSONObject) {
+        try {
+            vault.write(name, data.toString())
+        } catch (error: Exception) {
+            if (error is CancellationException) throw error
+            DuduLog.failure("lists.cache.save.fail", error)
+        }
     }
 
     suspend fun acknowledgeInboxRecord(record: JSONObject) {
@@ -832,22 +1037,17 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
         state.value.computers.find { it.id == id }?.let { connect(it.link) }
     }
 
-    suspend fun updateConnectionAddresses(id: String, values: List<ConnectionAddress>) {
-        val current = generation
-        val saved = state.value.computers.find { it.id == id } ?: throw ApiFailure("NOT_FOUND")
-        val endpoint = try { Endpoint.parse(saved.link).withAddresses(values) }
-            catch (_: Exception) { throw ApiFailure("INVALID_PARAMS") }
-        val probe = DuduApi(endpoint, id, preserveAddresses = true)
-        probe.language = state.value.language
-        val verified = try { probe.verifyAddresses() } finally { probe.retire() }
-        if (current != generation) throw CancellationException("Computer switched")
-        val updated = state.value.computers.map {
-            if (it.id == id) it.copy(link = verified.storedLink(), addressesEdited = true) else it
-        }
-        vault.write("computers", JSONArray(updated.map { it.json() }).toString())
-        if (current != generation) throw CancellationException("Computer switched")
-        mutable.update { it.copy(computers = updated) }
-        if (computerId == id) connect(verified.storedLink(), reportsFailure = true)
+    private suspend fun persistConnectedRoutes(client: DuduApi, current: Int) {
+        if (current != generation || client !== api) return
+        val saved = state.value.computers.find { it.id == computerId } ?: return
+        val link = client.endpoint.storedLink()
+        if (saved.link == link && !saved.addressesEdited) return
+        val updated = saved.copy(link = link, addressesEdited = false)
+        val computers = state.value.computers.map { if (it.id == saved.id) updated else it }
+        vault.write("computer", updated.json().toString())
+        if (current != generation) return
+        vault.write("computers", JSONArray(computers.map { it.json() }).toString())
+        if (current == generation) mutable.update { it.copy(computers = computers) }
     }
 
     fun forgetComputer(id: String) {
@@ -862,9 +1062,12 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
             vault.delete(filtersName(id))
             vault.delete(displayName(id))
             vault.delete(searchName(id))
+            vault.delete("sidebar-$id")
+            vault.delete("inbox-$id")
             if (computerId == id) {
                 val previous = api
                 previous?.retire(); generation++; api = null; eventJob?.cancel(); watchJob?.cancel()
+                configJob?.cancel()
                 if (previous != null) viewModelScope.launch(Dispatchers.IO) { runCatching { previous.disconnect() } }
                 homes.clear(); savedHomeJson = null; sessions.clear(); cachedSessions.clear(); outboxes.clear()
                 attachmentCache.clear()
@@ -872,24 +1075,15 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
                 mutable.update { UiState(initialized = true, computers = updated, language = it.language,
                     panel = Panel.Computers) }
             }
+            configCache.remove(id)
         }
     }
 
-    private fun loadCatalog() {
+    private fun loadInitialNavigation(includeCatalog: Boolean) {
+        val current = generation
+        if (includeCatalog) refreshCatalog()
         viewModelScope.launch {
-            runCatching { request("catalog.get") }.onSuccess { result ->
-                mutable.update { it.copy(catalog = result) }
-            }
-            runCatching { request("navigation.get") }.onFailure { error ->
-                if (error is CancellationException) throw error
-                // A plugin from before `navigation.get`: the drawer says so instead of listing nothing (the iPhone's `NavigationAvailability.unsupported`).
-                if ((error as? ApiFailure)?.code in listOf("UNSUPPORTED", "METHOD_NOT_ALLOWED")) mutable.update { it.copy(navigationUnsupported = true) }
-                DuduLog.failure("navigation.load.fail", error)
-            }.onSuccess { result ->
-                mutable.update { it.copy(navigation = result, navigationUnsupported = false) }
-                // Kept for the next start, so the settings and the drawer list the same entries before the computer answers, as the iPhone's do.
-                vault.write("navigation-${mutable.value.computerId}-${java.util.Locale.getDefault().language}", result.toString())
-            }
+            if (current == generation) refreshNavigation()
         }
     }
 
@@ -995,10 +1189,13 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
      * Reads the board. `quiet` is a read nobody asked for with a finger (the computer said the board changed, the safety net, the app coming back): no spinner, no failure shown, and it never
      * cancels a read that is already on its way.
      */
-    fun refresh(quiet: Boolean = false) {
+    fun refresh(quiet: Boolean = false, update: JSONObject? = null) {
         val client = api ?: return
         if (!state.value.connected) { DuduLog.record("board.load.skip", state = "disconnected"); return }
-        if (quiet && refreshJob?.isActive == true) return
+        if (quiet && refreshJob?.isActive == true) {
+            if (update != null) boardRefreshPending = true
+            return
+        }
         // While a pin, a read mark or 完成 is being saved the board is not read (it would show the row as it was): it is read once they are all done (the iPhone's `refreshPending`).
         if (state.value.changing.isNotEmpty()) return
         refreshJob?.cancel()
@@ -1009,7 +1206,7 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
         if (!quiet) mutable.update { it.copy(refreshing = true, boardLoadFailed = false) }
         refreshJob = viewModelScope.launch {
             try {
-                val (home, raw) = client.home()
+                val (home, raw) = client.home(update)
                 if (currentGeneration != generation || revision != refreshRevision) return@launch
                 homes.clear()
                 homes[Scope.All] = home
@@ -1035,6 +1232,14 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
                         computerUnavailable = it.computerUnavailable || visible && isConnectionProblem(code(error))) }
                     else mutable.update { it.copy(refreshing = false, boardLoadFailed = true, problem = code(error),
                         computerUnavailable = it.computerUnavailable || visible && isConnectionProblem(code(error))) }
+                }
+            } finally {
+                if (currentGeneration == generation && revision == refreshRevision) {
+                    refreshJob = null
+                    if (boardRefreshPending) {
+                        boardRefreshPending = false
+                        refresh(quiet = true)
+                    }
                 }
             }
         }
@@ -1147,16 +1352,37 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
         if (current != generation) throw CancellationException("Computer switched")
         return result
     }
-    /** A video of the conversation into `file` (the in-app player's copy, `VideoPreviewStorage`); the computer must be the same when it is in. */
-    suspend fun downloadVideo(params: JSONObject, file: java.io.File): String {
-        val client = api ?: throw ApiFailure("CONNECTION_FAILED")
+    private suspend fun <T> readVideo(params: JSONObject, operation: suspend (DuduApi) -> T): T {
+        val client = api ?: throw ApiFailure("DISCONNECTED")
         val current = generation
+        val id = params.optString("id")
+        val selectedWatch = watchId
+        val session = state.value.session
+        if (id != session?.id) throw CancellationException("Conversation switched")
+        if (session.cached || !state.value.connected) throw ApiFailure("DISCONNECTED")
+        val result = operation(client)
+        if (current != generation || watchId != selectedWatch || id != state.value.session?.id) {
+            throw CancellationException("Conversation switched")
+        }
+        return result
+    }
+
+    suspend fun videoCover(params: JSONObject): JSONObject? {
+        val key = "video-cover:$params"
+        attachmentCache[key]?.let { return it }
+        val result = readVideo(params) { it.videoCover(params) } ?: return null
+        rememberAttachment(key, result)
+        return result
+    }
+
+    suspend fun openVideo(params: JSONObject) = readVideo(params) { it.videoStream(params) }
+
+    /** Pull the original only for an explicit download/share or an older computer's player. */
+    suspend fun downloadVideo(params: JSONObject, file: java.io.File): String {
         try {
-            val type = client.video(params) { java.io.FileOutputStream(file) }
-            if (current != generation) throw CancellationException("Computer switched")
-            return type
+            return readVideo(params) { it.video(params) { java.io.FileOutputStream(file) } }
         } catch (e: Exception) {
-            withContext(Dispatchers.IO) { file.delete() }
+            withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) { file.delete() }
             throw e
         }
     }
@@ -1324,10 +1550,13 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
         beginIssueDraft(IssueDraft(parent = issue.id, project = issue.project))
     }
 
-    fun assign(issue: Issue, project: Project, agent: String) {
-        if (issue.agent != null || project.path.isNullOrBlank()) return
+    /** With a selection the model and reasoning level go too: another agent takes the running session over, the same agent changes its model. */
+    fun assign(issue: Issue, project: Project, agent: String, selection: IssueModelSelection? = null) {
+        if (project.path.isNullOrBlank()) return
         operation(onFailure = { mutable.update { it.copy(problem = "conflict") } }) { client ->
-            client.request("issue.assign", json("id" to issue.id, "project" to project.json(), "agent" to agent))
+            client.request("issue.assign", json("id" to issue.id, "project" to project.json(), "agent" to agent).apply {
+                selection?.let { put("selection", it.json()) }
+            })
             mutable.update { it.copy(panel = null) }
             refresh()
             refreshSearch()
@@ -1360,13 +1589,15 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
 
     fun open(row: Conversation) {
         if (row.needsAgent) return
-        openSession(row.sessionId, row.title, row.issue?.id, row.id == "assistant")
+        openSession(row.sessionId, row.title, row.issue?.id, row.id == "assistant", position = row.messagePosition)
     }
 
     fun openSession(id: String?, title: String, issue: Long? = null, assistant: Boolean = false,
-        subagent: JSONObject? = null, rememberReturn: Boolean = true) {
+        subagent: JSONObject? = null, rememberReturn: Boolean = true, position: BoardMessagePosition? = null) {
+        val client = api
+        if (client == null && (id == null || position?.entries.isNullOrEmpty())) return
         watchJob?.cancel()
-        val client = api ?: return
+        if (client?.supportsBoardSync == true && state.value.catalog.length() == 0) refreshCatalog()
         if (rememberReturn && subagent == null) noteOpened(id, issue, assistant)
         val previous = state.value
         if (rememberReturn && (previous.conversationTitle != null || previous.route != null)) {
@@ -1378,27 +1609,35 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
         val currentGeneration = generation
         val nextWatch = UUID.randomUUID().toString()
         watchId = nextWatch
+        conversationCursor = null
+        conversationPosition = position
+        openingSessionId = id
         val began = System.nanoTime()
         DuduLog.record("conversation.open", requestId = nextWatch,
             state = if (assistant) "assistant" else if (subagent != null) "subagent" else if (id == null) "issue" else "session")
+        val saved = id?.let(cachedSessions::get)?.copy(watchId = nextWatch)
+        val cached = position?.takeIf { it.sessionId == id }?.seed(saved, nextWatch) ?: saved
         mutable.update { it.copy(opening = true, conversationTitle = title,
-            session = id?.let(cachedSessions::get)?.copy(watchId = nextWatch), conversationKey = nextWatch,
+            session = cached, conversationKey = nextWatch, awaitingPreview = position?.isCoveredBy(cached) == false,
             issueId = issue, message = "", attachments = emptyList(), outbox = emptyList(),
             pending = null, sending = false, panel = null, route = null, problem = null,
             readOnly = subagent != null, isAssistant = assistant, pageLoading = false, pageFailure = null) }
         watchJob = viewModelScope.launch {
             try {
-                val resolved = if (assistant) client.request("assistant.open").getString("id")
-                    else id ?: client.request("issue.open", json("id" to issue)).nullableString("sessionId")
+                val resolved = if (assistant && id == null) client?.request("assistant.open")?.getString("id")
+                    ?: throw ApiFailure("NOT_FOUND")
+                    else id ?: client?.request("issue.open", json("id" to issue))?.nullableString("sessionId")
                         ?: throw ApiFailure("NOT_FOUND")
                 fun current() = currentGeneration == generation && watchId == nextWatch
                 if (!current()) return@launch
+                openingSessionId = resolved
                 val inMemory = sessions[resolved]
-                val cache = if (inMemory != null) withContext(Dispatchers.Default) {
+                val savedSession = if (inMemory != null) withContext(Dispatchers.Default) {
                     Session.parse(cachedSession(inMemory.raw), nextWatch, cached = true)
                 } else vault.read(storageKey("session", computerId, resolved))?.let { raw ->
                     withContext(Dispatchers.Default) { runCatching { Session.parse(JSONObject(raw), nextWatch, cached = true) }.getOrNull() }
                 }
+                val cache = position?.takeIf { it.sessionId == resolved }?.seed(savedSession, nextWatch) ?: savedSession
                 val name = draftName(resolved)
                 val saved = draftWrites.withLock { vault.read(name)?.let { raw -> withContext(Dispatchers.Default) { JSONObject(raw) } } }
                 val outgoing = outboxes[resolved] ?: vault.read(storageKey("outbox", computerId, resolved))?.let {
@@ -1408,13 +1647,11 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
                 outboxes[resolved] = outgoing
                 inputRequestId = saved?.nullableString("requestId")
                 mutable.update { it.copy(session = cache, opening = cache == null,
+                    awaitingPreview = position?.takeIf { it.sessionId == resolved }?.isCoveredBy(cache) == false,
                     message = saved?.optString("text").orEmpty(), attachments = saved?.rows("attachments").orEmpty(),
                     outbox = outgoing, sending = sendingDrafts.containsKey(name)) }
-                val params = json("id" to resolved, "watchId" to nextWatch, "transcript" to true)
-                subagent?.let { params.put("subagent", it) }
-                val detail = client.request("session.watch", params)
-                if (!current()) return@launch
-                receiveSession(detail, nextWatch, resolved)
+                if (client == null || !state.value.connected) return@launch
+                readConversationWatch(client, resolved, nextWatch, currentGeneration)
                 if (!current()) return@launch
                 restoreUnsent(resolved)
                 DuduLog.record("conversation.open.complete", requestId = nextWatch, elapsedMs = (System.nanoTime() - began) / 1_000_000,
@@ -1436,6 +1673,9 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
         val oldWatch = watchId
         DuduLog.record("conversation.close", requestId = oldWatch)
         watchId = null
+        conversationCursor = null
+        conversationPosition = null
+        openingSessionId = null
         watchJob?.cancel()
         val returning = conversationBack.pop()
         if (returning?.title != null) {
@@ -1447,7 +1687,7 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
         }
         subagentAddress = null
         routes.clear(); returning?.let { routes.addAll(it.routes) }
-        mutable.update { it.copy(session = null, conversationTitle = null, opening = false,
+        mutable.update { it.copy(session = null, conversationTitle = null, opening = false, awaitingPreview = false,
             message = "", attachments = emptyList(), outbox = emptyList(), issueId = null,
             pending = null, sending = false, problem = null, readOnly = false,
             route = returning?.route, pageLoading = false, pageFailure = null) }
@@ -1663,19 +1903,21 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
                             attachments = if (ownsDraft) outgoing.attachments else it.attachments, problem = refused) }
                     }
                 } else if (currentGeneration == generation) {
-                    val admitted = received()
-                    if (admitted) {
-                        changeOutgoing(session.id, next) { it.copy(failed = false) }
-                        // A watch may admit the input while its failed HTTP receipt is being saved.
-                        clearSentDraft(name, next)
-                    } else {
+                    if (!received()) {
                         // No list keeps a message that did not go (owner, 2026-11-22, as the iPhone): it comes back to the box, its input keeping its id for the next try, and a
                         // spoken one is added to the draft.
                         outboxes[session.id] = outboxes[session.id].orEmpty().filterNot { it.requestId == next }
                         writeOutbox(outgoingKey, outboxes[session.id].orEmpty())
-                        if (!ownsDraft && state.value.session?.id != session.id) restoreSpokenDraft(name, outgoing.text)
                     }
-                    if (state.value.session?.id == session.id) {
+                    // The watch can confirm delivery while the failed receipt is being saved.
+                    val admitted = received()
+                    if (admitted) {
+                        if (currentGeneration == generation) changeOutgoing(session.id, next) { it.copy(failed = false) }
+                        clearSentDraft(name, next)
+                    } else if (!ownsDraft && (currentGeneration != generation || state.value.session?.id != session.id)) {
+                        restoreSpokenDraft(name, outgoing.text)
+                    }
+                    if (currentGeneration == generation && state.value.session?.id == session.id) {
                         if (ownsDraft) inputRequestId = next.takeUnless { admitted }
                         else if (!admitted) inputRequestId = null
                         mutable.update { it.copy(sending = false, outbox = outboxes[session.id].orEmpty(),
@@ -1748,36 +1990,83 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
                 val safe = cachedSession(session.raw)
                 Session.parse(safe, session.watchId, cached = true) to safe.toString()
             }
-            if (currentGeneration == generation && sessions[session.id] === session) cachedSessions[session.id] = cached.first
-            vault.write(sessionKey, cached.second)
+            sessionWrites.withLock {
+                if (currentGeneration == generation && sessions[session.id] === session) {
+                    cachedSessions[session.id] = cached.first
+                    vault.write(sessionKey, cached.second)
+                }
+            }
         }
+    }
+
+    private suspend fun readConversationWatch(client: DuduApi, id: String, watch: String, currentGeneration: Int) {
+        val params = json("id" to id, "watchId" to watch, "transcript" to true)
+        subagentAddress?.let { params.put("subagent", it) }
+        val session = state.value.session?.takeIf { it.id == id }
+        val transcript = session?.transcript
+        val preview = conversationPosition?.takeIf { it.sessionId == id }
+        val boardSeeds = transcript?.rows("entries")?.filter { it.optBoolean("fromBoard") }?.map { it.getLong("seq") }.orEmpty()
+        transcript?.takeIf { it.optBoolean("synchronized") }?.let {
+            val held = it.getLong("throughSeq")
+            params.put("since", minOf(held, boardSeeds.minOrNull()?.minus(1) ?: held))
+        }
+        val anchor = preview?.seq?.takeIf { !preview.isCoveredBy(session) || it in boardSeeds } ?: boardSeeds.maxOrNull()
+        anchor?.let { params.put("anchor", it) }
+        val detail = retryConnectionRead(
+            isCurrent = { generation == currentGeneration && watchId == watch },
+            shouldRetry = { isConnectionProblem(code(it)) },
+        ) { client.request("session.watch", params) }
+        if (generation == currentGeneration && watchId == watch) receiveSession(detail, watch, id)
+    }
+
+    private suspend fun rewatchConversation(client: DuduApi, active: Session, currentGeneration: Int) {
+        val watch = UUID.randomUUID().toString()
+        watchId = watch
+        conversationCursor = null
+        mutable.update { it.copy(session = active.copy(watchId = watch), pageLoading = false) }
+        readConversationWatch(client, active.id, watch, currentGeneration)
+        if (generation == currentGeneration && watchId == watch) mutable.update { it.copy(opening = false) }
     }
 
     private suspend fun receiveSession(raw: JSONObject, expectedWatch: String, expectedId: String) {
         if (raw.optJSONObject("session")?.optString("id") != expectedId) throw ApiFailure("PROTOCOL_ERROR")
-        while (watchId == expectedWatch) {
+        val currentGeneration = generation
+        while (watchId == expectedWatch && currentGeneration == generation) {
             val previous = state.value.session
             val parsed = withContext(Dispatchers.Default) { Session.parse(raw, expectedWatch, previous) }
-            if (watchId != expectedWatch) return
-            if (state.value.session === previous) { updateSession(parsed); return }
+            if (watchId != expectedWatch || currentGeneration != generation) return
+            if (state.value.session === previous) {
+                conversationCursor = raw.nullableString("conversationCursor")
+                if (conversationPosition?.entries.isNullOrEmpty() || conversationPosition?.isCoveredBy(parsed) == true) {
+                    conversationPosition = null
+                }
+                updateSession(parsed)
+                mutable.update { it.copy(awaitingPreview = conversationPosition != null) }
+                return
+            }
         }
     }
 
     fun older() {
         val session = state.value.session ?: return
         val transcript = session.transcript ?: return
-        if (state.value.pageLoading || !transcript.optBoolean("hasMore")) return
+        if (state.value.pageLoading || state.value.awaitingPreview || session.cached || !transcript.optBoolean("hasMore")) return
+        val before = transcript.getLong("beforeSeq")
+        val through = transcript.getLong("throughSeq")
+        val currentGeneration = generation
         mutable.update { it.copy(pageLoading = true, pageFailure = null) }
         viewModelScope.launch {
             try {
                 val result = request("session.page", json("id" to session.id,
-                    "throughSeq" to transcript.getLong("throughSeq"), "beforeSeq" to transcript.getLong("beforeSeq")))
-                if (state.value.session?.watchId != session.watchId) return@launch
-                while (state.value.session?.watchId == session.watchId) {
+                    "throughSeq" to through, "beforeSeq" to before, "watchId" to session.watchId))
+                val page = result.getJSONObject("transcript")
+                if (page.getLong("beforeSeq") >= before) throw ApiFailure("PROTOCOL_ERROR")
+                while (state.value.session?.watchId == session.watchId && currentGeneration == generation) {
                     val current = state.value.session!!
+                    if (current.transcript?.optLong("beforeSeq") != before || current.transcript.optLong("throughSeq") < through) break
                     val decoded = withContext(Dispatchers.Default) {
                         val raw = current.raw.copyJson().put("transcript",
-                            mergeTranscript(result.getJSONObject("transcript"), current.transcript!!))
+                            mergeTranscript(page, current.transcript!!))
                         Session.parse(raw, session.watchId)
                     }
                     if (state.value.session === current) { updateSession(decoded); break }
@@ -1792,7 +2081,8 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun acknowledge(session: Session) {
-        if (watchId != session.watchId || session.readPosition == null || !visible || state.value.panel != null || state.value.route != null || session.cached) return
+        if (watchId != session.watchId || session.readPosition == null || !visible || state.value.panel != null ||
+            state.value.route != null || state.value.awaitingPreview || session.cached) return
         val client = api ?: return
         viewModelScope.launch {
             runCatching { client.request("session.read", json("id" to session.id,
@@ -1835,10 +2125,12 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
             try { while (visible && currentGeneration == generation) {
                 try {
                     val asked = System.nanoTime()
-                    val batch = client.events(eventCursor)
+                    val batch = client.events(eventCursor, conversationCursor)
+                    if (currentGeneration != generation) break
                     eventCursor = batch.getLong("cursor")
                     reconnects = 0
                     var changed = false
+                    var boardUpdate = batch.optJSONObject("board")
                     val events = batch.getJSONArray("events").objects()
                     // Every poll that brought something is a line; the ones that only waited are counted, a line for every ten (about four minutes).
                     if (events.isEmpty()) {
@@ -1854,19 +2146,46 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
                     events.forEach { event ->
                         val topic = event.getString("topic")
                         val params = event.getJSONObject("params")
-                        if (topic == "session.snapshot") {
+                        val updates = params.optJSONObject("updates")
+                        if (topic == "routes.changed") {
+                            if (client.syncRoutes(params)) persistConnectedRoutes(client, currentGeneration)
+                        } else if (topic == "config.changed" && client.supportsNativeConfig) {
+                            refreshConfigStatuses()
+                        } else if (topic == "session.snapshot") {
                             val active = state.value.session
                             if (active != null && params.optString("watchId") == watchId &&
                                 params.optJSONObject("session")?.optString("id") == active.id) {
                                 receiveSession(params, active.watchId, active.id)
                             }
-                            changed = true
+                            if (!state.value.supportsListUpdates) changed = true
                         } else if (topic == "session.watch.failed" && params.optString("watchId") == watchId) {
                             throw ApiFailure("UPSTREAM_UNAVAILABLE")
-                        } else if (BoardChanges.says(topic)) changed = true
+                        } else if (topic == "sessions.changed" && updates != null) {
+                            applySessionListUpdate(client, updates, currentGeneration)
+                        } else if (BoardChanges.says(topic)) {
+                            if (!client.supportsBoardSync) {
+                                changed = true
+                                boardUpdate = updates?.optJSONObject("board")
+                            }
+                            if (updates != null) applySessionListUpdate(client, updates, currentGeneration)
+                        } else if (topic == "inbox.changed" && updates != null) {
+                            applyInboxUpdates(client, updates, currentGeneration)
+                            if (client.supportsBoardSync && !updates.has("todo") && currentGeneration == generation) refreshInboxCount()
+                        }
                     }
-                    // The computer says the board changed: read it now. Otherwise this poll, which comes back at least every 25 s, is the safety net: it reads a board nothing has read for 20 s.
-                    if (state.value.conversationTitle == null && (changed || System.nanoTime() - boardAsked > 20_000_000_000L)) refresh(quiet = true)
+                    val update = batch.optJSONObject("conversation")
+                    val active = state.value.session
+                    if (update != null && active != null && conversationCursor != null &&
+                        update.optString("syncBase") == conversationCursor && watchId == active.watchId) {
+                        if (update.optBoolean("reset")) resumeConversation(client, currentGeneration)
+                        else if (update.optString("watchId") == watchId) receiveSession(update, active.watchId, active.id)
+                    }
+                    if (currentGeneration != generation) break
+                    if (boardUpdate != null || state.value.conversationTitle == null && (
+                        changed || client.needsBoardRead() && System.nanoTime() - boardAsked > 20_000_000_000L
+                    )) {
+                        refresh(quiet = true, update = boardUpdate)
+                    }
                 } catch (error: Exception) {
                     if (error is CancellationException) throw error
                     DuduLog.failure("events.fail", error, state = if (visible) "foreground" else "background")
@@ -1883,24 +2202,18 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
                     val again = System.nanoTime()
                     try {
                         client.connect()
+                        persistConnectedRoutes(client, currentGeneration)
                         if (currentGeneration != generation) break
-                        val savedLink = client.endpoint.storedLink()
-                        vault.write("computer", json("id" to computerId, "name" to state.value.computer, "link" to savedLink).toString())
-                        if (currentGeneration != generation) break
-                        val computers = state.value.computers.map { if (it.id == computerId) it.copy(link = savedLink) else it }
-                        vault.write("computers", JSONArray(computers.map { it.json() }).toString())
-                        if (currentGeneration != generation) break
-                        mutable.update { it.copy(computers = computers, problem = null, computerUnavailable = false,
-                            connectionFailure = null, pairingRequired = false) }
+                        // The computer may have been reached by another route this time, and so says another thing of how: through Relay or not.
+                        mutable.update { it.copy(problem = null, computerUnavailable = false,
+                            connectionFailure = null, pairingRequired = false, textOnly = client.textOnly, relayImages = client.relayImages,
+                            supportsListUpdates = client.supportsListUpdates) }
                         eventCursor = 0
-                        state.value.session?.let { active ->
-                            val params = json("id" to active.id, "watchId" to active.watchId, "transcript" to true)
-                            subagentAddress?.let { params.put("subagent", it) }
-                            val detail = client.request("session.watch", params)
-                            receiveSession(detail, active.watchId, active.id)
-                        }
+                        conversationCursor = null
+                        refreshConfigStatuses()
+                        if (state.value.conversationTitle != null) resumeConversation(client, currentGeneration)
                         DuduLog.record("events.reconnect.complete", elapsedMs = (System.nanoTime() - again) / 1_000_000)
-                        refresh()
+                        if (client.needsBoardRead()) refresh()
                     }
                     catch (e: Exception) {
                         if (e is CancellationException) throw e
@@ -1954,6 +2267,7 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
         homes.clear()
         homes[Scope.All] = home
         savedHomeJson = raw
+        if (refreshJob?.isActive != true) api?.restoreBoard(JSONObject(raw))
         mutable.update { it.copy(home = home) }
         DuduLog.record("board.wake.adopt", elapsedMs = (System.nanoTime() - began) / 1_000_000, counts = mapOf("rowCount" to home.rows.size.toLong()))
     }

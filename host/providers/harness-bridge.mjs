@@ -4,6 +4,12 @@ import { AsyncQueue, abortReason, deferred, withAbort } from './async.mjs';
 import { createHarnessActivity } from './activity.mjs';
 import { goalReportOf } from './goal.mjs';
 import { admittedLink, createInputDelivery, undeliveredInputs, withInputDeliveries } from './input-delivery.mjs';
+import { contextUsageTracker } from './context-usage.mjs';
+import { ContextHandoffBudgetError, ContextHandoffDeliveryUncertainError, deliverContextHandoffs, isSlashCommandMessage, withInlineContext } from './handoff/context-handoff-delivery.mjs';
+import { handoffBudget, handoffTokenCap, historyResponseItems, renderHistory } from './handoff/handoff-budget.mjs';
+import { prepareProviderHandoff } from './handoff/context-handoff-service.mjs';
+import { isHandoffSourceRun, planProviderSwitch, readThread } from './handoff/history.mjs';
+import { contextHandoffs } from './handoff/store.mjs';
 
 // An external harness (Claude Code, Codex) runs a turn with its own loop, tools and permissions. DSH's loop
 // still drives the conversation step by step: each DSH step replays one assistant message of the harness, and
@@ -199,10 +205,11 @@ export class HarnessBridge {
   #opening = new Set();
   #disposal;
 
-  constructor({ driver, agentOf = () => undefined, permissionOf = () => undefined, onLink, inputOf, eventsOf, flushSession, inputJournal, onForeground }) {
+  constructor({ driver, agentOf = () => undefined, permissionOf = () => undefined, serviceTierOf, onLink, inputOf, eventsOf, flushSession, inputJournal, onForeground }) {
     this.driver = driver;
     this.agentOf = agentOf;
     this.permissionOf = permissionOf;
+    this.serviceTierOf = serviceTierOf;
     // Told which DSH session runs which native session, so the sessions list can say where a session already is.
     this.onLink = onLink;
     this.inputOf = inputOf ?? (async (messages) => ({ prompt: messages.map((message) => textOf(message.content)).filter(Boolean).join('\n\n') }));
@@ -273,6 +280,25 @@ export class HarnessBridge {
     return withInputDeliveries(events, await this.inputJournal?.read(this.route, sessionId) ?? []);
   }
 
+  /**
+   * What DSH asks for (`purpose: 'compaction'`) when a conversation that ran on this harness moves to a model DSH runs itself and the whole of it does not fit that model: a summary to stand in for the older part.
+   * The harness's own context is not DSH's to summarize, so the summary is what a handoff to another agent carries: the finished turns within a budget, and what it leaves out readable through `thread_read`
+   * (2026-12-11: the switch from ChatGPT to DeepSeek failed on a long conversation with "Manual compaction is not available for ChatGPT through OAR").
+   */
+  async compactionDigest(sessionId, maxTokens, signal) {
+    const threadId = `dsh:${sessionId}`;
+    const { runs, items } = readThread(await this.historyOf(sessionId, signal), threadId);
+    const finished = runs.filter(isHandoffSourceRun);
+    if (!finished.length) return 'The earlier conversation has no messages to carry over.';
+    const covered = new Set(finished.map((run) => run.id));
+    const tokenCap = Math.max(1_000, Math.min(handoffTokenCap(), Number.isFinite(maxTokens) ? maxTokens : Infinity));
+    return prepareProviderHandoff({
+      threadId, targetRunId: 'compaction', fromProviderThreadIds: [], toProviderThreadId: this.route,
+      coveredRunOrdinals: { from: finished[0].ordinal, to: finished.at(-1).ordinal }, runs, strategy: 'full_thread_summary',
+      items: items.filter((item) => covered.has(item.runId)),
+    }, { tokenCap }).summaryText;
+  }
+
   deliveryOf(sessionId, prompts) {
     return createInputDelivery({
       session: this.agentOf(sessionId)?.session, flushSession: this.flushSession, provider: this.route, prompts,
@@ -302,26 +328,37 @@ export class HarnessBridge {
     return opening;
   }
 
-  async #begin(sessionId, { prompts, link, model, effort, signal }) {
+  async #begin(sessionId, { prompts, link, events, model, effort, signal }) {
     signal = AbortSignal.any([this.#lifetime.signal, ...(signal ? [signal] : [])]);
     signal.throwIfAborted();
     const previous = this.#runs.get(sessionId);
     // The conversation's process is kept from turn to turn; only deep sleep (`release`) or a close lets it go.
-    const retained = previous?.finished && previous.handle.alive ? previous.handle : undefined;
+    let retained = previous?.finished && previous.handle.alive ? previous.handle : undefined;
     await previous?.close({ preserveBackground: Boolean(retained) });
     const observedSubagents = await previous?.team?.checkpoint() ?? link?.nativeSubagents;
     const agent = this.agentOf(sessionId);
     const delivery = this.deliveryOf(sessionId, prompts);
     let team;
     let handle;
+    let handover = null;
     try {
       await delivery.prepare();
       const input = await this.inputOf(prompts, { signal });
+      // T3 Code's provider switch: the turns this agent has not seen go with this turn's prompt (host/providers/handoff/).
+      handover = await this.#handOver(sessionId, { prompts, link, events, model, input }).catch(async (error) => {
+        // T3 Code's recovery (ProviderTurnStartService): what the agent missed no longer fits its native session, or an earlier delivery
+        // into it is uncertain. The conversation moves to a fresh native session of the same agent, with all of it as one summary.
+        if (!link?.nativeSessionId || !(error instanceof ContextHandoffBudgetError || error instanceof ContextHandoffDeliveryUncertainError)) throw error;
+        await retained?.close?.({ preserveBackground: false });
+        retained = undefined;
+        link = undefined;
+        return this.#handOver(sessionId, { prompts, link, events, model, input, fresh: true });
+      });
       // Tools the host serves must never keep a conversation from starting.
       const hostTools = await Promise.resolve(this.toolsOf?.(sessionId, { agent, signal })).catch(() => null);
       handle = await this.driver.start({
-        sessionId, agent, ...input, resume: link?.nativeSessionId, cwd: agent?.session?.header?.cwd,
-        model, effort, permission: this.permissionOf(agent), signal,
+        sessionId, agent, ...input, ...(handover?.history ? { history: handover.history } : {}), resume: link?.nativeSessionId, cwd: agent?.session?.header?.cwd,
+        model, effort, serviceTier: this.serviceTierOf?.(agent, model), permission: this.permissionOf(agent), signal,
         observeSubagents: this.teams ? () => (team = this.teams.observe(agent, observedSubagents)) : undefined,
         observedSubagents, onInput: delivery.record, previous: retained,
         onTasks: this.jobs?.observe(agent), hostTools,
@@ -329,8 +366,11 @@ export class HarnessBridge {
       team = handle.team ?? team;
       signal.throwIfAborted();
       await delivery.accepted(handle.nativeSessionId);
+      await handover?.accepted(handle);
+      handover = null;
       signal.throwIfAborted();
     } catch (error) {
+      await handover?.unsent().catch(() => {});
       await handle?.close?.({ preserveBackground: Boolean(retained) && !this.#lifetime.signal.aborted });
       await delivery.failed(signal);
       if (!handle?.team) await team?.end({ ok: false, error });
@@ -341,6 +381,69 @@ export class HarnessBridge {
     this.#runs.set(sessionId, run);
     try { this.onLink?.({ route: this.route, nativeSessionId: handle.nativeSessionId, sessionId }); } catch { /* bookkeeping only */ }
     return run;
+  }
+
+  /**
+   * T3 Code's message dispatch (Orchestrator) and turn start (ProviderTurnStartService) for this route: plan which finished turns
+   * this agent has not seen, prepare the handoff once per turn, deliver it (Codex: its own history; others: ahead of the prompt) and
+   * persist where it went. -> null, or { history?, accepted(handle), unsent() }; `input.prompt` carries inline context.
+   */
+  async #handOver(sessionId, { prompts, link, events, model, input, fresh = false }) {
+    if (!events) return null;
+    const threadId = `dsh:${sessionId}`;
+    const plan = planProviderSwitch({ events, threadId, route: this.route, linked: Boolean(link?.nativeSessionId), fresh });
+    const turn = events.findLast((event) => event.type === 'turn/start')?.data?.turn;
+    if (!plan || turn === undefined) return null;
+    const id = `${sessionId}:${this.route}:${turn}${fresh ? ':fresh' : ''}`;
+    const NEW_NATIVE = `new:${id}`;
+    const nativeThreadId = link?.nativeSessionId ?? NEW_NATIVE;
+    const existing = contextHandoffs.get(id);
+    const handoff = existing?.history || existing?.delivery ? existing : {
+      ...prepareProviderHandoff({
+        threadId, targetRunId: `turn-${turn}`, fromProviderThreadIds: plan.fromProviderThreadIds,
+        toProviderThreadId: link?.nativeSessionId ? `${this.route}:${link.nativeSessionId}` : this.route,
+        coveredRunOrdinals: plan.coveredRunOrdinals, runs: plan.runs, strategy: plan.strategy, items: plan.items,
+      }, { tokenCap: handoffTokenCap() }),
+      id, sessionId,
+      rpcIds: prompts.map((prompt) => prompt.source?.rpcId).filter((rpcId) => typeof rpcId === 'string'),
+      from: plan.from, to: { route: this.route, provider: this.route, model },
+    };
+    const handoffs = [handoff, ...contextHandoffs.pendingFor(sessionId, this.route).filter((record) => record.id !== id)];
+    let staged;
+    const delivery = await deliverContextHandoffs({
+      handoffs, nativeThreadId, runId: `turn-${turn}`,
+      budget: () => handoffBudget({
+        tokenCap: handoffTokenCap(), userText: input.prompt ?? '', attachments: (input.images ?? []).map(() => ({ type: 'image' })),
+        // T3's contextUsageForHandoff: only a native session that is resumed has a measured context; a new one starts empty.
+        usage: link?.nativeSessionId ? contextUsageTracker.usageOf(sessionId, this.driver.id) : null,
+        modelContextWindow: contextUsageTracker.capacityOf(this.driver.id, model),
+      }),
+      deferInline: isSlashCommandMessage({ role: 'user', text: input.prompt ?? '' }),
+      alreadyDeliveredItemIds: contextHandoffs.deliveredItemIds(sessionId, link?.nativeSessionId),
+      // The native session opens inside driver.start: the history is staged and written there, before the prompt.
+      ...(this.driver.injectsHistory ? { inject: async (history) => { staged = history; return true; } } : {}),
+      persist: (record) => contextHandoffs.save(record),
+    });
+    if (delivery.context) input.prompt = withInlineContext(delivery.context, input.prompt ?? '');
+    const ids = handoffs.map((record) => record.id);
+    return {
+      ...(staged ? { history: { items: historyResponseItems(staged.messages, staged.context), inline: renderHistory(staged.messages, staged.context) } } : {}),
+      async accepted(started) {
+        if (!staged) await delivery.delivered();
+        // A codex without thread/inject_items got the history ahead of its prompt instead.
+        else if (started.historyDelivery === 'inline') {
+          for (const record of handoffs) {
+            const current = contextHandoffs.get(record.id);
+            if (current?.delivery) contextHandoffs.save({ ...current, delivery: { ...current.delivery, status: 'inline' } });
+          }
+        }
+        if (nativeThreadId === NEW_NATIVE && started.nativeSessionId) contextHandoffs.bindNative(ids, started.nativeSessionId);
+      },
+      async unsent() {
+        if (!staged) return delivery.unsent();
+        for (const record of handoffs) contextHandoffs.save(record);
+      },
+    };
   }
 
   async forward(sessionId, run, prompt, signal) {
@@ -458,7 +561,7 @@ export function createHarnessAdapter(bridge) {
     yield { type: 'finish', reason: { kind: 'stop' } };
   }
 
-  async function* step(run, signal, resumePending, goalRound) {
+  async function* step(run, signal, resumePending, goalRound, onUsage) {
     const previousGoal = run.backgroundStep?.goal;
     run.backgroundStep = undefined;
     let finalText = previousGoal && previousGoal.round.id === goalRound?.id ? `${previousGoal.text}\n\n` : '';
@@ -504,23 +607,32 @@ export function createHarnessAdapter(bridge) {
         } else if (event.type === 'usage') {
           usage ??= {};
           for (const [key, value] of Object.entries(event.usage)) usage[key] = (usage[key] ?? 0) + value;
+        } else if (event.type === 'context-usage') {
+          onUsage?.(undefined, event);
         } else if (event.type === 'step-end' || event.type === 'turn-end') {
           yield* closeOpen();
           if (event.type === 'turn-end' && event.ok === false) {
-            if (usage || event.usage) yield { type: 'usage', usage: usageOf(usage ?? event.usage) };
+            if (usage || event.usage) {
+              const reported = usageOf(usage ?? event.usage);
+              onUsage?.(reported);
+              yield { type: 'usage', usage: reported };
+            }
             throw event.error instanceof Error ? event.error : harnessError(String(event.error ?? 'The harness failed.'), 'HARNESS_FAILED');
           }
-          // DSH can admit input after the native turn ends, before it consumes the final answer.
-          // Drain old tool steps first; only the tool-free boundary can hand over to a resumed writer.
-          if (calls === 0 && !event.continuation && run.finished && run.turnEnd?.ok && event.reason !== 'tool-calls') {
-            const next = await resumePending?.(run);
-            if (next) {
-              run = next;
-              separatesNextAnswer = hasText;
-              continue;
-            }
+          // The final assistant step can reach DSH before the native turn ends.
+          // With pending input, keep draining until the native outcome so the next turn can carry it.
+          if (resumePending && calls === 0 && !event.continuation && event.reason !== 'tool-calls') {
+            if (event.type === 'step-end') continue;
+            run = await resumePending(run);
+            resumePending = undefined;
+            separatesNextAnswer = hasText;
+            continue;
           }
-          if (usage || event.usage) yield { type: 'usage', usage: usageOf(usage ?? event.usage) };
+          if (usage || event.usage) {
+            const reported = usageOf(usage ?? event.usage);
+            onUsage?.(reported);
+            yield { type: 'usage', usage: reported };
+          }
           // The end of a goal round: the harness cannot call update_goal, so what it says of the goal is done here, before DSH sees the agent idle and starts another round.
           const goal = goalRound && calls === 0 ? { round: goalRound, text: finalText } : undefined;
           if (event.continuation) run.backgroundStep = { continuation: event.continuation, goal, signal };
@@ -549,7 +661,13 @@ export function createHarnessAdapter(bridge) {
     imageRequestPricing() { return undefined; },
     listModels() { return driver.listModels(); },
     resolveModel(provider, model) {
-      return driver.resolveModel(model).then((info) => ({ ...info, provider, context: { contextWindow: CONTEXT_WINDOW } }));
+      return driver.resolveModel(model).then((info) => {
+        // The driver's own real capacity, kept only for dudu's own context-usage reading: DSH itself always
+        // gets the sentinel below, never this one (see host/providers/context-usage.mjs).
+        const { contextWindow: capacity, ...rest } = info;
+        contextUsageTracker.recordCapacity(driver.id, model, capacity);
+        return { ...rest, provider, context: { contextWindow: CONTEXT_WINDOW } };
+      });
     },
     async prepareCall(provider, model, signal) {
       return { model: await this.resolveModel(provider, model, signal), stream: (options) => this.stream(options) };
@@ -559,8 +677,9 @@ export function createHarnessAdapter(bridge) {
       const { signal } = options;
       try {
         if (options.purpose) {
-          if (options.purpose === 'compaction') throw manualCompactionError(driver.name);
-          yield* single(options.purpose === 'session-title' ? titleOf(options.messages) : '');
+          const text = options.purpose === 'compaction' ? await bridge.compactionDigest(options.sessionId, options.maxTokens, signal)
+            : options.purpose === 'session-title' ? titleOf(options.messages) : '';
+          yield* single(text);
           return;
         }
         bridge.beforeStep?.(options.sessionId);
@@ -573,7 +692,7 @@ export function createHarnessAdapter(bridge) {
         }
         if (!continuing) {
           if (!request.promptText.trim() && !request.prompts.some((message) => message.content.some((block) => block.type === 'image'))) throw harnessError('There is nothing to send to the harness.', 'HARNESS_NO_PROMPT');
-          run = await bridge.begin(options.sessionId, { ...request, model: options.model, effort: options.reasoningEffort, signal });
+          run = await bridge.begin(options.sessionId, { ...request, events, model: options.model, effort: options.reasoningEffort, signal });
         } else {
           // Input typed while the harness works reaches DSH as steering; hand each message over once.
           for (const prompt of request.prompts) {
@@ -590,12 +709,12 @@ export function createHarnessAdapter(bridge) {
           }
         }
         const goalRound = request.prompts.find(isGoalRound);
-        yield* step(run, signal, async (completed) => {
-          const prompts = request.prompts.filter((prompt) => !completed.forwarded.has(prompt.id));
-          if (!prompts.length) return;
+        const pendingPrompts = request.prompts.filter((prompt) => !run.forwarded.has(prompt.id));
+        const resumePending = pendingPrompts.length ? async (completed) => {
+          signal?.throwIfAborted();
           const nativeSubagents = await completed.team?.checkpoint();
           const next = await bridge.begin(options.sessionId, {
-            prompts,
+            prompts: pendingPrompts,
             link: {
               ...request.link, nativeSessionId: completed.nativeSessionId,
               ...(nativeSubagents?.length ? { nativeSubagents } : {}),
@@ -604,7 +723,19 @@ export function createHarnessAdapter(bridge) {
           });
           for (const id of completed.forwarded) next.forwarded.add(id);
           return next;
-        }, goalRound);
+        } : undefined;
+        let hasNativeReading = false;
+        const onUsage = (reported, context) => {
+          if (context) {
+            hasNativeReading = true;
+            contextUsageTracker.recordCapacity(driver.id, options.model, context.contextWindow);
+            contextUsageTracker.recordUsage(options.sessionId, driver.id, options.model, context.usedTokens);
+          } else if (!hasNativeReading) {
+            contextUsageTracker.recordUsage(options.sessionId, driver.id, options.model,
+              (reported.inputTokens ?? 0) + (reported.cacheReadTokens ?? 0) + (reported.cacheWriteTokens ?? 0));
+          }
+        };
+        yield* step(run, signal, resumePending, goalRound, onUsage);
       } catch (error) {
         if (!(error instanceof HarnessFailure)) throw error;
         // DSH discards codes on foreign Error classes. Its stream protocol carries our known failures without

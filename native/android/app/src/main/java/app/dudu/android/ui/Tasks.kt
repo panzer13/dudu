@@ -321,6 +321,7 @@ fun TaskScreen(route: Route, state: UiState, model: DuduViewModel,
     // A new task starts as 嘟嘟's does (the iPhone's `TaskDraft(options: nil)`), until what the computer offers is read.
     var mode by rememberSaveable { mutableStateOf(if (isNew) "new" else "reuse") }
     var sessionId by rememberSaveable { mutableStateOf("") }
+    var linkedSession by remember(state.computerId) { mutableStateOf<JSONObject?>(null) }
     var kind by rememberSaveable { mutableStateOf("daily") }
     var time by rememberSaveable { mutableStateOf("09:00") }
     var zone by rememberSaveable { mutableStateOf(TimeZone.getDefault().id) }
@@ -402,7 +403,6 @@ fun TaskScreen(route: Route, state: UiState, model: DuduViewModel,
             val result = model.request("tasks.get", json("id" to route.target)).getJSONObject("task")
             task = result
             if (!seeded) { seed(result); seeded = true }
-            if (result.optJSONObject("target")?.optString("mode") == "existing") loadSessions()
             try {
                 val history = model.request("tasks.history", json("id" to route.target))
                 runs = history.rows("runs"); cursor = if (history.isNull("nextCursor")) null else history.getLong("nextCursor")
@@ -414,6 +414,17 @@ fun TaskScreen(route: Route, state: UiState, model: DuduViewModel,
             }
         }
     } }
+    val linkedId = sessionId.ifBlank { task?.nullableString("sessionId").orEmpty() }
+    LaunchedEffect(linkedId, state.computerId, state.connected) {
+        linkedSession = null
+        if (linkedId.isBlank() || !state.connected) return@LaunchedEffect
+        try {
+            linkedSession = model.findSessionSummary(linkedId)
+        } catch (error: Exception) {
+            if (error is kotlinx.coroutines.CancellationException) throw error
+            DuduLog.failure("tasks.session.fail", error)
+        }
+    }
     /** Pause, resume, run now or delete the task, the iPhone's `TaskSheet.act`: 正在投递 for a run, 已删除任务 for a delete (and back to the list), 更改没能保存 for a failure. */
     fun action(name: String) {
         val current = task ?: return
@@ -576,7 +587,8 @@ fun TaskScreen(route: Route, state: UiState, model: DuduViewModel,
                 icon = { Glyph(DuduGlyphs.message, size = 16) }) { choose(TaskPicker.Target) }
             if (mode == "existing") {
                 val sessions = options.rows("sessions")
-                IssueChip(sessions.find { it.optString("id") == sessionId }?.optString("title") ?: w("关联会话"),
+                IssueChip(sessions.find { it.optString("id") == sessionId }?.optString("title")
+                    ?: linkedSession?.takeIf { it.optString("id") == sessionId }?.optString("title") ?: w("关联会话"),
                     ready, icon = { Glyph(DuduGlyphs.queue, size = 16) }) { choose(TaskPicker.Session) }
             }
             }
@@ -610,7 +622,7 @@ fun TaskScreen(route: Route, state: UiState, model: DuduViewModel,
                 }
             }
         } else {
-        TaskDetail(task, runs, historyFailed, cursor != null, loadingMore, options, Modifier.weight(1f), loadMore = {
+            TaskDetail(task, runs, historyFailed, cursor != null, loadingMore, options, linkedSession, Modifier.weight(1f), loadMore = {
             val before = cursor ?: return@TaskDetail
             if (loadingMore) return@TaskDetail
             loadingMore = true
@@ -625,11 +637,21 @@ fun TaskScreen(route: Route, state: UiState, model: DuduViewModel,
                     historyFailed = true
                 } finally { loadingMore = false }
             }
-        }) { id, title ->
+        }) { id ->
             // From the quick sheet: leave it, so that it comes back with 嘟嘟's chat. Elsewhere the sheet over the conversation goes first, and the conversation that is open already stays (the
             // iPhone's `SessionTasksSheet.openSession`).
-            if (leave != null) leave { model.openSession(id, title) }
-            else { close?.invoke(); if (id != state.session?.id) model.openSession(id, title) }
+            if (leave == null && id == state.session?.id) close?.invoke()
+            else scope.launch {
+                try {
+                    val session = linkedSession?.takeIf { it.optString("id") == id } ?: model.findSessionSummary(id) ?: return@launch
+                    val title = session.getString("title")
+                    if (leave != null) leave { model.openSession(id, title) }
+                    else { close?.invoke(); model.openSession(id, title) }
+                } catch (error: Exception) {
+                    if (error is kotlinx.coroutines.CancellationException) throw error
+                    DuduLog.failure("tasks.session.fail", error)
+                }
+            }
         }
         // What can be done with the task, with the words under the icons: pause or resume it (not one that is over), run it now, edit it, delete it (red, asks first). One at a time: the one on
         // its way shows a spinner and the others wait.
@@ -682,9 +704,8 @@ fun TaskScreen(route: Route, state: UiState, model: DuduViewModel,
  */
 @Composable
 private fun TaskDetail(task: JSONObject?, runs: List<JSONObject>, historyFailed: Boolean, hasMore: Boolean, loadingMore: Boolean,
-    options: JSONObject, modifier: Modifier, loadMore: () -> Unit, openSession: (String, String) -> Unit) {
+    options: JSONObject, linked: JSONObject?, modifier: Modifier, loadMore: () -> Unit, openSession: (String) -> Unit) {
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
-    val sessions = options.rows("sessions")
     LazyColumn(modifier.fillMaxWidth().testTag("task-detail-list"), contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 14.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(22.dp)) {
         if (task == null) return@LazyColumn
@@ -728,8 +749,8 @@ private fun TaskDetail(task: JSONObject?, runs: List<JSONObject>, historyFailed:
             TaskSection(w("任务运行记录")) {
                 runs.forEachIndexed { index, run ->
                     if (index > 0) HorizontalDivider(Modifier.padding(start = 52.dp), thickness = .5.dp, color = MaterialTheme.colorScheme.outlineVariant)
-                    val session = run.nullableString("sessionId")?.let { id -> sessions.find { it.optString("id") == id } }
-                    TaskRunRow(run, zone, session != null) { session?.let { openSession(it.getString("id"), it.optString("title")) } }
+                    val id = run.nullableString("sessionId")
+                    TaskRunRow(run, zone, id != null) { id?.let(openSession) }
                 }
                 if (historyFailed) Text(w("任务没能加载"), Modifier.fillMaxWidth().padding(16.dp), fontSize = 14.sp, color = muted,
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center)
@@ -743,12 +764,9 @@ private fun TaskDetail(task: JSONObject?, runs: List<JSONObject>, historyFailed:
             }
         }
         // The conversation the runs go to: the one it names, or the one it made and reuses; only one this phone knows.
-        val linkedId = task.optJSONObject("target")?.let { target -> if (target.optString("mode") == "existing") target.nullableString("sessionId") else null }
-            ?: task.nullableString("sessionId")
-        val linked = linkedId?.let { id -> sessions.find { it.optString("id") == id } }
         if (linked != null) item("session") {
             TaskSection(w("关联会话")) {
-                Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).clickable { openSession(linked.getString("id"), linked.optString("title")) }
+                Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).clickable { openSession(linked.getString("id")) }
                     .padding(horizontal = 16.dp).testTag("task-session"), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(linked.optString("title"), Modifier.weight(1f), fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)

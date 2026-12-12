@@ -3,7 +3,7 @@
 // right, a line of detail under the name), the three kinds of button (the action of a row, the main action of a form, the icon of a
 // row), and the three states of a page that is read (reading, could not be read, nothing there).
 import { forwardRef, useEffect, useRef, useState } from 'react';
-import { ChevronDown } from 'lucide-react';
+import { Check, ChevronDown, Copy } from 'lucide-react';
 import { Button } from '../components/button.jsx';
 import { Command, CommandItem, CommandList } from '../components/command.jsx';
 import { Input } from '../components/input.jsx';
@@ -96,6 +96,27 @@ export const QuietButton = forwardRef(function QuietButton({ className, ...props
 export const IconAction = forwardRef(function IconAction({ label, className, children, ...props }, ref) {
   return <Button ref={ref} variant="ghost" size="icon-sm" aria-label={label} title={label} className={cn('size-7 rounded-lg text-muted-foreground', className)} {...props}>{children}</Button>;
 });
+
+/** A copy button sized for a line of text in the connection guide or the Relay title. */
+export function InlineCopyButton({ text }) {
+  const [copied, setCopied] = useState(false);
+  const reset = useRef(null);
+  useEffect(() => () => clearTimeout(reset.current), []);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      clearTimeout(reset.current);
+      setCopied(true);
+      reset.current = setTimeout(() => setCopied(false), 2000);
+    } catch { /* clipboard access may be unavailable */ }
+  };
+  return (
+    <Button variant="ghost" size="icon-xs" className="relative -top-px -my-0.5 size-[18px] align-middle text-muted-foreground" aria-label={T.shell.copy} title={copied ? T.shell.copied : T.shell.copy} onClick={copy}>
+      {copied ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
+      <span role="status" className="sr-only">{copied ? T.shell.copied : ''}</span>
+    </Button>
+  );
+}
 
 /** A field of a form, 32px high with the corners of the buttons. */
 export const Field = forwardRef(function Field({ className, ...props }, ref) {

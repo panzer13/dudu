@@ -12,16 +12,20 @@ const MAX_TEXT = 60_000;
  * 2026-11-11: "图片无法展示"): that line is its command's pair of events, with the text kept by the plugin (`lookup(commandId)`), so the event alone has no text and `lookup` gives it.
  */
 function markdownOf(event, lookup) {
-  if (event?.type === 'assistant/message' && event.surfaceOp === 'append') {
-    const content = event.data?.message?.content;
-    if (!Array.isArray(content)) fail();
-    return content.filter((block) => block?.type === 'text' && typeof block.text === 'string').map((block) => block.text).join('').slice(0, MAX_TEXT);
-  }
+  const reply = assistantMarkdown(event);
+  if (reply !== undefined) return reply;
   if (event?.type === 'command/run' && event.data?.name === SAY_COMMAND && typeof event.data.commandId === 'string' && typeof lookup === 'function') {
     const record = lookup(event.data.commandId);
     if (record && ['reply', 'task'].includes(record.kind) && typeof record.text === 'string') return record.text.slice(0, MAX_TEXT);
   }
   return fail();
+}
+
+export function assistantMarkdown(event) {
+  if (event?.type !== 'assistant/message' || event.surfaceOp !== 'append') return undefined;
+  const content = event.data?.message?.content;
+  if (!Array.isArray(content)) return undefined;
+  return content.filter((block) => block?.type === 'text' && typeof block.text === 'string').map((block) => block.text).join('').slice(0, MAX_TEXT);
 }
 
 // A URL supplied by the phone is only a selector: the persisted message (or the group line the plugin kept) grants the file read.

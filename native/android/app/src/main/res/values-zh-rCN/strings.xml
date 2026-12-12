@@ -49,6 +49,8 @@
     <string name="yesterday">昨天</string>
     <string name="image">图片</string>
     <string name="save">保存</string>
+    <string name="handoff">已交接</string>
+    <string name="handoff_description">已交接，从 %1$s 到 %2$s</string>
     <string name="workflow_backlog">待规划</string>
     <string name="workflow_todo">待办</string>
     <string name="workflow_in_progress">处理中</string>

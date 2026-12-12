@@ -2,6 +2,33 @@ import XCTest
 @testable import Dudu
 
 final class BoardUnreadTests: XCTestCase {
+    func testBoardMessageIsVisibleWithoutMovingTheHistoryCursor() throws {
+        let rowData = Data("""
+        {"id":"issue:1","title":"Chat","sessionId":"chat","sessionState":"unread","deepSleep":false,"readSeq":12,"pinned":false,
+         "previewSeq":12,"messageRead":{"through":8,"manual":false,"kind":"message"},
+         "messageEntries":[{"id":"reply","seq":12,"type":"assistant","text":"New reply","time":100}]}
+        """.utf8)
+        var row = try JSONDecoder().decode(BoardConversation.self, from: rowData)
+        row.projectMessages()
+        XCTAssertEqual(row.preview, "New reply")
+        XCTAssertEqual(row.receivedAt, 100)
+        XCTAssertTrue(row.unread)
+        let position = try XCTUnwrap(row.messagePosition)
+        let cached = Transcript(entries: [], turns: [], live: nil, throughSeq: 8, synchronized: true)
+        let shown = try XCTUnwrap(Transcript.includingBoardMessages(position.entries, in: cached))
+        XCTAssertTrue(position.isCovered(by: shown))
+        XCTAssertEqual(shown.entries.map(\.id), ["reply"])
+        XCTAssertEqual(shown.throughSeq, 8)
+
+        var receipt = row
+        receipt.messageRead?.through = 12
+        receipt.messageEntries = nil
+        receipt = receipt.retainingMessages(from: row)
+        receipt.projectMessages()
+        XCTAssertFalse(receipt.unread)
+        XCTAssertEqual(receipt.messagePosition?.entries, position.entries)
+    }
+
     func testUnreadCountsTheScopeAndPinsOncePerSession() throws {
         let rows = try JSONDecoder().decode([BoardConversation].self, from: Data("""
         [
