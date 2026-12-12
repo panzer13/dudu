@@ -17,13 +17,14 @@ function liveUpdate(previous, current, compactToolReferences) {
       delete next[field];
     }
   }
-  if (compactToolReferences && Array.isArray(current.calls)) {
+  if (compactToolReferences && (Array.isArray(current.calls) || Array.isArray(previous.calls))) {
+    const currentCalls = Array.isArray(current.calls) ? current.calls : previous.calls;
     const previousCalls = new Map((previous.calls ?? []).map((call) => [call.id, call]));
-    const currentIds = new Set(current.calls.map((call) => call.id));
-    const upsert = current.calls.filter((call) => !isDeepStrictEqual(previousCalls.get(call.id), call));
+    const currentIds = new Set(currentCalls.map((call) => call.id));
+    const upsert = currentCalls.filter((call) => !isDeepStrictEqual(previousCalls.get(call.id), call));
     const removed = [...previousCalls.keys()].filter((id) => !currentIds.has(id));
     delete next.calls;
-    if (upsert.length || removed.length) next.callsDelta = { upsert, removed };
+    if (upsert.length || removed.length || !Array.isArray(current.calls)) next.callsDelta = { upsert, removed };
   }
   return next;
 }
@@ -54,8 +55,8 @@ function resumeTranscript(transcript, since, anchor) {
   return {
     ...transcript,
     incremental: true,
-    // A command, tool call or handoff can gain fields after its entry first
-    // appears. Include those entries in the overlap after time away.
+    // A command or handoff can gain fields after its entry first appears.
+    // Include those entries in the overlap after time away.
     entries: transcript.entries.filter((entry) => (Number.isSafeInteger(anchor) && entry.seq === anchor) || entry.seq > since || entry.seq < transcript.beforeSeq
       || entry.type === 'command' || entry.handoff),
     turns: transcript.turns.filter((turn) => turn.lastSeq > since || turn.end === undefined),

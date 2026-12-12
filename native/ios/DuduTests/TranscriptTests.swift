@@ -126,6 +126,12 @@ final class TranscriptBuilderTests: XCTestCase {
         ), incremental: true)
         XCTAssertEqual(held.merging(appended).live?.calls?.map(\.id), ["first", "next"])
 
+        let textOnly = Transcript(entries: [], turns: [], live: .init(
+            id: "live", text: nil, reasoning: nil, calls: nil, complete: nil,
+            callsDelta: .init(upsert: [], removed: [])
+        ), incremental: true)
+        XCTAssertEqual(held.merging(textOnly).live?.calls?.map(\.id), ["first"])
+
         let completed = call("first", "bash", "Run tests", status: "done")
         let changed = Transcript(entries: [], turns: [], live: .init(
             id: "live", text: nil, reasoning: nil, calls: nil, complete: nil,
@@ -134,6 +140,19 @@ final class TranscriptBuilderTests: XCTestCase {
         let merged = held.merging(appended).merging(changed)
         XCTAssertEqual(merged.live?.calls?.map(\.id), ["first"])
         XCTAssertEqual(merged.live?.calls?.first?.status, "done")
+    }
+
+    func testCompactToolStatusPatchUpdatesCachedEntries() {
+        var call = call("call", "bash", "Run tests", status: "running")
+        call.seq = 3
+        let cached = Transcript(entries: [
+            TranscriptEntry(type: "assistant", id: "message", seq: 2, calls: [call])
+        ], turns: [], live: nil, beforeSeq: 0, throughSeq: 8, synchronized: true)
+        let update = Transcript(entries: [], turns: [], live: nil, beforeSeq: 8, throughSeq: 10,
+            tools: ["call": TranscriptToolReference(seq: 3, resultSeq: 10, status: "error")],
+            synchronized: true, incremental: true)
+
+        XCTAssertEqual(cached.merging(update).entries.first?.calls?.first?.status, "error")
     }
 
     private func call(_ id: String, _ name: String, _ detail: String, activity: String = "commands", status: String = "done")

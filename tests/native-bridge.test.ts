@@ -1223,6 +1223,79 @@ test('compact tool history keeps reply text and summaries, then reads tool detai
   }
 });
 
+test('compact history carries the tool result position without scanning earlier session pages', async () => {
+  const records = [
+    surface('assistant/message', 1, 1, { turn: 1, step: 1, message: { id: 'message', content: [
+      { type: 'text', text: 'Visible reply' },
+      { type: 'tool-call', id: 'old-call', name: 'shell', arguments: { description: 'Check old output' } },
+    ] } }),
+    surface('tool/call', 2, 2, { turn: 1, step: 1, callId: 'old-call', name: 'shell', arguments: { description: 'Check old output' } }),
+    surface('tool/result', 3, 3, { turn: 1, step: 1, message: { toolCallId: 'old-call', content: [{ type: 'text', text: 'old result' }] } }),
+    ...Array.from({ length: 300 }, (_, index) => eventMessage(`message-${index}`, index + 4, `reply-${index}`)),
+  ];
+  const cursor = records.at(-1).event.seq;
+  const { bridge, calls } = makeHarness({
+    snapshot: { type: 'snapshot', cursor, records: records.slice(-40), hasMore: true, projections: { values: {} } },
+    responses: {
+      'session/page': ({ beforeSeq, throughSeq, maxMessages }) => {
+        const matching = records.filter(({ event }) => event.seq < beforeSeq && event.seq <= throughSeq);
+        return { records: matching.slice(-maxMessages), hasMore: matching.length > maxMessages };
+      },
+    },
+  });
+  const connection = attachmentConnection();
+  connection.client = { capabilities: ['conversation.sync', 'conversation.tools.compact'] };
+  try {
+    await bridge.dispatch('session.watch', {
+      id: 'session-1', transcript: true, watchId: crypto.randomUUID(),
+    }, connection, { watchGeneration: connection.watchGeneration });
+    const beforeHistory = calls.filter(({ endpoint }) => endpoint === 'session/page').length;
+    const history = await bridge.dispatch('session.page', {
+      id: 'session-1', beforeSeq: 4, throughSeq: cursor,
+    }, connection);
+    const historyReads = calls.filter(({ endpoint }) => endpoint === 'session/page').length - beforeHistory;
+    const call = history.transcript.entries[0].calls[0];
+    assert.equal(call.id, 'old-call');
+    assert.equal(call.resultSeq, 3);
+    assert.equal(historyReads, 1);
+
+    const beforeDetail = calls.filter(({ endpoint }) => endpoint === 'session/page').length;
+    const detail = await bridge.dispatch('session.tool', {
+      id: 'session-1', callId: call.id, seq: call.seq, resultSeq: call.resultSeq,
+    }, connection);
+    const detailReads = calls.filter(({ endpoint }) => endpoint === 'session/page').length - beforeDetail;
+
+    assert.equal(detail.output.text, 'old result');
+    assert.equal(detailReads, 2, 'the call and result are read directly, without scanning unrelated pages');
+  } finally {
+    await connection.stopWatch();
+  }
+});
+
+test('compact resume sends result status for a cached tool outside the current transcript window', async () => {
+  const records = [
+    ...Array.from({ length: 39 }, (_, index) => eventMessage(`recent-${index}`, index + 961, `reply-${index}`)),
+    surface('tool/result', 1000, 1000, {
+      message: { source: { callId: 'cached-call' }, isError: true, content: [{ type: 'text', text: 'failed' }] },
+    }),
+  ];
+  const { bridge } = makeHarness({
+    snapshot: { type: 'snapshot', cursor: 1000, records, projections: { values: {} } },
+  });
+  const connection = attachmentConnection();
+  connection.client = { capabilities: ['conversation.sync', 'conversation.tools.compact'] };
+  try {
+    const detail = await bridge.dispatch('session.watch', {
+      id: 'session-1', transcript: true, watchId: crypto.randomUUID(), since: 990,
+    }, connection, { watchGeneration: connection.watchGeneration });
+
+    assert.equal(detail.transcript.entries.some((entry) => entry.calls?.some((call) => call.id === 'cached-call')), false);
+    assert.deepEqual(detail.transcript.tools['cached-call'], { resultSeq: 1000, status: 'error' });
+  } finally {
+    await connection.stopWatch();
+  }
+});
+
 test('compact live tool calls publish only the one-line summary', async () => {
   const snapshot = {
     type: 'snapshot', cursor: 0, records: [], projections: { values: {} },

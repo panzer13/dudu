@@ -1090,7 +1090,7 @@ function reasoningSummary(value) {
   return characters.length > 160 ? `${characters.slice(0, 159).join('')}…` : line;
 }
 
-function transcriptFrom(state, changeCounts, videoLinks, handoffOf) {
+function transcriptFrom(state, changeCounts, videoLinks, handoffOf, includeToolResultSeq = false) {
   const hidden = state.summary?.id && state.summary.id === assistantId() ? hiddenOf() : null;
   const anchor = state.anchorEntry;
   const window = anchor && anchor.seq <= state.conversation.cursor && !state.entries.some((entry) => entry.id === anchor.id)
@@ -1120,11 +1120,12 @@ function transcriptFrom(state, changeCounts, videoLinks, handoffOf) {
     if (!entry.calls && !videoMarkdown && compactReasoning === undefined) return entry;
     const calls = entry.calls?.map((call) => {
       const reference = toolReference(state.conversation, call.id);
-      const compactReference = Object.fromEntries(Object.entries(reference)
-        .filter(([key]) => key !== 'resultSeq'));
+      const compactReference = state.compactToolReferences && !includeToolResultSeq
+        ? Object.fromEntries(Object.entries(reference).filter(([key]) => key !== 'resultSeq'))
+        : reference;
       return {
         ...call,
-        ...(state.compactToolReferences ? compactReference : reference),
+        ...compactReference,
         status: state.callResults.get(call.id) ?? 'running',
       };
     });
@@ -2160,9 +2161,15 @@ export function createNativeBridge({ rpc, pages, navigation, conversationReads, 
       }, () => schedulePublish());
       initial = readDetail();
       if (synchronized) {
+        const updatedTools = state.compactToolReferences && Number.isSafeInteger(params.since)
+          ? Object.fromEntries([...state.conversation.tools]
+            .filter(([, tool]) => Number.isSafeInteger(tool.resultSeq) && tool.resultSeq > params.since)
+            .map(([id]) => [id, toolReference(state.conversation, id)]))
+          : undefined;
         sync = createConversationSync(watchId, initial, params.since, readDetail, params.anchor, {
           compactToolReferences: state.compactToolReferences,
         });
+        if (updatedTools && Object.keys(updatedTools).length) sync.initial.transcript.tools = updatedTools;
         connection.nativeConversationSync = sync;
         connection.wakeEvents?.();
       }
@@ -2718,7 +2725,10 @@ export function createNativeBridge({ rpc, pages, navigation, conversationReads, 
             watched.state.compactThinking,
           );
           installSnapshot(state, { ...page, cursor: throughSeq }, params.id);
-          return { transcript: transcriptFrom(state, conversationReads?.changeCounts, understands(connection.client, 'conversation.video-links'), understands(connection.client, 'conversation.handoff') ? handoffOf : undefined) };
+          return { transcript: transcriptFrom(state, conversationReads?.changeCounts,
+            understands(connection.client, 'conversation.video-links'),
+            understands(connection.client, 'conversation.handoff') ? handoffOf : undefined,
+            watched.state.compactToolReferences) };
         }
         case 'session.tool': {
           const watched = watchedSession(connection, params.id);

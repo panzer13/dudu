@@ -88,7 +88,7 @@ test('compact live tool summaries send only calls that changed while older sync 
   compact.changed();
   const compactTextUpdate = compact.poll(compact.initial.conversationCursor);
   assert.equal(compactTextUpdate.transcript.live.calls, undefined);
-  assert.equal(compactTextUpdate.transcript.live.callsDelta, undefined);
+  assert.deepEqual(compactTextUpdate.transcript.live.callsDelta, { upsert: [], removed: [] });
   assert.equal(compactTextUpdate.transcript.live.textAppend, ' more');
 
   legacy.changed();
@@ -112,4 +112,25 @@ test('compact live tool summaries send only calls that changed while older sync 
   compact.changed();
   const removal = compact.poll(statusUpdate.conversationCursor);
   assert.deepEqual(removal.transcript.live.callsDelta, { upsert: [], removed: ['call-19'] });
+});
+
+test('resume includes tool status changes from results after the cached cursor', () => {
+  const cached = { session: { id: 'session' }, transcript: {
+    synchronized: true, beforeSeq: 0, throughSeq: 8,
+    entries: [{ id: 'message', seq: 2, type: 'assistant', calls: [{ id: 'call', seq: 3, status: 'running' }] }],
+    turns: [],
+  } };
+  const current = { session: { id: 'session' }, transcript: {
+    synchronized: true, beforeSeq: 8, throughSeq: 10, entries: [],
+    tools: {
+      'old-call': { seq: 2, resultSeq: 3, status: 'done' },
+      call: { seq: 3, resultSeq: 10, status: 'error' },
+    },
+    turns: [],
+  } };
+  const sync = createConversationSync(randomUUID(), current, cached.transcript.throughSeq, () => current, undefined,
+    { compactToolReferences: true });
+
+  assert.deepEqual(sync.initial.transcript.entries, []);
+  assert.deepEqual(sync.initial.transcript.tools, { call: { seq: 3, resultSeq: 10, status: 'error' } });
 });

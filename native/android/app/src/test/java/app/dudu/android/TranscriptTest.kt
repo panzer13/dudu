@@ -27,6 +27,12 @@ class TranscriptTest {
         assertEquals(listOf("first", "next"), merged.getJSONObject("live").rows("calls").map { it.getString("id") })
         assertFalse(merged.getJSONObject("live").has("callsDelta"))
 
+        val textOnly = transcript(json("id" to "live", "callsDelta" to json(
+            "upsert" to JSONArray(), "removed" to JSONArray(),
+        )), incremental = true)
+        assertEquals(listOf("first", "next"), mergeTranscript(merged, textOnly)
+            .getJSONObject("live").rows("calls").map { it.getString("id") })
+
         val updated = transcript(json("id" to "live", "callsDelta" to json(
             "upsert" to JSONArray(listOf(call("first", "done"))), "removed" to JSONArray(listOf("next")),
         )), incremental = true)
@@ -63,6 +69,21 @@ class TranscriptTest {
             "throughSeq" to 30, "hasMore" to true, "synchronized" to true)
         assertEquals(listOf("latest"), ids(mergeTranscript(merged, fresh)))
         assertEquals(25, mergeTranscript(merged, fresh).getInt("beforeSeq"))
+    }
+
+    @Test fun compactToolStatusPatchUpdatesCachedReferences() {
+        val call = json("id" to "call", "seq" to 3, "name" to "bash", "status" to "running")
+        val cached = json("entries" to JSONArray(listOf(json(
+            "id" to "message", "seq" to 2, "type" to "assistant", "calls" to JSONArray(listOf(call)),
+        ))), "turns" to JSONArray(), "beforeSeq" to 0, "throughSeq" to 8, "synchronized" to true)
+        val update = json("entries" to JSONArray(), "turns" to JSONArray(), "beforeSeq" to 8, "throughSeq" to 10,
+            "synchronized" to true, "incremental" to true,
+            "tools" to json("call" to json("seq" to 3, "resultSeq" to 10, "status" to "error")))
+
+        val merged = mergeTranscript(cached, update)
+        assertEquals("error", merged.getJSONObject("tools").getJSONObject("call").getString("status"))
+        assertEquals("running", merged.getJSONArray("entries").getJSONObject(0)
+            .getJSONArray("calls").getJSONObject(0).getString("status"))
     }
 
     @Test fun changeCountsSurviveExpiryAndCacheRestoreButNeverFollowAnotherComparison() {
