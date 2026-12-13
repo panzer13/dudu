@@ -198,7 +198,12 @@ export async function startAndroidFixture({ port = 0, reviewResponses = {} } = {
       if (method === 'session.team') return { members: [{ id: 'fixture-child', name: 'Fixture researcher', state: 'completed', canOpen: true,
         session: { id: 'fixture-child', subagent: { parentSessionId: params.id, mode: 'one-shot' } } }] };
       if (method === 'assistant.todos') return { outcome: 'success', rows: (await board.dispatch('board.list', { tab: 'all', layout: 'chat' })).conversations
-        .filter(row => row.issue).map(row => ({ ...row.issue, sessionId: row.sessionId })), nextCursor: null };
+        .filter(row => row.issue && activity.get(row.sessionId?.replace(/^dsh:/, ''))?.unread)
+        .map(row => {
+          const latest = activity.get(row.sessionId.replace(/^dsh:/, ''))?.attention;
+          return { ...row.issue, sessionId: row.sessionId,
+            ...(latest ? { latest: { who: 'agent', text: latest.preview, at: latest.messageAt } } : {}) };
+        }), nextCursor: null };
       if (method === 'assistant.reply.read') return detail(params.session.slice(4), 'read-only');
       if (method === 'session.page') return { transcript: { entries: [{ id: 'rich-1', type: 'user', seq: 1,
         text: 'Earlier fixture history.' }], turns: [], tools: {}, beforeSeq: 1, throughSeq: 20, hasMore: false } };
