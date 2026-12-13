@@ -97,6 +97,19 @@ test('the OAR prepare CLI also builds when invoked through a directory alias', a
     await readFile(join(reference.outputRoot, ownership), 'utf8'));
 });
 
+test('the root package carries the adapter and every pinned adapter dependency as runtime dependencies', async () => {
+  // A git-installed harness-mobile only gets its `dependencies`: the adapter (imported by
+  // host/providers at runtime) and each package its generated tree resolves (@botiverse/oar
+  // for oar:prepare, signal-exit for the process-ownership patch) must be mirrored here at
+  // the adapter's exact pins, or a consumer install (e.g. pnpm) cannot resolve them.
+  const rootManifest = JSON.parse((await readFile(join(root, 'package.json'))).toString());
+  const adapterManifest = JSON.parse((await readFile(join(source, 'package.json'))).toString());
+  assert.equal(rootManifest.dependencies?.['@dudu/oar-adapter'], 'file:packages/oar-adapter');
+  for (const [name, version] of Object.entries(adapterManifest.dependencies ?? {})) {
+    assert.equal(rootManifest.dependencies?.[name], version, `${name} must be mirrored in root dependencies`);
+  }
+});
+
 test('the desktop OAR bundle uses the prepared adapter and retains upstream, adapter and exit-hook notices', async () => {
   const { metafile } = await build({
     absWorkingDir: root, entryPoints: ['host/providers/oar-runtimes.mjs'],

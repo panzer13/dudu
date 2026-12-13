@@ -4,7 +4,9 @@
   "type": "module",
   "main": "index.ts",
   "dependencies": {
+    "@botiverse/oar": "0.120.0",
     "@dnd-kit/core": "6.3.1",
+    "@dudu/oar-adapter": "file:packages/oar-adapter",
     "@expo/metro-runtime": "~58.0.14",
     "expo": "~58.0.14",
     "expo-camera": "~58.0.10",
@@ -22,10 +24,10 @@
     "react-native-svg": "15.16.0",
     "react-native-web": "^0.21.4",
     "react-native-webview": "14.0.1",
+    "signal-exit": "4.1.0",
     "ws": "^8.22.0"
   },
   "devDependencies": {
-    "@dudu/oar-adapter": "file:packages/oar-adapter",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@tailwindcss/cli": "4.3.3",
     "@tanstack/react-virtual": "3.14.10",
@@ -84,7 +86,7 @@
     "web": "expo start --web",
     "typecheck": "tsc --noEmit",
     "oar:prepare": "node packages/oar-adapter/build.mjs",
-    "build:adapter": "node --experimental-strip-types scripts/build-adapter.mts",
+    "build:adapter": "node scripts/build-adapter.mjs",
     "share": "npm run build:adapter && node scripts/share.mjs",
     "desktop:link": "node scripts/desktop-link.mjs",
     "desktop:update": "node scripts/update-desktop.mjs",
