@@ -6,6 +6,7 @@ import { syncAgentAssets } from './sync-agent-assets.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
+const appVersion = JSON.parse(await readFile(join(root, 'package.json'), 'utf8')).version;
 const install = args.includes('--install');
 const testing = args.includes('--test');
 const option = (name, fallback) => {
@@ -31,6 +32,7 @@ run('xcodebuild', [
   '-project', 'native/ios/Dudu.xcodeproj', '-scheme', 'Dudu',
   '-configuration', configuration, '-sdk', 'iphoneos',
   '-destination', 'generic/platform=iOS', '-derivedDataPath', derived,
+  `MARKETING_VERSION=${appVersion}`,
   '-jobs', '2', '-allowProvisioningUpdates', '-allowProvisioningDeviceRegistration', 'build',
 ]);
 const app = join(derived, 'Build', 'Products', `${configuration}-iphoneos`, 'Dudu.app');
@@ -58,6 +60,7 @@ if (install || testing) {
       '-project', 'native/ios/Dudu.xcodeproj', '-scheme', 'Dudu',
       '-configuration', configuration, '-destination', `platform=iOS,id=${device.hardwareProperties.udid}`,
       '-destination-timeout', '30', '-derivedDataPath', derived,
+      `MARKETING_VERSION=${appVersion}`,
       '-resultBundlePath', result, '-parallel-testing-enabled', 'NO',
       '-allowProvisioningUpdates', '-allowProvisioningDeviceRegistration', 'test',
     ]);

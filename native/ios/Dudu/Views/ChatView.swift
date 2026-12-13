@@ -37,8 +37,10 @@ struct ChatView: View {
     @State private var cardFromTop = false
     @State private var transitionHistory: HistoryPresentation?
     @State private var presentationFrame = PagePresentationFrame()
-    @State private var historyFailure: String?
     @State private var historyRequestID: UUID?
+    @State private var historyRetryTask: Task<Void, Never>?
+    @State private var historyRetryTarget: DraftTarget?
+    @State private var historyRetryBoundary: Double?
     @State private var scrollGate = ScrollIdleGate()
     @State private var isVoiceMode = false
     /// The open "+" sheet. The page rides along in the item so presentation and page cannot disagree.
@@ -168,6 +170,7 @@ struct ChatView: View {
         }
         .onAppear {
             restoreDraft()
+            resumeEarlierHistoryRead()
             #if DEBUG && targetEnvironment(simulator)
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 1_200_000_000)
@@ -182,6 +185,9 @@ struct ChatView: View {
             }
         }
         .onChange(of: draftTarget) { _, _ in
+            pauseEarlierHistoryRead()
+            historyRetryTarget = nil
+            historyRetryBoundary = nil
             if transitionHistory?.target != draftTarget { transitionHistory = nil }
             assistantCompletion.reset()
             editorSelection = nil
@@ -195,8 +201,12 @@ struct ChatView: View {
             followsLatestMessage = true
             awayFromLatest = false
             cardFromTop = false
-            historyFailure = nil
-            historyRequestID = nil
+        }
+        .onChange(of: store.earlierHistoryBoundary) { _, boundary in
+            if let requestedBoundary = historyRetryBoundary, requestedBoundary != boundary {
+                historyRetryTarget = nil
+                historyRetryBoundary = nil
+            }
         }
         .onChange(of: isPageTransitioning) { _, moving in
             // Keep the page's laid-out messages while it moves; the watch continues refreshing.
@@ -205,8 +215,11 @@ struct ChatView: View {
             } else if transitionHistory == nil {
                 transitionHistory = currentHistoryPresentation
             }
+            if moving { pauseEarlierHistoryRead() }
+            else { resumeEarlierHistoryRead() }
         }
         .onDisappear {
+            pauseEarlierHistoryRead()
             presentationFrame.cancel()
             readFrame.cancel()
             latestContentVisible = false
@@ -249,8 +262,11 @@ struct ChatView: View {
             prepareFile(name: L10n.text("发送视频")) { try await VideoAttachments.load(item) }
         }
         .onChange(of: scenePhase) { _, phase in
-            guard phase != .active else { return }
-            cancelVoiceCapture()
+            if phase == .active { resumeEarlierHistoryRead() }
+            else {
+                pauseEarlierHistoryRead()
+                cancelVoiceCapture()
+            }
         }
         .onChange(of: composerFocused) { _, focused in
             DuduLog.record(focused ? "keyboard.focus" : "keyboard.dismiss")
@@ -259,6 +275,8 @@ struct ChatView: View {
             goalEditor = nil
         }
         .onChange(of: historyIsCovered) { _, isOpen in
+            if isOpen { pauseEarlierHistoryRead() }
+            else { resumeEarlierHistoryRead() }
             guard isOpen else { return }
             assistantCompletion.close()
             composerFocused = false
@@ -432,6 +450,7 @@ struct ChatView: View {
         let request: UUID?
         let target: DraftTarget?
         let size: CGSize
+        let readyWithoutHistory: Bool
     }
 
     private var messageHistory: some View {
@@ -441,6 +460,9 @@ struct ChatView: View {
         let canLoadAttachments = presentation.canLoadAttachments
         let emptyStateVisible = presentation.showsEmptyState
         let loadingStateVisible = presentation.showsLoadingState
+        let readyWithoutHistory = items.isEmpty
+        let canPage = scenePhase == .active && !historyIsCovered && !isPageTransitioning && transitionHistory == nil
+            && target == draftTarget && historyRequestID == nil && store.historyLoadTarget == nil
         let access = conversationAccess
         return ZStack(alignment: .bottom) {
             ConversationHistoryView(
@@ -448,7 +470,10 @@ struct ChatView: View {
                 // Leave room at the end while rows can still scroll behind the composer's blur.
                 topInset: historyTopInset + 7, bottomInset: chromeHeight + 11,
                 canLoadAttachments: canLoadAttachments, keyboardVisible: keyboardVisible,
-                isCovered: historyIsCovered, isPreparingForPresentation: presentationRequest != nil,
+                isCovered: historyIsCovered, earlierBoundary: canPage ? store.earlierHistoryBoundary : nil,
+                loadingEarlier: historyRequestID != nil,
+                presentationRequest: presentationRequest,
+                onPresentationLayout: schedulePreparedPresentation,
                 followsLatest: $followsLatestMessage,
                 awayFromLatest: $awayFromLatest, jumpToken: latestJump, cardFromTop: $cardFromTop,
                 onReachedStart: {
@@ -503,17 +528,39 @@ struct ChatView: View {
         .background {
             Color.clear
                 .onGeometryChange(for: PresentationLayout.self) { geometry in
-                    PresentationLayout(request: presentationRequest, target: target, size: geometry.size)
+                    PresentationLayout(
+                        request: presentationRequest, target: target, size: geometry.size,
+                        readyWithoutHistory: readyWithoutHistory
+                    )
                 } action: { layout in
                     presentationFrame.cancel()
-                    guard let request = layout.request, layout.size.width > 0, layout.size.height > 0 else { return }
-                    presentationFrame.afterLayout {
-                        let prepared = currentHistoryPresentation
-                        if onPresentationLayout(request, layout.target) { transitionHistory = prepared }
-                    }
+                    guard let request = layout.request, layout.size.width > 0, layout.size.height > 0,
+                          layout.readyWithoutHistory else { return }
+                    schedulePreparedPresentation(request, target: layout.target, viewportSize: layout.size)
                 }
                 // Re-arm the layout notification even when reopening the same retained conversation.
                 .id(presentationRequest)
+        }
+    }
+
+    private func schedulePreparedPresentation(_ request: UUID) {
+        schedulePreparedPresentation(request, target: draftTarget, viewportSize: nil)
+    }
+
+    private func schedulePreparedPresentation(_ request: UUID, target: DraftTarget?, viewportSize: CGSize?) {
+        presentationFrame.afterLayout {
+            guard presentationRequest == request else { return }
+            let prepared = currentHistoryPresentation
+            if let viewportSize, prepared.items.isEmpty {
+                DuduLog.record(
+                    "board.open.history_layout", requestId: request.uuidString,
+                    counts: ["itemCount": 0],
+                    geometry: ["contentHeight": 0, "contentWidth": 0, "contentOffsetX": 0,
+                               "viewportHeight": Double(viewportSize.height), "viewportWidth": Double(viewportSize.width)],
+                    state: "empty"
+                )
+            }
+            if onPresentationLayout(request, target) { transitionHistory = prepared }
         }
     }
 
@@ -538,23 +585,16 @@ struct ChatView: View {
                 questions: draftTarget == nil ? [] : store.questions, showsRunning: showsRunning
             )
         } else {
-            var built: [ConversationHistoryItem] = []
-            let isLoadingHistory = historyRequestID != nil
-                || (store.historyLoadTarget == draftTarget && draftTarget != nil)
-            if isLoadingHistory || historyFailure != nil {
-                built.append(.controls(isLoading: isLoadingHistory, failure: historyFailure))
-            }
             var trailing: [ConversationHistoryItem] = sessionApprovals.map {
                 .approval($0, isResponding: store.isRespondingApprovals.contains($0.id))
             }
             if draftTarget != nil {
                 trailing += store.questions.map(ConversationHistoryItem.questions)
             }
-            built += ConversationHistoryItem.transcriptItems(
+            items = ConversationHistoryItem.transcriptItems(
                 store.displayedTranscriptRows, timeSeparators: store.transcriptTimeSeparators, trailing: trailing,
                 showsRunning: showsRunning
             )
-            items = built
         }
         // Owner, 2026-11-20: saw this line ahead of two just-sent messages instead of after them, phone only.
         // transcriptItems defers it to the very end by construction, and a unit test covers exactly that; if this
@@ -583,20 +623,6 @@ struct ChatView: View {
                 .padding(.top, 2)
         case let .message(message):
             ChatMessageRow(message: message).equatable()
-        case let .controls(isLoading, failure):
-            VStack(alignment: .leading, spacing: 14) {
-                if isLoading {
-                    DuduLoadingRing(size: 16)
-                        .frame(maxWidth: .infinity, minHeight: 28)
-                        .accessibilityLabel(L10n.text("加载更早"))
-                        .accessibilityIdentifier("chat.history.loading")
-                }
-                if let failure {
-                    ConversationFailureView(message: failure) {
-                        if let target { loadEarlierHistory(target: target) }
-                    }
-                }
-            }
         case let .approval(approval, isResponding):
             PlanReviewCard(
                 approval: approval, isResponding: isResponding,
@@ -616,21 +642,63 @@ struct ChatView: View {
     }
 
     private func loadEarlierHistory(target: DraftTarget) {
-        guard historyRequestID == nil, store.historyLoadTarget != target,
-              store.transcript?.hasMore == true, store.canReadConversation else { return }
+        guard target == draftTarget, let boundary = store.earlierHistoryBoundary,
+              store.historyLoadTarget != target else { return }
+        if historyRetryTarget == nil {
+            historyRetryTarget = target
+            historyRetryBoundary = boundary
+        }
+        resumeEarlierHistoryRead()
+    }
+
+    private func resumeEarlierHistoryRead() {
+        guard historyRetryTask == nil, let target = historyRetryTarget,
+              let boundary = historyRetryBoundary else { return }
+        guard scenePhase == .active, !historyIsCovered, !isPageTransitioning,
+              transitionHistory == nil, target == draftTarget else { return }
+        guard store.historyLoadTarget != target else { return }
+        guard store.earlierHistoryBoundary == boundary else {
+            historyRetryTarget = nil
+            historyRetryBoundary = nil
+            return
+        }
+
         let requestID = UUID()
         historyRequestID = requestID
-        followsLatestMessage = false
-        historyFailure = nil
-        Task { @MainActor in
-            defer { if historyRequestID == requestID { historyRequestID = nil } }
+        historyRetryTask = Task { @MainActor in
+            defer {
+                if historyRequestID == requestID {
+                    historyRequestID = nil
+                    historyRetryTask = nil
+                }
+                if historyRetryTarget == target { resumeEarlierHistoryRead() }
+            }
             do {
-                // OpenClaw's reading position keeps the rows on screen still while the page lands, also during the reader's fling: no wait for the scroll to stop.
-                try await store.loadEarlierHistory(target: target, willApply: { scrollGate.olderPageWillPrepend() })
+                try await ReadRecovery.read(while: {
+                    !Task.isCancelled && historyRequestID == requestID && historyRetryTarget == target
+                        && historyRetryBoundary == boundary && store.earlierHistoryBoundary == boundary
+                        && scenePhase == .active && !historyIsCovered && !isPageTransitioning
+                        && transitionHistory == nil && draftTarget == target
+                }) {
+                    // Keep the reader's visible rows still when an earlier page is prepended.
+                    try await store.loadEarlierHistory(target: target, willApply: {
+                        scrollGate.olderPageWillPrepend()
+                    })
+                }
+                if historyRequestID == requestID {
+                    historyRetryTarget = nil
+                    historyRetryBoundary = nil
+                }
             } catch {
-                if draftTarget == target { historyFailure = error.localizedDescription }
+                // ReadRecovery logs each failed attempt. Cancellation belongs to the screen lifecycle above.
             }
         }
+    }
+
+    private func pauseEarlierHistoryRead() {
+        historyRetryTask?.cancel()
+        historyRetryTask = nil
+        historyRequestID = nil
     }
 
     @ViewBuilder
@@ -896,6 +964,7 @@ struct ChatView: View {
     private var showsEmptyState: Bool {
         if store.isChoosingWorkspace { return true }
         return !store.isAwaitingPreview && !store.isRestoring && !hasConversationContent && sessionApprovals.isEmpty && !store.isLoadingSession
+            && store.earlierHistoryBoundary == nil
             && store.status == .connected && !(store.selectedSession == nil && store.isLoading)
     }
 

@@ -96,7 +96,8 @@ class HomeFlowTest {
         compose.onNodeWithTag("row-issue:1").performTouchInput { longClick() }
         awaitTag("delete-issue")
         screenshot("actions")
-        compose.onNodeWithTag("issue-agent").assertIsNotEnabled()
+        // Assigned issues support handoff to another agent within the same project.
+        compose.onNodeWithTag("issue-agent").assertIsEnabled()
         compose.onNodeWithTag("issue-project").assertIsNotEnabled()
         compose.onNodeWithTag("delete-issue").performScrollTo().performClick()
         awaitTag("confirm-delete")
@@ -277,7 +278,7 @@ class HomeFlowTest {
         awaitEnabled("quick-todo")
         compose.onNodeWithTag("quick-todo").performClick()
         awaitTag("assistant-todos")
-        compose.onNodeWithText("ios 开发").performScrollTo().performClick()
+        compose.onNodeWithTag("quick-todo-issue-3").performScrollTo().performClick()
         compose.waitUntil(5000) { requests("assistant.reply.read") == 1 }
         assertEquals(1, requests("session.watch"))
         screenshot("assistant-todos")

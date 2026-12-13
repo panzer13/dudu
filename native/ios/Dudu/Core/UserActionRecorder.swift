@@ -14,6 +14,7 @@ import UIKit
 @MainActor
 final class UserActionRecorder {
     static let shared = UserActionRecorder()
+    static let touchBegan = Notification.Name("Dudu.userTouchBegan")
 
     private let windows = NSHashTable<UIWindow>.weakObjects()
 
@@ -66,6 +67,7 @@ private final class TouchRecorder: UIGestureRecognizer {
             "tapX": point.x.rounded(), "tapY": point.y.rounded(),
             "screenWidth": size.width.rounded(), "screenHeight": size.height.rounded()
         ])
+        NotificationCenter.default.post(name: UserActionRecorder.touchBegan, object: id)
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {

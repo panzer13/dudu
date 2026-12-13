@@ -746,17 +746,10 @@ private struct SettingsPageView: View {
                 if let color = shown?.color.flatMap(Color.init(settingsHex:)) {
                     Circle().fill(color).frame(width: 12, height: 12)
                 }
-                VStack(alignment: .trailing, spacing: 3) {
-                    Text(shown?.title ?? "")
-                        .font(.system(size: 15))
-                        .lineLimit(1)
-                    // The group's name is dropped when the model's own name already starts with it ("DeepSeek" under "DeepSeek Flash").
-                    if row.id == "model", let source = shown?.subtitle, let name = shown?.title,
-                       !name.lowercased().hasPrefix(source.lowercased()) {
-                        Text(source).font(.system(size: 13)).lineLimit(1)
-                    }
-                }
-                .foregroundStyle(DuduStyle.muted)
+                Text(shown?.title ?? "")
+                    .font(.system(size: 15))
+                    .lineLimit(1)
+                    .foregroundStyle(DuduStyle.muted)
                 Image(systemName: "chevron.up.chevron.down")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(DuduStyle.muted.opacity(0.7))

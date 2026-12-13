@@ -375,6 +375,22 @@ test('Typert adapter uses the owner peer and only invokes named allowlisted endp
   }), /owner-scoped/);
 });
 
+test('Typert RPC adapts the removed session model catalog API to the current host service', async () => {
+  const catalog = { groups: [{ id: 'codex', models: [{ id: 'gpt-6-luna' }] }] };
+  const invocations = [];
+  const rpc = createTypertRpcAdapter({
+    peer: { principal: { kind: 'owner' } },
+    modelCatalog: async () => catalog,
+    gateway: {
+      async invoke(request) { invocations.push(request); return { ok: true, value: null }; },
+      async stream() { return iterable([]); },
+    },
+  });
+  assert.equal(await rpc.call('/api', 'session/modelCatalog'), catalog);
+  assert.deepEqual(invocations, []);
+  await assert.rejects(rpc.call('/api', 'session/modelCatalog', {}), { code: 'BAD_REQUEST' });
+});
+
 test('Typert diagnostics distinguish invocation, opening and iteration failures while keeping public errors safe', async () => {
   const failures = [];
   const upstream = Object.assign(new Error('private upstream detail'), { code: 'session/not-found' });

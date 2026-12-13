@@ -471,17 +471,18 @@ private struct ThoughtRow: View {
 private struct CallRow: View {
     let call: TranscriptCall
     @State private var showingDetail = false
-    @Environment(\.conversationAccess) private var access
 
     private var isError: Bool { call.status == "error" }
     private var isRunning: Bool { (call.status ?? "running") == "running" }
 
     var body: some View {
-        Button { showingDetail = true } label: {
+        Button {
+            guard call.seq != nil else { return }
+            showingDetail = true
+        } label: {
             label
         }
         .buttonStyle(.plain)
-        .disabled(call.seq == nil || access?.connected != true)
         .sheet(isPresented: $showingDetail) { ConversationToolSheet(call: call) }
     }
 

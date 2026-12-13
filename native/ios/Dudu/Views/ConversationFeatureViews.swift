@@ -1,6 +1,11 @@
 import SwiftUI
 import UIKit
 
+func shouldRetryConversationChangeRead(_ error: Error) -> Bool {
+    guard let failure = error as? DuduFailure, failure == .remote("NOT_FOUND") else { return true }
+    return false
+}
+
 struct ConversationAccess {
     let target: DraftTarget
     let connected: Bool
@@ -18,9 +23,10 @@ struct ConversationAccess {
     private static let json = DuduJSON()
 
     @MainActor func read<Value: Decodable & Sendable>(
-        _ method: String, _ parameters: [String: JSONValue] = [:], as type: Value.Type = Value.self
+        _ method: String, _ parameters: [String: JSONValue] = [:], as type: Value.Type = Value.self,
+        shouldRetry: (Error) -> Bool = { _ in true }
     ) async throws -> Value {
-        try await ReadRecovery.read(while: isCurrent) {
+        try await ReadRecovery.read(while: isCurrent, shouldRetry: shouldRetry) {
             do {
                 let value = try await request(method, parameters)
                 return try await Self.json.decode(type, from: value)
@@ -412,7 +418,8 @@ struct ConversationDiffContent: View {
         failure = nil
         defer { if loadID == id { loading = false } }
         do {
-            let result: ConversationDiff = try await access.read("session.diff", ["seq": .number(seq), "index": .number(Double(index))])
+            let result: ConversationDiff = try await access.read("session.diff", ["seq": .number(seq), "index": .number(Double(index))],
+                shouldRetry: shouldRetryConversationChangeRead)
             let prepared = await Task.detached(priority: .userInitiated) { ConversationDiffLayout(result) }.value
             try Task.checkCancellation()
             guard loadID == id else { return }

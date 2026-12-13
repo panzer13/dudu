@@ -89,8 +89,6 @@ data class UiState(
     val archiveRevision: Int = 0,
     val attachments: List<JSONObject> = emptyList(), val outbox: List<Outgoing> = emptyList(),
     val issueId: Long? = null, val pageLoading: Boolean = false, val language: String = "",
-    /** Why the page of earlier history could not be read: shown at the top of the history with 重试 (the iPhone's `historyFailure`), not over the box. */
-    val pageFailure: String? = null,
     val readOnly: Boolean = false,
     val isAssistant: Boolean = false,
     /** 回复 asked for outside the conversation's own rows (a todo row of the quick sheet): the conversation page takes it once the sheet has closed (the iPhone's `GroupReplyRequest`). */
@@ -167,6 +165,8 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
     private var quotaJob: Job? = null
     private var quotaRevision = 0
     private var watchJob: Job? = null
+    private var historyPageJob: Job? = null
+    private var historyPageRequestId: String? = null
     private var watchId: String? = null
     private var conversationCursor: String? = null
     private var conversationPosition: BoardMessagePosition? = null
@@ -382,6 +382,7 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
         // The background service waits while the app is in front: the computer keeps one connection for this phone and lets one request wait on it, and the app holds it then.
         app.dudu.android.background.DuduConnectionService.appVisible = active
         if (!active) {
+            cancelOlder()
             eventJob?.cancel()
             configJob?.cancel()
             mutable.update { it.copy(computerUnavailable = false) }
@@ -654,9 +655,11 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /** Passive reads keep retrying for the same computer until their screen stops them, or `stillWanted` says the answer is no longer to be had (a connection that turned text-only). */
-    suspend fun read(method: String, params: JSONObject = json(), stillWanted: () -> Boolean = { true }, onRetry: () -> Unit = {}): JSONObject {
+    suspend fun read(method: String, params: JSONObject = json(), stillWanted: () -> Boolean = { true },
+        onRetry: () -> Unit = {}, shouldRetry: (Exception) -> Boolean = { true }): JSONObject {
         val computer = state.value.computerId
-        return retryConnectionRead(isCurrent = { computer == state.value.computerId && stillWanted() }, onRetry = onRetry) {
+        return retryConnectionRead(isCurrent = { computer == state.value.computerId && stillWanted() },
+            onRetry = onRetry, shouldRetry = shouldRetry) {
             try {
                 request(method, params)
             } catch (error: CancellationException) {
@@ -1596,6 +1599,7 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
         subagent: JSONObject? = null, rememberReturn: Boolean = true, position: BoardMessagePosition? = null) {
         val client = api
         if (client == null && (id == null || position?.entries.isNullOrEmpty())) return
+        cancelOlder()
         watchJob?.cancel()
         if (client?.supportsBoardSync == true && state.value.catalog.length() == 0) refreshCatalog()
         if (rememberReturn && subagent == null) noteOpened(id, issue, assistant)
@@ -1621,7 +1625,7 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
             session = cached, conversationKey = nextWatch, awaitingPreview = position?.isCoveredBy(cached) == false,
             issueId = issue, message = "", attachments = emptyList(), outbox = emptyList(),
             pending = null, sending = false, panel = null, route = null, problem = null,
-            readOnly = subagent != null, isAssistant = assistant, pageLoading = false, pageFailure = null) }
+            readOnly = subagent != null, isAssistant = assistant, pageLoading = false) }
         watchJob = viewModelScope.launch {
             try {
                 val resolved = if (assistant && id == null) client?.request("assistant.open")?.getString("id")
@@ -1672,6 +1676,7 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
     fun leaveConversation() {
         val oldWatch = watchId
         DuduLog.record("conversation.close", requestId = oldWatch)
+        cancelOlder()
         watchId = null
         conversationCursor = null
         conversationPosition = null
@@ -1690,7 +1695,7 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
         mutable.update { it.copy(session = null, conversationTitle = null, opening = false, awaitingPreview = false,
             message = "", attachments = emptyList(), outbox = emptyList(), issueId = null,
             pending = null, sending = false, problem = null, readOnly = false,
-            route = returning?.route, pageLoading = false, pageFailure = null) }
+            route = returning?.route, pageLoading = false) }
         api?.let { client ->
             viewModelScope.launch {
                 if (oldWatch != null) runCatching { client.request("session.unwatch", json("watchId" to oldWatch)) }
@@ -2054,13 +2059,24 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
         val before = transcript.getLong("beforeSeq")
         val through = transcript.getLong("throughSeq")
         val currentGeneration = generation
-        mutable.update { it.copy(pageLoading = true, pageFailure = null) }
-        viewModelScope.launch {
+        mutable.update { it.copy(pageLoading = true) }
+        val requestId = UUID.randomUUID().toString()
+        historyPageRequestId = requestId
+        historyPageJob = viewModelScope.launch {
             try {
-                val result = request("session.page", json("id" to session.id,
-                    "throughSeq" to through, "beforeSeq" to before, "watchId" to session.watchId))
-                val page = result.getJSONObject("transcript")
-                if (page.getLong("beforeSeq") >= before) throw ApiFailure("PROTOCOL_ERROR")
+                val result = retryConnectionRead(
+                    isCurrent = {
+                        visible && currentGeneration == generation && watchId == session.watchId &&
+                            state.value.session?.watchId == session.watchId
+                    },
+                ) {
+                    val response = request("session.page", json("id" to session.id,
+                        "throughSeq" to through, "beforeSeq" to before, "watchId" to session.watchId))
+                    response.getJSONObject("transcript").also { page ->
+                        if (page.getLong("beforeSeq") >= before) throw ApiFailure("PROTOCOL_ERROR")
+                    }
+                }
+                val page = result
                 while (state.value.session?.watchId == session.watchId && currentGeneration == generation) {
                     val current = state.value.session!!
                     if (current.transcript?.optLong("beforeSeq") != before || current.transcript.optLong("throughSeq") < through) break
@@ -2074,10 +2090,21 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 DuduLog.failure("conversation.page.fail", e)
-                // Said at the top of the history with 重试, as on the iPhone (owner's audit, 2026-11-22, A25), not over the box.
-                if (state.value.session?.watchId == session.watchId) mutable.update { it.copy(pageFailure = code(e)) }
-            } finally { if (state.value.session?.watchId == session.watchId) mutable.update { it.copy(pageLoading = false) } }
+            } finally {
+                if (historyPageRequestId == requestId) {
+                    historyPageRequestId = null
+                    historyPageJob = null
+                    if (state.value.session?.watchId == session.watchId) mutable.update { it.copy(pageLoading = false) }
+                }
+            }
         }
+    }
+
+    fun cancelOlder() {
+        historyPageRequestId = null
+        historyPageJob?.cancel()
+        historyPageJob = null
+        if (state.value.pageLoading) mutable.update { it.copy(pageLoading = false) }
     }
 
     fun acknowledge(session: Session) {

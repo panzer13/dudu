@@ -13,7 +13,7 @@ const SOURCE: any = { id: 'lark', name: 'lark', prompt: '收集 lark 中与我�
 const records = (...ids: string[]) => JSON.stringify({ ok: true, records: ids.map((id) => ({ id, title: `消息 ${id}`, text: id })) });
 
 /** DSH as far as the collector touches it. `answers`: what each turn says (a string), how it fails ({ error }), or that it never ends ('hang'). */
-function world(answers: any[], { listed = [] as string[], folded = [] as string[], tools = null as null | { name: string; readOnly?: boolean; writes?: boolean }[] } = {}) {
+function world(answers: any[], { listed = [] as string[], folded = [] as string[], modernPrompt = false, tools = null as null | { name: string; readOnly?: boolean; writes?: boolean }[] } = {}) {
   const stored = new Map<string, any[]>(); // session id -> its events
   const live = new Map<string, any>();
   const log: any = { created: [], resumed: [], archived: [], cancelled: [], mounted: 0, access: [], prompts: [], disposed: 0, setups: [], receipts: [] };
@@ -30,7 +30,10 @@ function world(answers: any[], { listed = [] as string[], folded = [] as string[
     log.setups.push(calls);
     await setup({
       tools: { presentAs: () => { calls.presented++; }, register: (tool: any) => { calls.registered.push(tool); }, restrict: (rule: any) => { calls.restricted = rule; }, guard: (check: any) => { calls.guard = check; } },
-      systemPrompt: { suppressRuntimeContext: () => { calls.suppressed++; }, variable() {} },
+      systemPrompt: {
+        suppressRuntimeContext: () => { calls.suppressed++; }, variable() {},
+        ...(modernPrompt ? { section: (section: any) => { calls.section = section; return () => {}; } } : {}),
+      },
       on: (name: string, handler: any) => { calls.hooks.push(name); calls.handlers[name] = handler; },
     }, agent);
     return { agent, dispose: async () => { log.disposed++; live.delete(id); } };
@@ -272,6 +275,17 @@ test('the question names the collector, the connector it reads through and what 
   await again({ ...SOURCE, id: 'other' });
   assert.match(bare.log.prompts[0].text, /^Collector: lark\nConnector: 飞书\.\n\nWhat to collect:\n收集 lark/);
   assert.match(bare.log.prompts[1].text, /^Collector: lark\nWhat to collect:\n收集 lark/);
+});
+
+test('new DSH registers collector instructions as a plain system-prompt section', async (t) => {
+  const dsh = world([records('a')], { modernPrompt: true });
+  await make(dsh.ctx, folder(t))(SOURCE);
+  const [setup] = dsh.log.setups;
+  assert.equal(setup.hooks.includes('system-prompt/assemble'), false);
+  assert.equal(setup.section.name, 'dudu:collect');
+  assert.equal(setup.section.interpolate, false);
+  assert.equal(typeof setup.section.text, 'string');
+  assert.match(setup.section.text, /Submit the result with collector_submit/);
 });
 
 test('more context for a record is asked of the collector\'s own session, with what is kept of the record and how to read more of it; it is not a collection', async (t) => {

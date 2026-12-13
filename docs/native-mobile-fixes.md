@@ -3231,3 +3231,16 @@ iPhone：`DuduStore.consume` → `boardChanges` → `DuduRootView` 立刻 `board
 测试工具在 iOS 17.5 上每个动作后都要等 60 秒的“动画完成”（界面里有一个不结束的动画，iOS 27 上不等），临时测试里用 `.local/ui-touch/Tests/QuiescenceKiller.swift` 把 XCUIAutomation 的两个跳过标志设为 YES；它只在 iOS 18 以下启用。
 
 仍然没看过：真机；手机上的帧率（模拟器的 `XCTHitchMetric` 不出数据）；iOS 17.0 到 17.4（只有 17.5）；连接器弹窗的 detent 高度（要连真实电脑）；VoiceOver。
+
+## 2026-12-13：打开会话时的轻微横向和纵向抖动
+
+新录屏中连续三次进入同一会话都能看到轻微的横移：标题、聊天正文和输入框一起向左收了约两个录屏像素，系统状态栏没有移动，期间没有列表纵向闪动。每次变化都落在页面进入的末段。设备日志显示三次进场各约 0.4 秒，进度没有反向；首帧间隔为 50–56 毫秒，没有此前设备记录中的长主线程停顿。录屏和日志由各自时间戳对齐。
+
+这把原因指向整页进场动画的末段收敛。此前 `spring(response: 0.34, dampingFraction: 1)` 在动画完成通知前后仍有极短的可见横向余量。看板点击会话改用起步速度接近原弹簧的 0.34 秒 timing curve 收尾，边缘手势和返回动画仍沿用原弹簧。打开流程先显示本地缓存和看板消息，完成聊天历史布局后立即启动转场，`session.watch` 在后台刷新；断网时也可用本地缓存进入。
+
+新增诊断使用同一个临时 `requestId` 关联一次看板点击：`board.open.*` 记录阶段，`chat.open.watch` / `chat.open.decode` 记录请求与解码耗时，`chat.snapshot.prepare` / `chat.snapshot.apply` 区分缓存和远端快照处理，`board.open.history_layout` 记录列表项数、内容尺寸、偏移与视口尺寸。`board.transition.frames` 记录帧间隔、迟帧数量，以及页面进度是否反向变化。记录不含会话标识或会话内容。
+
+同时修正了边缘返回手势的生命周期：拖动时根视图曾因交互状态移除手势层，结束回调也会被“正在交互”状态挡掉。现在手势层会留到动画接管拖动为止。
+
+**验证：** `npm run native:build`、`npm run lint` 与 `npm run typecheck` 通过。更新已安装到 chuchu 的 iPhone Air，构建号 263470438。当时日常构建误用了 TestFlight 的版本设置，现已分开处理。没有在安装后代替主人操作手机验收动画。
+**待验证：** 主人可在手机上再次点开会话确认收尾横移是否消失；如仍可见，再按这次记录方式量取动画末段。

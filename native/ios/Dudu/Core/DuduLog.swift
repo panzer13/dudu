@@ -3,16 +3,22 @@ import Foundation
 /// One ephemeral interaction ID follows a homepage press through session preparation and navigation.
 /// It contains no issue, session, computer or content identity, and never leaves diagnostics.
 struct BoardOpenTrace {
-    private let id = UUID().uuidString
+    let id = UUID()
     private let started = ProcessInfo.processInfo.systemUptime
     private let rowToken: String?
 
     init(rowToken: UUID? = nil) { self.rowToken = rowToken?.uuidString }
 
     func record(_ stage: String, state: String? = nil) {
-        DuduLog.record("board.open.\(stage)", requestId: id,
+        DuduLog.record("board.open.\(stage)", requestId: id.uuidString,
                         historyId: rowToken,
                         elapsedMs: (ProcessInfo.processInfo.systemUptime - started) * 1_000, state: state)
+    }
+
+    /// Stage durations share the press ID. The board.open timeline always measures from the press.
+    func measure(_ stage: String, since start: TimeInterval, state: String? = nil) {
+        DuduLog.record("chat.open.\(stage)", requestId: id.uuidString,
+                       elapsedMs: (ProcessInfo.processInfo.systemUptime - start) * 1_000, state: state)
     }
 }
 
@@ -40,9 +46,13 @@ enum DuduLog {
         "attachmentCount", "messageCount", "pendingCount", "realizedCount", "visibleCount",
         "registeredCount", "latestRealizedCount", "followingCount", "scrollCommandCount",
         "frameCount", "lateFrameCount",
+        "reverseFrameCount",
+        "layoutChangeCount",
+        "preparing", "fromBoard", "boardAnimating", "boardDragging", "pageAnimating", "pageDragging",
+        "boardEnabled", "chatEnabled", "pageDepth", "sidebarOpen", "sheetOpen",
         "lanAddressCount", "publicAddressCount",
         // Where the single running indicator landed, when it is not the history's own last item (2026-11-20).
-        "runningIndex", "itemCount",
+        "runningIndex", "itemCount", "hasMore", "awaitingPreview",
         // How many points two rows of the history are drawn over each other (`chat.layout.overlap`, 2026-11-24): a number, never which rows.
         "overlapPoints",
         // How many of the App's Keychain items there are and how many of them can be read after the first unlock (2026-11-22): numbers only.
@@ -53,7 +63,9 @@ enum DuduLog {
         "latestTopY", "latestBottomY", "latestRowHeight",
         // Where the history's offset was and where it landed when SwiftUI's List threw it to the top (`chat.scroll.teleport`, 2026-11-24).
         "offsetFrom", "offsetTo",
-        "longestFrameMs",
+        "longestFrameMs", "firstFrameMs", "longestFrameAtMs", "maxReverseProgress", "finalProgress",
+        "viewportWidth", "contentWidth", "contentOffsetX",
+        "boardX", "chatX", "boardWidth", "chatWidth", "boardProgress", "pageProgress",
         // Touch geometry only, never content or conversation identity. Drags record one release, not every frame.
         "tapX", "tapY", "screenWidth", "screenHeight",
         "dragX", "dragY", "dragTravel", "dragVelocityX", "dragVelocityY"

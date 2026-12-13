@@ -363,7 +363,16 @@ private fun SidebarMenuOption(title: String, chosen: Boolean, select: () -> Unit
 @Composable
 private fun SidebarDestination(item: JSONObject, chosen: Boolean, action: () -> Unit) {
     SidebarLink(item.optString("title"), action, chosen = chosen) {
-        if (item.has("icon")) NavigationGlyph(item.optJSONObject("icon"))
+        val nativeIcon = when (item.optString("id")) {
+            "plugins" -> R.drawable.ic_layers
+            "schedules" -> R.drawable.ic_clock
+            "insight", "dsh-context" -> R.drawable.ic_file_code
+            "archived-sessions" -> R.drawable.ic_archive
+            "forge-review" -> R.drawable.ic_code
+            else -> 0
+        }
+        if (nativeIcon != 0) Glyph(nativeIcon, size = 20)
+        else if (item.has("icon")) NavigationGlyph(item.optJSONObject("icon"))
         else Glyph(when (item.optJSONObject("open")?.optString("native")) {
             "board" -> R.drawable.ic_circle_dot
             "collector" -> R.drawable.ic_inbox

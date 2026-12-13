@@ -8,6 +8,7 @@
 // question, so then the first model of another route is used. A DSH that has none says so, and the callers do not do the step.
 import { PERSONAL_IDENTITY } from '../identity.mjs';
 import { HARNESS_IDS } from '../../providers/catalog.mjs';
+import { dshModelCatalog } from '../../dudu-plugin/dsh-compat.mjs';
 
 const HARNESS = new Set(HARNESS_IDS);
 
@@ -43,9 +44,7 @@ export async function duduCatalog(ctx) {
   const read = (name) => { try { return ctx[name]; } catch { return undefined; } }; // reading a service the plugin did not ask for throws
   const llm = read('llm');
   if (typeof llm?.listProviders !== 'function' || typeof llm?.listModels !== 'function' || typeof llm?.resolveModelInfo !== 'function') {
-    const controller = read('sessionController');
-    if (!controller) throw new Error('This DSH has no sessionController service.');
-    const catalog = await controller.modelCatalog();
+    const catalog = await dshModelCatalog(ctx);
     return { ...catalog, groups: (catalog?.groups ?? []).filter((group) => !HARNESS.has(group?.id)) };
   }
   const groups = [];

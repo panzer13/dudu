@@ -1,6 +1,6 @@
 {
   "name": "dsh-dudu",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "type": "module",
   "main": "./index.mjs",
   "exports": {
@@ -29,8 +29,8 @@
   "homepage": "https://github.com/weiwenhao/dudu#readme",
   "bugs": { "url": "https://github.com/weiwenhao/dudu/issues" },
   "keywords": ["dsh", "dsh-plugin", "deepseek-harness", "multi-agent"],
-  "files": ["index.mjs", "client.js", "widget.mjs", "widget.d.ts", "widget-ui.mjs", "widget-ui.d.ts", "widget-testing.mjs", "widget-testing.d.ts", "widget.css", "icon.png", "cordis.patch.yml", "locale/", "WIDGETS.md", "dist/"],
-  "engines": { "dsh": ">=0.2.1-alpha.3" },
+  "files": ["index.mjs", "dsh-compat.mjs", "client.js", "widget.mjs", "widget.d.ts", "widget-ui.mjs", "widget-ui.d.ts", "widget-testing.mjs", "widget-testing.d.ts", "widget.css", "icon.png", "cordis.patch.yml", "locale/", "WIDGETS.md", "dist/"],
+  "engines": { "dsh": "^0.2.1-alpha.3 || ^0.3.0-rc.1" },
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },
     "client": {

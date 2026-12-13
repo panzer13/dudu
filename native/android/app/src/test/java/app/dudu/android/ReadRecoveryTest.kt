@@ -35,6 +35,23 @@ class ReadRecoveryTest {
         assertEquals(listOf(1000L, 2000L, 4000L), waits)
     }
 
+    @Test fun knownMissingResourcesStopRetrying() = runTest {
+        var attempts = 0
+        val waits = mutableListOf<Long>()
+        try {
+            retryConnectionRead(isCurrent = { true }, wait = { waits += it },
+                shouldRetry = { (it as? ApiFailure)?.code != "NOT_FOUND" }) {
+                attempts++
+                throw ApiFailure("NOT_FOUND")
+            }
+            fail("Expected the unavailable resource error")
+        } catch (error: ApiFailure) {
+            assertEquals("NOT_FOUND", error.code)
+        }
+        assertEquals(1, attempts)
+        assertTrue(waits.isEmpty())
+    }
+
     @Test fun switchingTargetsStopsBeforeAnotherRequest() = runTest {
         var current = true
         var attempts = 0

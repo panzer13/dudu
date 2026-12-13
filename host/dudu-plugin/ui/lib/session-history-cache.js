@@ -1,6 +1,10 @@
 const visible = (row) => row.retainedBy?.mainView > 0 || row.retainedBy?.duduIssuePreview > 0;
 const identity = (issue) => JSON.stringify([issue.id, issue.session, issue.agent ?? null]);
 
+export function retainIssuePreview(sessions, id) {
+  return sessions.retain(id, { source: 'duduIssuePreview', facets: { conversation: true } });
+}
+
 /** Keep DSH's own history, projections and follow stream for recently opened conversations. */
 export function installSessionHistoryCache(sessions, { limit = 12, workspaces } = {}) {
   if (!sessions.list?.subscribe || !sessions.retain) return undefined;
@@ -67,7 +71,7 @@ export function installSessionHistoryCache(sessions, { limit = 12, workspaces } 
     if (binding !== entry.reference.binding) return undefined;
     const snapshot = binding.session.getSnapshot();
     if (snapshot.openState !== 'open' || snapshot.removed) return undefined;
-    return sessions.retain(id, { source: 'duduIssuePreview' });
+    return retainIssuePreview(sessions, id);
   };
   return dispose;
 }

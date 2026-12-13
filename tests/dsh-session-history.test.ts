@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { canReadSessionHistory, readSessionHistory } from '../host/dsh-session-history.mjs';
+import { canReadSessionHistory, readSessionHistory, scanSessionHistory } from '../host/dsh-session-history.mjs';
 
 const header = { id: 'session-1', cwd: '/work', createdAt: 1000 };
 const events = [{ seq: 0, type: 'session/title', data: { title: 'Saved work' }, time: 1000 }];
@@ -49,6 +49,34 @@ test('immutable observations share complete history without detached replay copi
   assert.equal(result.session, header);
   assert.equal(result.inheritedEventCount, 1);
   assert.equal(disposed, 1);
+});
+
+test('cold scans read persistence once without warming the full-history query cache', async () => {
+  let reads = 0;
+  let closes = 0;
+  let stats = 0;
+  const coldEvents = [...events, { seq: 1, type: 'tool/result', data: {}, time: 1001 }];
+  const query = { observeSession() { assert.fail('a supported persistence read must not prepare a query snapshot'); } };
+  const store = {
+    identity: 'sqlite',
+    async stat() { stats++; return { header, revision: 'r1', eventCount: coldEvents.length }; },
+    async open(...args: unknown[]) {
+      assert.deepEqual(args.slice(0, 2), ['session-1', 'read']);
+      return {
+        header,
+        async read(offset: number, length: number, options: unknown) {
+          assert.deepEqual(options, { signal: undefined });
+          reads++;
+          return { events: coldEvents.slice(offset, offset + length) };
+        },
+        async close() { closes++; },
+      };
+    },
+  };
+  const scanned = await scanSessionHistory({ id: 'session-1', persistence: store, query, visit: () => false });
+  assert.equal(scanned?.source, 'prepared');
+  assert.equal(scanned?.count, 2);
+  assert.deepEqual([reads, closes, stats], [1, 1, 2]);
 });
 
 test('failed observations propagate their error, and reading their events always releases the lease', async () => {

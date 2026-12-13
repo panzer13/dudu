@@ -35,7 +35,7 @@ export { SidebarAgent } from './sessions/SidebarAgent.jsx';
 export { ConversationVideos } from './sessions/ConversationVideos.jsx';
 export { createSidebarActivity } from './sessions/sidebar-state.js';
 export { installChatAutoHistory } from './lib/auto-chat-history.js';
-export { installSessionHistoryCache } from './lib/session-history-cache.js';
+export { installSessionHistoryCache, retainIssuePreview } from './lib/session-history-cache.js';
 export { createConversationFinder } from './lib/conversation-find.js';
 export { installEmbeddedSessionSurface } from './lib/embedded-session-surface.js';
 export { createSessionExpansion, installSessionReturnEscape, sessionReturnBlocked } from './lib/session-expansion.js';

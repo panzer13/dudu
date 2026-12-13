@@ -183,7 +183,9 @@ fun DetailScreen(route: Route, state: UiState, model: DuduViewModel) {
     suspend fun load(section: String? = null) = actions.read {
         val params = route.params.copyJson().put("id", route.params.nullableString("id") ?: session.id)
         if (section != null) offsets[section]?.let { params.put("${section}Offset", it) }
-        val next = model.read("session.${route.name}", params)
+        val next = model.read("session.${route.name}", params, shouldRetry = { error ->
+            route.name !in listOf("changes", "diff") || (error as? ApiFailure)?.code != "NOT_FOUND"
+        })
         if (section == null) result = next
         if (route.name in listOf("changes", "diff")) DuduLog.record("conversation.${route.name}.loaded",
             counts = mapOf("rowCount" to if (route.name == "changes") next.rows("files").size.toLong()
@@ -222,7 +224,13 @@ fun DetailScreen(route: Route, state: UiState, model: DuduViewModel) {
         if (route.name == "changes") Box(Modifier.padding(horizontal = 20.dp, vertical = 8.dp)) {
             SearchField(query, w("搜索文件")) { query = it }
         }
-        ReadStatus(loaded = result != null)
+        val changeReadFailed = route.name in listOf("changes", "diff") && result == null && actions.error != null
+        if (changeReadFailed) {
+            ListFailure(problemText(actions.error.orEmpty()), Modifier.weight(1f).fillMaxWidth()) {
+                actions.error = null
+                actions.refresh()
+            }
+        } else ReadStatus(loaded = result != null)
         if (result != null && route.name == "diff") DiffContent(result)
         else if (result != null) LazyColumn(Modifier.fillMaxSize(), state = listState, contentPadding = PaddingValues(bottom = 24.dp)) {
             when (route.name) {

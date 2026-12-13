@@ -10,6 +10,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.dudu.android.*
@@ -46,7 +47,7 @@ internal fun QuickTodoIssueRow(issue: JSONObject, state: UiState, model: DuduVie
         else combinedClickable(onClick = action, onLongClick = onLongClick)
     // 回复 (the button, or a pull of the row to the right as on the iPhone): the sheet closes and the conversation puts the issue's @ into the box.
     fun reply() { model.reply(issue); close() }
-    Box(Modifier.fillMaxWidth().padding(horizontal = 14.dp).clipToBounds()) {
+    Box(Modifier.fillMaxWidth().padding(horizontal = 14.dp).clipToBounds().testTag("quick-todo-issue-$id")) {
     SwipeToReply(enabled = canAnswer, onReply = ::reply) {
     Column(Modifier.fillMaxWidth().padding(vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(Modifier.fillMaxWidth().heightIn(min = 28.dp).tap { if (canAnswer) toggle() else openIssue() },

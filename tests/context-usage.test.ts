@@ -1,9 +1,17 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createContextUsageTracker } from '../host/providers/context-usage.mjs';
+import { createContextUsageTracker, hasNativeContextUsage } from '../host/providers/context-usage.mjs';
 
 // Guards the one non-obvious rule: a reading only appears once both the model's real capacity and a real
 // usage sample are known, and it never leaks the sentinel dudu reports to DSH itself (see harness-bridge.mjs).
+
+test('prefers a complete native context reading over the plugin meter', () => {
+  assert.equal(hasNativeContextUsage({ contextWindow: 128_000, pressureTokens: 23_000 }), true);
+  assert.equal(hasNativeContextUsage({ contextWindow: 128_000, projectedTokens: 0 }), true);
+  assert.equal(hasNativeContextUsage({ contextWindow: Number.MAX_SAFE_INTEGER, pressureTokens: 23_000 }), false);
+  assert.equal(hasNativeContextUsage({ contextWindow: 128_000 }), false);
+  assert.equal(hasNativeContextUsage(null), false);
+});
 
 test('no reading before both a model capacity and a usage sample are recorded', () => {
   const tracker = createContextUsageTracker();

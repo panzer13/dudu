@@ -582,7 +582,10 @@ enum TranscriptBuilder {
             if let latestTurn, timing[latestTurn]?.end == nil { return latestTurn }
             return nil
         }()
-        if let runningTurn, turnRowIndices[runningTurn]?.last != rows.count - 1 {
+        // The first output needs a home. A follow-up in an existing turn only
+        // needs a continuation row once there is output after that message.
+        if let runningTurn, turnRowIndices[runningTurn]?.last != rows.count - 1,
+           turnRowIndices[runningTurn] == nil || transcript.live != nil {
             _ = appendTurn(runningTurn)
         }
 

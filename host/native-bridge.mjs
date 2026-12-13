@@ -221,7 +221,7 @@ function typertArguments(endpoint, values) {
   }
 }
 
-export function createTypertRpcAdapter({ gateway, peer, diagnostics }) {
+export function createTypertRpcAdapter({ gateway, peer, diagnostics, modelCatalog }) {
   if (!gateway || typeof gateway.invoke !== 'function' || typeof gateway.stream !== 'function'
     || !peer || peer.principal?.kind !== 'owner') {
     throw new TypeError('Native bridge requires the owner-scoped Typert Gateway.');
@@ -231,6 +231,15 @@ export function createTypertRpcAdapter({ gateway, peer, diagnostics }) {
       throw new NativeBridgeError('UNSUPPORTED');
     }
     const [namespace, method] = endpoint.split('/');
+    if (endpoint === 'session/modelCatalog' && typeof modelCatalog === 'function') {
+      if (mode !== 'call' || values.length) throw new NativeBridgeError('BAD_REQUEST');
+      try { return await modelCatalog(); }
+      catch (error) {
+        if (error instanceof NativeBridgeError) throw error;
+        diagnostics?.failure({ endpoint, stage: 'invoke', error });
+        throw new NativeBridgeError('UPSTREAM_UNAVAILABLE');
+      }
+    }
     let signal;
     if (values.at(-1) instanceof AbortSignal) signal = values.pop();
     const call = { namespace, method, args: typertArguments(endpoint, values), peer, signal };

@@ -39,6 +39,8 @@ actor ConversationProjector {
             if let combined = shown, let previousTranscript,
                hiding == previousHidden,
                isRunning, previousRunning,
+               // Starting or ending a live continuation can add or remove a row after a follow-up.
+               (combined.live == nil) == (previousTranscript.live == nil),
                combined.entries == previousTranscript.entries, combined.turns == previousTranscript.turns,
                combined.pendingInputs == previousTranscript.pendingInputs,
                let running = combined.turns.max(by: { $0.turn < $1.turn }), running.end == nil,

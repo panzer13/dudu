@@ -201,6 +201,7 @@ test('the built client gives the 嘟嘟 panel the interface and needs only what 
     const stages: string[] = [];
     let refreshes = 0;
     let retains = 0;
+    let previewOptions: unknown;
     let releases = 0;
     sessionList = { ids: [], byId: {} };
     refreshSessions = async () => {
@@ -211,7 +212,7 @@ test('the built client gives the 嘟嘟 panel the interface and needs only what 
     const reference = { sessionId: 'cold', ready: history.promise, release: () => { releases++; } };
     retainSession = (id, options) => {
       assert.equal(id, 'cold');
-      assert.deepEqual(JSON.parse(JSON.stringify(options)), { source: 'duduIssuePreview' });
+      previewOptions = options;
       retains++;
       return reference;
     };
@@ -224,6 +225,7 @@ test('the built client gives the 嘟嘟 panel the interface and needs only what 
     assert.equal(retains, 1);
     history.resolve();
     assert.equal(await opening, reference);
+    assert.deepEqual(JSON.parse(JSON.stringify(previewOptions)), { source: 'duduIssuePreview', facets: { conversation: true } });
     assert.deepEqual(stages, ['catalog', 'history']);
     assert.equal(releases, 0);
     reference.release();

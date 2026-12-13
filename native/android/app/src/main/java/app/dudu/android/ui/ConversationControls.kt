@@ -300,10 +300,10 @@ fun ModelControls(session: Session, state: UiState, model: DuduViewModel, dismis
                 }
             }
             if (actions.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-            actions.error?.let { Text(problemText(it), color = MaterialTheme.colorScheme.error) }
             Spacer(Modifier.height(20.dp))
         }
     }
+    FailureToast(actions.error, model) { actions.error = null }
     if (embedded) content() else DuduSheet(dismiss, containerColor = androidx.compose.ui.graphics.Color(0xFFF4F4F4), canDismiss = !actions.busy) { content() }
 }
 

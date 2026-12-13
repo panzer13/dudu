@@ -14,12 +14,13 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { useNativeTools as mountNativeTools } from '../../dsh-tools.mjs';
+import { mountNativeTools } from '../../dsh-tools.mjs';
 import { availableModel, duduCatalog, pickModel } from '../dispatch/dsh-llm.mjs';
 import { modelFor } from './agent-sessions.mjs';
 import { taskLine } from './group.mjs';
-import { conversationToolNames, isConversationTool } from './native-tools.mjs';
+import { admitsConversationTool, conversationToolNames } from './native-tools.mjs';
 import { isHarness } from '../../providers/catalog.mjs';
+import { registerPrompt } from './system-prompt.mjs';
 
 export const TASK_PREFIX = 'dudu-assistant-task-';
 export const MAX_RUNS = 24;
@@ -129,16 +130,11 @@ export function createTaskSessions({ ctx, assistant, tools, context, say, file =
       const definitions = tools(task).filter((tool) => !tool.name.startsWith('tasks_'));
       for (const tool of definitions) agentCtx.tools.register(tool);
       const owned = new Set(definitions.map((tool) => tool.name));
-      const nativeSchemas = (who = agent, toolSet) => (ctx.tools?.schemas?.(who, toolSet) ?? []).filter((tool) => isConversationTool(tool.name, { scheduled: true }));
-      agentCtx.tools.guard((exec) => owned.has(exec.name) || nativeSchemas(exec.agent, exec.toolSet).some((tool) => tool.name === exec.name)
+      agentCtx.tools.guard((exec) => owned.has(exec.name) || admitsConversationTool(ctx.tools, exec, { scheduled: true })
         ? undefined : 'That tool is not available to a scheduled task of dudu.');
       agentCtx.systemPrompt.suppressRuntimeContext();
       agentCtx.systemPrompt.variable('cwd', () => assistant.folder ?? '');
-      agentCtx.on('system-prompt/assemble', async (_assembly, _context, next) => {
-        const text = await context(task, run);
-        const assembly = await next();
-        return { ...assembly, sections: [{ name: 'dudu:context', text, interpolate: false }], contexts: [] };
-      }, { prepend: true });
+      registerPrompt(agentCtx, 'dudu:context', await context(task, run));
       agentCtx.on('agent/request', async (_request, next) => {
         const config = await next();
         if (isHarness(config.provider)) throw new Error('A scheduled task of dudu needs a conversation model.');

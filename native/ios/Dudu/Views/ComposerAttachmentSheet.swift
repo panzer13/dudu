@@ -71,7 +71,6 @@ struct ComposerAttachmentSheet: View {
     @State private var page: Page
     @State private var riskyPermission: PermissionLabels.Confirmation?
     @State private var riskyPermissionID: String?
-    @State private var configurationError: String?
 
     init(
         store: DuduStore,
@@ -117,11 +116,6 @@ struct ComposerAttachmentSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     pageContent
-                    if let configurationError {
-                        Text(configurationError)
-                            .font(.system(size: 13))
-                            .foregroundStyle(DuduStyle.chatError)
-                    }
                 }
                 .padding(.horizontal, Layout.sideInset)
                 .padding(.bottom, Layout.bottomInset)
@@ -462,9 +456,8 @@ struct ComposerAttachmentSheet: View {
                 let selected = tier == speed.tier
                 Button {
                     guard !selected else { return }
-                    configurationError = nil
                     Task {
-                        await store.configure(speedTier: tier, onFailure: { configurationError = $0 })
+                        await store.configure(speedTier: tier, onFailure: showConfigurationFailure)
                     }
                 } label: {
                     HStack(spacing: 4) {
@@ -521,15 +514,18 @@ struct ComposerAttachmentSheet: View {
         reasoningEffort: String? = nil,
         closesOnSuccess: Bool = true
     ) {
-        configurationError = nil
         Task {
             if await store.configure(
                 modelId: modelId, permissionId: permissionId, reasoningEffort: reasoningEffort,
-                onFailure: { configurationError = $0 }
+                onFailure: showConfigurationFailure
             ), closesOnSuccess {
                 onClose()
             }
         }
+    }
+
+    private func showConfigurationFailure(_ text: String) {
+        TopToast.shared.showConnectionFailure(text)
     }
 
     private func choiceList(

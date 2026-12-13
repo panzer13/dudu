@@ -20,13 +20,14 @@ function controller() {
       subscribe(listener: () => void) { listeners.add(listener); return () => listeners.delete(listener); },
     },
     binding,
-    retain(id: string, { source }: { source: string }) {
+    retain(id: string, { source, facets }: { source: string; facets?: { conversation?: boolean } }) {
+      if (source === 'duduHistoryCache') assert.ok(!facets?.conversation, 'background history must not retain rendered conversations');
       acquired.push(id);
       row(id).retainedBy[source] = (row(id).retainedBy[source] ?? 0) + 1;
       notify();
       let live = true;
       return {
-        sessionId: id, binding: binding(id), ready: Promise.resolve(),
+        sessionId: id, binding: binding(id), ready: Promise.resolve(), facets,
         release() {
           assert.ok(live, 'a reference is released once');
           live = false;
@@ -81,6 +82,7 @@ test('a restored warm target is acquired synchronously only while its exact hist
     await Promise.resolve();
     const reference = dispose.retain({ ...issue, session: 'dsh:loaded' });
     assert.equal(reference?.sessionId, 'loaded', 'the persisted native import alias shares the ready generation');
+    assert.equal(reference?.facets?.conversation, true, 'DSH 0.3 assembles a warm transcript only while a view requests it');
     assert.equal(reference?.binding, host.sessions.binding('loaded'));
     reference!.release();
     for (const patch of [
