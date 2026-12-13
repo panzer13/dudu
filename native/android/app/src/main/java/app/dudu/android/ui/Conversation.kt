@@ -89,6 +89,18 @@ import org.json.JSONObject
 /** Further than any row is tall: `scrollToItem(last, END)` lands on the very end of the history, not on the top of its last row. */
 private const val END = 1_000_000
 
+private data class ConversationScrollFrame(
+    val following: Boolean,
+    val dragging: Boolean,
+    val scrolling: Boolean,
+    val canScrollForward: Boolean,
+    val end: Int,
+    val itemCount: Int,
+    val lastVisibleIndex: Int?,
+    val lastVisibleOffset: Int?,
+    val lastVisibleSize: Int?,
+)
+
 @Composable
 fun ConversationPage(state: UiState, model: DuduViewModel) {
     val list = rememberLazyListState()
@@ -243,12 +255,17 @@ fun ConversationPage(state: UiState, model: DuduViewModel) {
         // A finger that moves the history away from its end stops the following at once; one that brings it to the very end resumes it.
         launch { snapshotFlow { Triple(dragging, list.isScrollInProgress, list.canScrollForward) }
             .collect { (byHand, moving, more) -> if (byHand && moving) following = !more } }
-        // While following, the history stays at its very end whatever grows: a new row, a reply being written, a picture, the keyboard.
-        // A streaming reply keeps `canScrollForward` continuously true, so this reads it fresh every frame rather than waiting for a
-        // snapshotFlow transition that a value stuck at `true` would never re-emit.
-        while (true) {
-            withFrameNanos { }
-            if (following && !dragging && !list.isScrollInProgress && list.canScrollForward && end >= 0) list.scrollToItem(end, END)
+        // Follow layout changes while the transcript grows without scheduling a frame forever. The last visible row's
+        // geometry changes as streamed text, attachments or the keyboard resize the history, even when canScrollForward
+        // remains true throughout the stream.
+        snapshotFlow {
+            val layout = list.layoutInfo
+            val last = layout.visibleItemsInfo.lastOrNull()
+            ConversationScrollFrame(following, dragging, list.isScrollInProgress, list.canScrollForward,
+                end, layout.totalItemsCount, last?.index, last?.offset, last?.size)
+        }.distinctUntilChanged().collect { frame ->
+            if (frame.following && !frame.dragging && !frame.scrolling && frame.canScrollForward &&
+                frame.end >= 0 && frame.itemCount > frame.end) list.scrollToItem(frame.end, END)
         }
     }
     LaunchedEffect(lastIndex >= 0) {
