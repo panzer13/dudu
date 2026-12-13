@@ -353,9 +353,8 @@ internal fun EnvironmentRows(rows: List<Int>, values: SnapshotStateMap<String, S
 }
 
 /**
- * A choice made from a menu (the iPhone's `menuChoiceRow`): the title in ink, the chosen option's colour dot and name on the right in the muted ink (a model with its source under it
- * when its name does not already start with it), the up-and-down chevrons. The menu marks the chosen option with a check, shows an option's colour, and lists models under their
- * source when there is more than one; permission presets carry DSH's names.
+ * Like the iPhone's `menuChoiceRow`, show the selected name on one line. The menu groups models by source
+ * when several are available and marks the selected option with a check.
  */
 @Composable
 internal fun SettingsChoiceRow(row: JSONObject, selected: String, enabled: Boolean, choose: (String) -> Unit) {
@@ -375,13 +374,7 @@ internal fun SettingsChoiceRow(row: JSONObject, selected: String, enabled: Boole
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(row.optString("title"), Modifier.weight(1f), fontSize = 15.sp)
             settingsHex(shown?.first?.nullableString("color"))?.let { Box(Modifier.size(12.dp).background(it, CircleShape)) }
-            Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(shown?.third.orEmpty(), Modifier.widthIn(max = 200.dp), fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, color = muted)
-                // The group's name is left out when the model's own name already starts with it ("DeepSeek" under "DeepSeek Flash").
-                val source = shown?.first?.nullableString("subtitle")
-                if (id == "model" && source != null && !shown.third.lowercase().startsWith(source.lowercase()))
-                    Text(source, fontSize = 13.sp, maxLines = 1, color = muted)
-            }
+            Text(shown?.third.orEmpty(), Modifier.widthIn(max = 200.dp), fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, color = muted)
             Glyph(DuduGlyphs.select, size = 14, tint = muted.copy(alpha = .7f))
         }
         DropdownMenu(expanded, { expanded = false }) {
