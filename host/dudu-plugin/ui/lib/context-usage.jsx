@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Popover } from 'radix-ui';
 import { intlLocale } from './locale.mjs';
 import { Scope } from './scope.jsx';
+import { hasNativeContextUsage } from '../../../providers/context-usage.mjs';
 
 const HARNESS = new Set(['claude', 'codex', 'pi', 'grok', 'kimi', 'opencode', 'antigravity', 'codebuddy', 'devin', 'factory', 'qwen', 'qoder']);
 const POLL_MS = 3000;
@@ -22,8 +23,26 @@ const STYLE = `
 .dudu-contextHeadline{color:var(--dsw-alias-label-tertiary);font-weight:400}
 .dudu-contextFigures{margin-inline-start:auto;white-space:nowrap}
 .dudu-contextBar{height:4px;margin:10px 0 12px;border-radius:999px;background:var(--dsw-alias-interactive-bg-hover);overflow:hidden}
-.dudu-contextBar>div{height:100%;min-width:2px;border-radius:1px;background:var(--dsw-alias-label-tertiary)}
+.dudu-contextBar{display:flex}
+.dudu-contextBar>div{height:100%;min-width:2px}
+.dudu-contextBar .system{background:#aab0b6}
+.dudu-contextBar .tools{background:#a78bfa}
+.dudu-contextBar .messages{background:#438eff}
+.dudu-contextRows{display:grid;gap:8px;margin:0;padding:0;list-style:none}
+.dudu-contextRow{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.dudu-contextRow dt{display:flex;align-items:center;gap:8px;color:var(--dsw-alias-label-tertiary)}
+.dudu-contextRow dd{margin:0;white-space:nowrap}
+.dudu-contextSwatch{width:10px;height:10px;border-radius:3px;flex:none}
+.dudu-contextSwatch.system{background:#aab0b6}
+.dudu-contextSwatch.tools{background:#a78bfa}
+.dudu-contextSwatch.messages{background:#438eff}
 `;
+
+const BREAKDOWN_ROWS = [
+  { key: 'systemTokens', label: 'context.system', color: 'system' },
+  { key: 'toolsTokens', label: 'context.tools', color: 'tools' },
+  { key: 'messageTokens', label: 'context.messages', color: 'messages' },
+];
 
 function compactTokens(value) {
   if (value < 1_000) return String(value);
@@ -33,12 +52,14 @@ function compactTokens(value) {
 }
 
 function ContextUsagePill({ request, useProjection, sessionId, t }) {
+  const nativeReading = hasNativeContextUsage(useProjection('contextPressure'));
+  const breakdown = useProjection('contextBreakdown');
   const selection = useProjection('modelSelection');
   const { provider, model } = selection?.lastUsed ?? {};
   const [sample, setSample] = useState(null);
 
   useEffect(() => {
-    if (!sessionId || !HARNESS.has(provider) || !model) return undefined;
+    if (nativeReading || !sessionId || !HARNESS.has(provider) || !model) return undefined;
     const controller = new AbortController();
     let inFlight = false;
     const poll = async () => {
@@ -56,11 +77,11 @@ function ContextUsagePill({ request, useProjection, sessionId, t }) {
     void poll();
     const timer = setInterval(poll, POLL_MS);
     return () => { controller.abort(); clearInterval(timer); };
-  }, [sessionId, provider, model]);
+  }, [sessionId, provider, model, nativeReading]);
 
   const reading = sample?.sessionId === sessionId && sample?.provider === provider && sample?.model === model
     ? sample?.reading : null;
-  if (!reading) return null;
+  if (nativeReading || !reading) return null;
   const percentage = Math.min(100, Math.round(reading.usedTokens / reading.contextWindow * 100));
   const percent = `${percentage}%`;
   const headline = t?.('context.aria', { percent: READING_SLOT });
@@ -69,6 +90,9 @@ function ContextUsagePill({ request, useProjection, sessionId, t }) {
   const exact = `${reading.usedTokens.toLocaleString(locale)} / ${reading.contextWindow.toLocaleString(locale)} tokens`;
   const figures = `${compactTokens(reading.usedTokens)} / ${compactTokens(reading.contextWindow)}`;
   const label = `${[before, percent, after].filter(Boolean).join(' ')} · ${exact}`;
+  const validBreakdown = breakdown && BREAKDOWN_ROWS.every(({ key }) => Number.isFinite(breakdown[key]) && breakdown[key] >= 0)
+    ? breakdown : null;
+  const breakdownTotal = validBreakdown ? BREAKDOWN_ROWS.reduce((total, row) => total + validBreakdown[row.key], 0) : 0;
   return <Scope floating>
     <Popover.Root key={JSON.stringify([sessionId, provider, model])}>
       <Popover.Trigger className="dudu-contextPill" data-composer-stat="dudu-context" aria-label={label}>
@@ -91,8 +115,16 @@ function ContextUsagePill({ request, useProjection, sessionId, t }) {
             <span className="dudu-contextFigures" title={exact}>{figures}</span>
           </div>
           <div className="dudu-contextBar" aria-hidden="true">
-            {percentage > 0 && <div style={{ width: percent }} />}
+            {percentage > 0 && (breakdownTotal > 0
+              ? BREAKDOWN_ROWS.map(({ key, color }) => validBreakdown[key] > 0 && <div key={key} className={color} style={{ width: `${percentage * validBreakdown[key] / breakdownTotal}%` }} />)
+              : <div style={{ width: percent, background: 'var(--dsw-alias-label-tertiary)' }} />)}
           </div>
+          {validBreakdown && <dl className="dudu-contextRows">
+            {BREAKDOWN_ROWS.map(({ key, label: rowLabel, color }) => <div className="dudu-contextRow" key={key}>
+              <dt><span className={`dudu-contextSwatch ${color}`} aria-hidden="true" />{t?.(rowLabel)}</dt>
+              <dd>~{compactTokens(validBreakdown[key])}</dd>
+            </div>)}
+          </dl>}
         </Popover.Content>
       </Popover.Portal>
     </Popover.Root>

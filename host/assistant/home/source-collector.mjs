@@ -1,12 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { useNativeTools } from '../../dsh-tools.mjs';
+import { mountNativeTools } from '../../dsh-tools.mjs';
 import { duduCatalog, pickModel } from '../dispatch/dsh-llm.mjs';
 import { isHarness } from '../../providers/catalog.mjs';
 import { RECORD_LIMITS } from '../inbox/records.mjs';
 import { checkCollectorResult, COLLECTOR_RESULT_SCHEMA, COLLECTOR_SUBMIT } from '../inbox/submission.mjs';
 import { INTAKE_PREFIX } from './intake-session.mjs';
+import { registerPrompt } from './system-prompt.mjs';
 
 export { INTAKE_PREFIX };
 /**
@@ -219,7 +220,7 @@ export function createSourceCollector(ctx, { folder, file = null, maxRuns = MAX_
         const preset = await ctx.agentPresets.mount(agentCtx, previous);
         if (ctx.sessionProjections?.stateOf(agent.session, 'agentPreset') !== preset.id) agent.session.append('agent-preset/selected', { agentPreset: preset.id });
       }
-      await useNativeTools(ctx, agentCtx);
+      await mountNativeTools(ctx, agentCtx);
       agentCtx.tools.register({
         name: COLLECTOR_SUBMIT,
         description: 'Submit the collection result to this collector only. Success returns a receipt after database commit. Fix validation errors and submit again; after a successful receipt stop. A prose answer saves nothing.',
@@ -250,11 +251,8 @@ export function createSourceCollector(ctx, { folder, file = null, maxRuns = MAX_
       if (source.via?.kind === 'mcp') closeLink = await limitToConnector(agentCtx, source.via);
       agentCtx.systemPrompt.suppressRuntimeContext();
       agentCtx.systemPrompt.variable('cwd', folder);
-      agentCtx.on('system-prompt/assemble', async (_assembly, _context, next) => {
-        const assembly = await next();
-        return { ...assembly, contexts: [], sections: [{
-          name: 'dudu:collect', interpolate: false,
-          text: `You collect information for dudu for one collector: what the owner wants collected, through the connector that says how to reach the service. You only collect: someone else decides what the items mean.
+      registerPrompt(agentCtx, 'dudu:collect',
+        `You collect information for dudu for one collector: what the owner wants collected, through the connector that says how to reach the service. You only collect: someone else decides what the items mean.
 Use the existing DSH tools and available skills. Load the relevant skill before using it: the skill tool loads one by the name in the skill catalog, and a skill that names a service tells you how to read it (for a service with a command-line tool, which commands to run). If a skill says to read another skill first, do that.
 Use only commands that read. Do not change anything on this machine except what the tools you use write for themselves (a login they renew, temporary files). Do not search the disk for configuration or credentials: use the skill's or the tool's own way to sign in.
 Only read the requested sources. Do not send messages, post, edit or delete source data, or change credentials.
@@ -276,8 +274,7 @@ Give one record for each separate item (a mail, a message, an issue, a comment, 
 - Give records only for what the prompt asks for. When it says which items it wants (those that mention the owner, those sent to them, one kind of notice), an item that does not match is left out, however important or interesting it looks; a word such as "especially" or "mainly" there names the items to give, it does not widen the prompt to every item. When you cannot tell whether an item matches, leave it out.
 - Leave out a field you cannot fill. When there is nothing new, submit {"ok":true,"records":[]}.
 If access fails, submit {"ok":false,"error":"the actual reason"}. Do not invent records or claim success without reading. Current local time: ${new Date().toISOString()}.`,
-        }] };
-      }, { prepend: true });
+      );
       ctx.permissionPresets.set(agent.session, permissionPreset());
       agentCtx.on('approval/request', () => 'rejected');
     }

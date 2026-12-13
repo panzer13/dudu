@@ -199,6 +199,8 @@ final class LegacyScrollHub {
     private var geometry: [String: any LegacyGeometryReceiving] = [:]
     private var phases: [String: LegacyPhaseSubscription] = [:]
 
+    func currentMetrics() -> ChatScrollMetrics? { observer?.metrics }
+
     func attach(_ scroll: UIScrollView) {
         if let observer, observer.isObserving(scroll) { return }
         observer?.detach()

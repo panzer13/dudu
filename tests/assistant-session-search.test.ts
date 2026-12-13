@@ -64,6 +64,46 @@ test('query-only DSH reads saved titles, preview, last turn and searchable body 
   } finally { await dsh.close(); }
 });
 
+test('opening the session catalog does not read full history before a content search', async () => {
+  let inspections = 0;
+  const dsh = createDshSessions({ sessionController: {
+    list: async () => ({ items: [{ sessionId: 'one', cwd: '/work', updatedAt: 1 }] }),
+    inspect: async () => { inspections++; return { events: [message(phrase)] }; },
+  } });
+  try {
+    assert.equal((await dsh.catalog()).length, 1);
+    assert.equal(inspections, 0);
+    await dsh.catalog({ query: phrase });
+    while (dsh.searchState().running) await new Promise(setImmediate);
+    assert.equal(inspections, 1);
+    assert.equal((await dsh.catalog({ query: phrase })).length, 1);
+  } finally { await dsh.close(); }
+});
+
+test('indexed DSH content search reads storage without preparing a full history snapshot', async () => {
+  const events: any[] = Array.from({ length: 300 }, (_, seq) => ({ type: 'tool/result', seq, data: { payload: 'synthetic output' } }));
+  events[299] = { type: 'assistant/message', seq: 299, time: 300, data: { message: { content: [{ type: 'text', text: phrase }] } } };
+  let reads = 0;
+  let inspections = 0;
+  const dsh = createDshSessions({
+    sessionController: { list: async () => ({ items: [{ sessionId: 'one', cwd: '/work', updatedAt: 300, title: '历史会话' }] }), inspect: async () => { inspections++; return { events }; } },
+    sessionPersistence: {
+      stat: async () => ({ header: { id: 'one' }, revision: 'r1', eventCount: events.length }),
+      openAtRevision: async () => ({ header: { id: 'one' }, read: async (offset: number, length: number) => {
+        reads++;
+        return { events: events.slice(offset, offset + length) };
+      }, close: async () => {} }),
+    },
+  });
+  try {
+    await dsh.catalog({ query: phrase });
+    while (dsh.searchState().running) await new Promise(setImmediate);
+    assert.equal((await dsh.catalog({ query: phrase })).length, 1);
+    assert.equal(reads, 1);
+    assert.equal(inspections, 0);
+  } finally { await dsh.close(); }
+});
+
 test('phone content search uses the shared index even while the host search service is unavailable', async () => {
   let searches = 0;
   const dsh = createDshSessions({ sessionController: {

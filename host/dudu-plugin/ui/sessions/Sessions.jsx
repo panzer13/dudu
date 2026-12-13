@@ -17,7 +17,7 @@ export const ALL = 500;
  * be done with it. Choosing only reads (it never loads, adopts or prompts a session); Import / Open session and Take over act.
  * docs/assistant.md 4.1 (Sessions).
  */
-export function Sessions({ useSessions, readSession, openSession, openIssue, takeOverSession, addSession }) {
+export function Sessions({ useSessions, readSession, openSession, openIssue, takeOverSession, addSession, onTakeOverSuccess }) {
   const [query, setQuery] = useState('');
   const [asked, setAsked] = useState('');
   const [pages, setPages] = useState({ asked: '', count: 1 }); // a new search starts from the first page again
@@ -79,8 +79,7 @@ export function Sessions({ useSessions, readSession, openSession, openIssue, tak
             ...(result.session ? { dshSessionId: result.session.sessionId, workspaceId: result.session.workspaceId } : {}),
           } }));
           toast({ key: 'session-takeover', message: W.takeoverSuccess });
-          // Then the issue itself (owner, 2026-11-08: "接管之后直接打开 issue 详情"): the way "Open issue" goes, which closes this window first.
-          openIssue?.(result.issue.id);
+          onTakeOverSuccess?.();
         }, W.takeoverFailed)} />}
     </div>
   </TooltipProvider>;

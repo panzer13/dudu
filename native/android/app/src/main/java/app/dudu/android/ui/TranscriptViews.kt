@@ -54,7 +54,6 @@ import java.util.Locale
 internal fun TranscriptTurn(
     row: TranscriptRow.Turn,
     session: Session,
-    connected: Boolean,
     openTool: (JSONObject) -> Unit,
     openChanges: (Long) -> Unit,
     files: @Composable (List<JSONObject>) -> Unit,
@@ -109,8 +108,7 @@ internal fun TranscriptTurn(
         if (row.finalFragment) {
             turnNotices(row.timing).forEach { notice -> key(notice.optString("id")) { TurnNotice(notice) } }
             row.timing?.takeUnless { it.isNull("changesSeq") }?.let { timing ->
-                TurnChangesCard(timing.getLong("changesSeq"), timing.optJSONObject("changesSummary"),
-                    enabled = connected && !session.cached, open = openChanges)
+                TurnChangesCard(timing.getLong("changesSeq"), timing.optJSONObject("changesSummary"), open = openChanges)
             }
             files(row.timing?.rows("files").orEmpty())
         }
@@ -202,16 +200,16 @@ private fun ShimmerText(text: String, color: Color, highlight: Color) {
 
 /** The existing iPhone file card. Its summary comes with the transcript; only a tap reads the comparison. */
 @Composable
-private fun TurnChangesCard(seq: Long, summary: JSONObject?, enabled: Boolean, open: (Long) -> Unit) {
+private fun TurnChangesCard(seq: Long, summary: JSONObject?, open: (Long) -> Unit) {
     val dark = androidx.compose.foundation.isSystemInDarkTheme()
-    Surface(onClick = { open(seq) }, enabled = enabled,
+    Surface(onClick = { open(seq) },
         modifier = Modifier.fillMaxWidth().testTag("changes-toggle"),
         shape = RoundedCornerShape(16.dp),
         color = if (dark) MaterialTheme.colorScheme.surfaceContainer else Color(0xFFF9FAFB),
         border = BorderStroke(.5.dp, if (dark) MaterialTheme.colorScheme.outlineVariant else Color.Black.copy(alpha = .04f))) {
         Row(Modifier.heightIn(min = 56.dp).padding(14.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            if (summary?.optInt("total") == 1) FileTypeIcon(summary.nullableString("fileName"))
+            FileTypeIcon(summary?.nullableString("fileName"))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(summary?.nullableString("fileName") ?: summary?.let { wp("已编辑 %lld 个文件", it.getInt("total")) } ?: w("已编辑文件"),
                     fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium, maxLines = 1,
@@ -310,9 +308,8 @@ internal fun ToolCallRow(call: JSONObject, session: Session, open: (JSONObject) 
     val reference = session.transcript?.optJSONObject("tools")?.optJSONObject(call.optString("id"))
     val status = reference?.nullableString("status") ?: call.nullableString("status")
     val color = if (status == "error") MaterialTheme.colorScheme.error else chatTertiary()
-    val seq = reference?.optLong("seq", -1)?.takeIf { it >= 0 } ?: call.optLong("seq", -1)
     Row(Modifier.fillMaxWidth().heightIn(min = 24.dp).testTag("chat-process-call")
-        .clickable(enabled = seq >= 0 && !session.cached, role = Role.Button) { open(call) },
+        .clickable(role = Role.Button) { open(call) },
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         Glyph(activityIcon(activity(call)), size = 14, tint = color)
         Text(toolTitle(call.optString("name")), fontSize = 15.sp, lineHeight = 21.sp, color = color, maxLines = 1)
@@ -642,15 +639,6 @@ internal fun ConversationEmptyState() {
         horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Image(painterResource(R.drawable.dudu), null, Modifier.size(44.dp))
         Text(w("探索未至之境"), fontSize = 26.sp, fontWeight = FontWeight.Medium, color = chatInk(), maxLines = 1, overflow = TextOverflow.Ellipsis)
-    }
-}
-
-/** A page of earlier history that could not be read, at the top of the history (the iPhone's `ConversationFailureView` in its controls row): the reason in red, 14 sp, and 重试 under it. */
-@Composable
-internal fun HistoryFailure(code: String, retry: () -> Unit) {
-    Column(Modifier.fillMaxWidth().testTag("chat-history-failure"), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        SelectionContainer { Text(problemText(code), fontSize = 14.sp, color = chatError()) }
-        Text(w("重试"), Modifier.clickable(role = Role.Button, onClick = retry), fontSize = 14.sp, color = chatInk())
     }
 }
 

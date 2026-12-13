@@ -5,6 +5,7 @@
 // - `.rowTop(id)` holds a row's top at the top of the viewport (the 待办 card the owner asked for).
 // - a jump of the offset to the top that no scroll of the reader's makes is put back, also while the reader's finger is down (`restore`, `offsetJumped`): SwiftUI's List does it inside its own
 //   batch update when a turn ends (owner, 2026-11-24: the list went to the top while he read).
+// - when List resets during an older page insertion, restore the distance from the end across the resize in a single write.
 // - rows drawn over each other for more than 0.6 s once the finger and the fling are done are logged (`chat.layout.overlap`: which rows, how many points), diagnostics only (owner, 2026-11-24: an agent's message and his own drawn on top of each other).
 
 import CoreGraphics
@@ -184,8 +185,9 @@ struct ChatReadingPolicy {
     /// Runs synchronously before older rows are published, while List still shows the old rows.
     mutating func olderPageWillPrepend(_ geometry: ChatReadingGeometry) {
         guard self.mode == nil else { return }
+        if self.restore != nil, self.prepend != nil { return }
         self.prepend = Prepend(
-            distanceFromEnd: geometry.contentHeight - geometry.offsetY,
+            distanceFromEnd: geometry.contentHeight - (self.restore ?? geometry.offsetY),
             contentHeight: geometry.contentHeight)
     }
 
@@ -198,8 +200,9 @@ struct ChatReadingPolicy {
     /// back ~20 ms later, but not when a finger is down). Nothing a reader does moves the list that far in one step, so remember where it was: `layout` puts it back, which it does
     /// not otherwise do while the reader's finger is down.
     mutating func offsetJumped(from old: CGFloat, to new: CGFloat, _ geometry: ChatReadingGeometry) {
-        guard old.isFinite, new.isFinite, new <= geometry.topOffset + 1,
-              old - new > max(Self.teleportDistance, geometry.viewportHeight * 1.25) else { return }
+        let threshold = self.prepend == nil ? max(Self.teleportDistance, geometry.viewportHeight * 1.25) : 500
+        guard self.restore == nil, old.isFinite, new.isFinite, new <= geometry.topOffset + 1,
+              old - new > threshold else { return }
         self.restore = old
     }
 
@@ -213,6 +216,15 @@ struct ChatReadingPolicy {
     {
         if let y = self.restore {
             self.restore = nil
+            // A batch update can move to the top and resize the list in either order.
+            // The pre-insertion offset alone is already stale once the rows have landed.
+            if let prepend = self.prepend {
+                let target = geometry.clamped(geometry.contentHeight - prepend.distanceFromEnd)
+                if abs(geometry.contentHeight - prepend.contentHeight) > 0.5 {
+                    return self.holdPrepend(geometry)
+                }
+                return Self.write(target, .restore, from: geometry)
+            }
             if let write = Self.write(geometry.clamped(y), .restore, from: geometry) { return write }
         }
         switch self.mode {
@@ -508,6 +520,10 @@ final class ChatReadingPosition {
         ChatScrollWriter.watch(collection)
         self.scroller = collection
         self.scrollerObserver?(collection)
+        // SwiftUI updates the constraints of hosted message rows as their content changes. Have
+        // UICollectionView remeasure those rows in the same layout cycle instead of leaving the
+        // previous cell height in place until its later self-sizing pass.
+        collection.selfSizingInvalidation = .enabledIncludingConstraints
         // A horizontal-dominant swipe (drawer, back-swipe, sideways) must not scroll the transcript vertically.
         collection.isDirectionalLockEnabled = true
         self.sentinel?.removeFromSuperview()
@@ -553,13 +569,12 @@ final class ChatReadingPosition {
         return nil
     }
 
-    /// What a row is, for the log (never its id: that names a conversation): `turn`, `user`, `running`, `command`, `trigger`, `message`, `approval`, `questions`, `controls` or `other`.
+    /// What a row is, for the log (never its id: that names a conversation): `turn`, `user`, `running`, `command`, `trigger`, `message`, `approval`, `questions` or `other`.
     private static func kind(of key: ChatReadingRowKey) -> String {
         guard case let .cell(id) = key else { return "other" }
         let parts = id.split(separator: ":")
         let name = parts.first == "transcript" ? (parts.dropFirst().first.map(String.init) ?? "") : (parts.first.map(String.init) ?? "")
         let known: Set<String> = ["turn", "user", "running", "command", "trigger", "message", "approval", "questions", "status", "assistant"]
-        if id == "history.controls" { return "controls" }
         return known.contains(name) ? name : "other"
     }
 

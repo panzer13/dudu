@@ -157,9 +157,9 @@ struct BoardView: View {
 
     private func title(_ entry: BoardConversation) -> String { entry.isAssistant ? L10n.text("嘟嘟") : entry.title }
     private func busy(_ entry: BoardConversation) -> Bool {
-        opening == entry.id || board.changing.contains(entry.id) || entry.issue.map { board.deleting.contains($0.id) } == true
+        board.changing.contains(entry.id) || entry.issue.map { board.deleting.contains($0.id) } == true
     }
-    private func available(_ entry: BoardConversation) -> Bool { store.status == .connected && !busy(entry) }
+    private func available(_ entry: BoardConversation) -> Bool { store.status == .connected && opening != entry.id && !busy(entry) }
 
     private func pinnedCell(_ entry: BoardConversation) -> some View {
         Button {
@@ -191,7 +191,7 @@ struct BoardView: View {
         BoardConversationMenu(
             entry: entry, board: board, store: store, actions: $actions, onDetail: onDetail, onAction: { revealed = nil }
         )
-        .disabled(busy(entry))
+        .disabled(opening == entry.id || busy(entry))
     }
 
     private func open(_ entry: BoardConversation, trace: BoardOpenTrace) {

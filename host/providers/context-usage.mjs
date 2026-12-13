@@ -9,6 +9,12 @@
 
 const MAX_SESSIONS = 200;
 
+export function hasNativeContextUsage(pressure) {
+  const usedTokens = pressure?.projectedTokens ?? pressure?.pressureTokens;
+  return Number.isSafeInteger(pressure?.contextWindow) && pressure.contextWindow > 0
+    && pressure.contextWindow < Number.MAX_SAFE_INTEGER && Number.isFinite(usedTokens) && usedTokens >= 0;
+}
+
 /**
  * @param {{max?: number}} [options]
  */

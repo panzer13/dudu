@@ -4,7 +4,7 @@
 
 ### 基于 DSH 的多智能体高效协作助手
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE) ![version](https://img.shields.io/npm/v/dsh-dudu/latest?style=flat-square&label=version&color=orange) ![Node.js](https://img.shields.io/badge/node-%E2%89%A5%2024-339933?style=flat-square&logo=node.js&logoColor=white) ![DeepSeek Harness](https://img.shields.io/badge/DeepSeek%20Harness-%E2%89%A5%200.2.1--alpha.3-4D6BFE?style=flat-square)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE) ![version](https://img.shields.io/npm/v/dsh-dudu/latest?style=flat-square&label=version&color=orange) ![Node.js](https://img.shields.io/badge/node-%E2%89%A5%2024-339933?style=flat-square&logo=node.js&logoColor=white) [![DeepSeek Harness 0.2.1 ～ 0.3.x](https://img.shields.io/badge/DeepSeek%20Harness-0.2.1%20%EF%BD%9E%200.3.x-4D6BFE?style=flat-square)](docs/dsh-compatibility.md)
 
 [功能介绍](#功能介绍) • [设计理念](#设计理念) • [开发指南](#开发指南) • **简体中文** · [English](README.en.md)
 

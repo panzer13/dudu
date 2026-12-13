@@ -29,4 +29,46 @@ final class ChatReadingTeleportTests: XCTestCase {
             XCTAssertNil(policy.layout(geometry, interacting: true, row: { _ in nil }, topRow: { nil }), "\(old) to \(new)")
         }
     }
+
+    func testResetDuringPrependRestoresTheSameDistanceFromTheEnd() {
+        var policy = reading()
+        var frame = ChatReadingGeometry(offsetY: -112, contentHeight: 4878, viewportHeight: 912, insetTop: 112, insetBottom: 0)
+        policy.offsetJumped(from: 1077, to: -112, frame)
+        policy.olderPageWillPrepend(frame)
+        frame.contentHeight = 5188
+        XCTAssertEqual(policy.layout(frame, interacting: true, row: { _ in nil }, topRow: { nil })?.y, 1387)
+        policy.offsetJumped(from: 1306, to: -112, frame)
+        XCTAssertEqual(policy.layout(frame, interacting: true, row: { _ in nil }, topRow: { nil })?.y, 1387)
+        frame.contentHeight = 5230
+        XCTAssertEqual(policy.layout(frame, interacting: true, row: { _ in nil }, topRow: { nil })?.y, 1429)
+    }
+
+    @MainActor
+    func testOnePagePerDragTowardOlderMessagesAndNoneOnBottomBounce() {
+        let reader = ChatOlderHistoryReader()
+        reader.beginDrag(topDistance: 844)
+        for distance: CGFloat in [874, 863, 845, 844] {
+            XCTAssertFalse(reader.observe(topDistance: distance, readerScrolling: true))
+        }
+        reader.beginDrag(topDistance: 1440)
+        XCTAssertFalse(reader.observe(topDistance: 0, readerScrolling: true))
+        reader.beginDrag(topDistance: 1440)
+        XCTAssertTrue(reader.observe(topDistance: 1189, readerScrolling: true))
+        for distance: CGFloat in [0, 1418, 0, 1000, 912] {
+            XCTAssertFalse(reader.observe(topDistance: distance, readerScrolling: true))
+        }
+        reader.beginDrag(topDistance: 0)
+        XCTAssertTrue(reader.observe(topDistance: -14, readerScrolling: true))
+    }
+
+    @MainActor
+    func testShortOpeningHistoryFillsOncePerBoundaryWithinBudget() {
+        let reader = ChatOlderHistoryReader()
+        XCTAssertFalse(reader.fillIfNeeded(before: 400, contentHeight: 912, visibleHeight: 800))
+        XCTAssertTrue(reader.fillIfNeeded(before: 400, contentHeight: 334, visibleHeight: 800))
+        XCTAssertFalse(reader.fillIfNeeded(before: 400, contentHeight: 334, visibleHeight: 800))
+        XCTAssertTrue(reader.fillIfNeeded(before: 350, contentHeight: 334, visibleHeight: 800))
+        XCTAssertTrue(reader.fillIfNeeded(before: 300, contentHeight: 462, visibleHeight: 800))
+        XCTAssertFalse(reader.fillIfNeeded(before: 250, contentHeight: 462, visibleHeight: 800))
+    }
 }

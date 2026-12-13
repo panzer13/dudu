@@ -154,11 +154,20 @@ fun ConversationPage(state: UiState, model: DuduViewModel) {
         permissionTarget = null
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var screenStarted by remember(lifecycle) {
+        mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+    }
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val inputFocus = remember { FocusRequester() }
     DisposableEffect(capture, lifecycle) {
-        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_STOP) capture.cancel() }
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> screenStarted = true
+                Lifecycle.Event.ON_STOP -> { screenStarted = false; capture.cancel() }
+                else -> Unit
+            }
+        }
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer); capture.cancel() }
     }
@@ -197,17 +206,21 @@ fun ConversationPage(state: UiState, model: DuduViewModel) {
         session?.queue.orEmpty() + state.outbox.filter { it.queued && !it.failed && session?.observed(it.requestId) != true }.map { it.queuedMessage() }
     }
     val hasOlder = session?.transcript?.optBoolean("hasMore") == true
+    val canPageOlder = screenStarted && session != null && !session.cached && !state.readOnly &&
+        state.route == null && state.panel == null && !attachmentMenu && quickSheet == null &&
+        questionSheetId == null && !controls && !permissions
+    LaunchedEffect(canPageOlder) {
+        if (!canPageOlder) model.cancelOlder()
+    }
     val prompts = if (session != null && !session.cached && !state.readOnly)
         session.raw.rows("questions").size + session.raw.rows("approvals").size else 0
     // The iPhone's `hasConversationContent`: without it the page shows 探索未至之境 (or the wait while it is being read) and no row at all.
     val hasContent = all.isNotEmpty() || (session != null && !session.cached && !state.readOnly && session.raw.rows("questions").isNotEmpty())
-    // A page of earlier history that could not be read is said at the top of the history, with 重试 (the iPhone's `ConversationHistoryItem.controls`).
-    val controlsRow = if (session != null && state.pageFailure != null && hasContent) 1 else 0
     // The running line is the history's last row, after what was sent, the questions and the approvals, and it is there before the turn has begun (the iPhone's `ConversationHistoryItem.running`).
     val showsRunning = session != null && session.transcript != null && session.answering && hasContent
     val runningStart = if (showsRunning) history.lastOrNull { it is TranscriptRow.Turn && it.running }?.let { (it as TranscriptRow.Turn).startedAt } else null
     val separators = remember(history) { timeSeparators(history) }
-    val lastIndex = controlsRow + all.size + prompts + (if (showsRunning) 1 else 0) - 1
+    val lastIndex = all.size + prompts + (if (showsRunning) 1 else 0) - 1
     val density = LocalDensity.current
     // The page is keyed by the conversation, so this lives as long as the conversation is open. (It was keyed by the session's id,
     // which arrives after the page: the collector below then wrote into the first copy and the button never showed.)
@@ -244,14 +257,16 @@ fun ConversationPage(state: UiState, model: DuduViewModel) {
         landed = true
     }
     // Reaching the first loaded row brings the page before it, as on the iPhone (owner, 2026-11-19: "拉到了顶部没有自动加载更早").
-    // Once for that row: a page that failed is asked for again by leaving the top and coming back. The row the reader is on keeps its
-    // place by its key, which is why the wait is drawn over the list and is not a row of it.
-    val wantsOlder by rememberUpdatedState(hasOlder && !state.pageLoading && session?.cached == false)
+    // A failed page stays in this read's automatic retry loop. The loading mark stays over the list, outside its rows.
+    val canRequestOlder by rememberUpdatedState(canPageOlder && hasOlder)
+    val wantsOlder by rememberUpdatedState(canRequestOlder && !state.pageLoading)
     val firstRow by rememberUpdatedState(all.firstOrNull()?.id)
     LaunchedEffect(list) {
         var asked: String? = null
-        snapshotFlow { Triple(landed && list.firstVisibleItemIndex == 0, wantsOlder, firstRow) }.collect { (atStart, wanted, first) ->
-            if (!atStart) asked = null
+        snapshotFlow { Triple(landed && list.firstVisibleItemIndex == 0, wantsOlder, canRequestOlder) to firstRow }
+            .collect { (state, first) ->
+            val (atStart, wanted, canRequest) = state
+            if (!atStart || !canRequest) asked = null
             else if (wanted && first != null && first != asked) { asked = first; model.older() }
         }
     }
@@ -273,12 +288,11 @@ fun ConversationPage(state: UiState, model: DuduViewModel) {
     LaunchedEffect(queueRows.map { it.id }) {
         queueEditing?.let { editing -> if (queueRows.none { it.id == editing.id }) queueEditing = null }
     }
-    val historyEnd by rememberUpdatedState(controlsRow + history.lastIndex)
+    val historyEnd by rememberUpdatedState(history.lastIndex)
     LaunchedEffect(session?.watchId, session?.readPosition?.toString(), state.panel, state.route, quickSheet, questionSheetId, controls, permissions, attachmentMenu, capture.active) {
         if (session == null || history.isEmpty() || state.panel != null || state.route != null || session.cached ||
             quickSheet != null || questionSheetId != null || controls || permissions || attachmentMenu || capture.active) return@LaunchedEffect
         snapshotFlow {
-            // The history's rows come after the failure row at the top, when there is one.
             val last = list.layoutInfo.visibleItemsInfo.find { it.index == historyEnd }
             last != null && last.offset + last.size <= list.layoutInfo.viewportEndOffset
         }.filter { it }.distinctUntilChanged().collect { model.acknowledge(session) }
@@ -716,9 +730,6 @@ fun ConversationPage(state: UiState, model: DuduViewModel) {
                 contentPadding = PaddingValues(start = 24.dp, end = 24.dp,
                     bottom = underBar + if (state.readOnly) 16.dp else 4.dp),
                 verticalArrangement = Arrangement.spacedBy(20.dp)) {
-                if (controlsRow == 1) item(key = "history.controls", contentType = "controls") {
-                    HistoryFailure(state.pageFailure.orEmpty(), retry = model::older)
-                }
                 items(all, key = { it.id }, contentType = { if (it is TranscriptRow.Turn) "turn" else "entry" }) { row ->
                     TimeSeparated(separators[row.id]) {
                         when (row) {
@@ -737,7 +748,7 @@ fun ConversationPage(state: UiState, model: DuduViewModel) {
                                     else -> HandoffAbove(row.handoff) { MessageView(row.message, state, model, actions) }
                                 }
                             }
-                            is TranscriptRow.Turn -> TranscriptTurn(row, session, connected = state.connected,
+                            is TranscriptRow.Turn -> TranscriptTurn(row, session,
                                 openTool = { openTool(it, session, model) },
                                 openChanges = { model.navigate(Route("changes", params = json("id" to session.id, "seq" to it))) },
                                 files = { DeliveredFilesCard(it, session.id, model, connected = state.connected && !session.cached) },
@@ -982,6 +993,7 @@ private fun PendingMessage(pending: Boolean, content: @Composable () -> Unit) {
 private fun openTool(call: JSONObject, session: Session, model: DuduViewModel) {
     val reference = session.transcript?.optJSONObject("tools")?.optJSONObject(call.optString("id"))
     val seq = reference?.optLong("seq", -1)?.takeIf { it >= 0 } ?: call.optLong("seq", -1)
+    if (seq < 0) return
     val resultSeq = reference?.optLong("resultSeq", -1)?.takeIf { it >= 0 } ?: call.optLong("resultSeq", -1)
     model.navigate(Route("tool", call.optString("name"), params = json("seq" to seq, "callId" to call.getString("id")).apply {
         if (resultSeq >= 0) put("resultSeq", resultSeq)

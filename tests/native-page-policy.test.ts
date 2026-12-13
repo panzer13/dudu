@@ -292,6 +292,31 @@ test('plugin controls require a matching item from the page inventory', () => {
   assert.equal(invoke(page, 'pluginManager/removeBundle', { name: 'bundle-other' }), false);
 });
 
+test('plugin review streams are owner-page scoped and accept only bounded filters', () => {
+  const page = pageFor('plugins');
+  assert.equal(stream(page, 'forgePanel/reviewCount', {}), true);
+  assert.equal(stream(page, 'forgePanel/reviewLists', {
+    query: { repository: null, states: ['open'], order: 'updated', author: null },
+  }), true);
+  assert.equal(stream(page, 'forgePanel/reviewLists', {
+    query: { states: ['open', 'all'] },
+  }), false);
+  assert.equal(stream(pageFor('panel'), 'forgePanel/reviewLists', { query: { states: ['open'] } }), false);
+  const reviewPage = pageFor('panel');
+  reviewPage.target = 'forge-review';
+  assert.equal(stream(reviewPage, 'forgePanel/reviewLists', { query: { states: ['open'] } }), true);
+  assert.equal(invoke(page, 'pluginManager/listVersions', { name: 'known-plugin', options: {} }), true);
+  assert.equal(invoke(pageFor('settings'), 'pluginManager/listVersions', { name: 'known-plugin', options: {} }), false);
+});
+
+test('embedded DSH shell streams expose only empty-argument owner-scoped subscriptions', () => {
+  for (const endpoint of ['connectorAccounts/watch', 'deviceHub/presence', 'sessionStatus/follow']) {
+    assert.equal(stream(pageFor('plugins'), endpoint, {}), true, endpoint);
+    assert.equal(stream(pageFor('plugins'), endpoint, { sessionId: 'other' }), false, endpoint);
+    assert.equal(invoke(pageFor('plugins'), endpoint, {}), false, endpoint);
+  }
+});
+
 test('credentials and market calls require described references and schema-valid queries', () => {
   const page = pageFor('plugins');
   assert.equal(invoke(page, 'credentials/set', { ref: 'provider/key', value: 'secret' }), false);

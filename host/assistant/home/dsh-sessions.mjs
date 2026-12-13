@@ -12,6 +12,7 @@ import { readSessionHistory } from '../../dsh-session-history.mjs';
 import { isHarness } from '../../providers/catalog.mjs';
 import { createReplyStream } from './reply-stream.mjs';
 import { createSessionFacts } from './session-facts.mjs';
+import { dshModelCatalog } from '../../dudu-plugin/dsh-compat.mjs';
 
 const textOf = (content) => (typeof content === 'string' ? content : (Array.isArray(content) ? content : []).filter((block) => block?.type === 'text').map((block) => block.text).join('\n'));
 
@@ -96,6 +97,8 @@ export function createDshSessions(ctx, { hidden = () => false, nativeDefaults, c
     diagnostics,
     controller: () => service('sessionController'),
     query: () => optional('sessionQuery'),
+    persistence: () => optional('sessionPersistence'),
+    live: (id) => optional('sessions')?.get(id),
     watch: (receive) => ctx.on?.('session/event', (session, event) => {
       if (!session?.id) return;
       if (['user/message', 'assistant/message', 'session/title'].includes(event.type)) catalogDirty = true;
@@ -187,6 +190,7 @@ export function createDshSessions(ctx, { hidden = () => false, nativeDefaults, c
 
     async catalog({ query = '', refresh = false, contentIndexOnly = false, signal = AbortSignal.timeout(12_000) } = {}) {
       const controller = service('sessionController');
+      contentSearch.watch();
       await contentSearch.ready;
       const items = await catalogItems(refresh, signal);
       const registry = optional('workspaceRegistry');
@@ -227,8 +231,9 @@ export function createDshSessions(ctx, { hidden = () => false, nativeDefaults, c
           ...(hits.has(id) ? { evidence: { text: hits.get(id) } } : {}),
         };
       });
-      // Prepare every conversation on the first list open, before the owner searches. Later opens reuse durable text and only read changed logs.
-      contentSearch.update(rows, { refresh });
+      if (terms.length && (contentIndexOnly || contentSearch.state().searchable || fallbackSearch || typeof controller.search !== 'function')) {
+        contentSearch.update(rows, { refresh });
+      }
       if (terms.length) hits = new Map([...hits, ...await contentSearch.find(terms)]);
       return rows.map((item) => hits.has(item.id) ? { ...item, evidence: typeof hits.get(item.id) === 'string' ? { text: hits.get(item.id) } : hits.get(item.id) } : item)
         .filter((item) => !terms.length || hits.has(item.id) || terms.every((term) => `${item.title} ${item.cwd} ${item.id}`.toLowerCase().includes(term)));
@@ -258,8 +263,7 @@ export function createDshSessions(ctx, { hidden = () => false, nativeDefaults, c
     },
 
     async models() {
-      const catalog = await service('sessionController').modelCatalog();
-      return catalog;
+      return dshModelCatalog(ctx);
     },
 
     /** A session in the workspace of `cwd` (the workspace is made when there is none), named `title` in the sidebar. */

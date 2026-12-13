@@ -24,6 +24,10 @@ Retry work belongs to the visible screen and its original computer or session.
 Mutations retain their existing single-attempt contracts. Runtime visuals need
 their own authorized review.
 
+Earlier conversation pages follow the same read-recovery rule. Keep the in-list
+loading mark, retry the page read silently while its watch is current, and never
+insert a failure row or manual retry button into the transcript.
+
 The owner removed “在新对话中分支” from the phone on 2026-11-21. Keep it out of
 the message menu and do not send `session.fork` from Android. Retain the existing
 copy and Dudu-group actions and their native popup components.

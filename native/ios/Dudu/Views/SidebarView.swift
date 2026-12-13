@@ -280,12 +280,25 @@ struct SidebarView: View {
     private func libraryIcon(_ item: NavigationItem) -> some View {
         if item.target == .assistant {
             DuduLogo(size: 28)
+        } else if let glyph = normalizedLibraryGlyph(item.id) {
+            DuduIcon(glyph, size: 20, scalesStroke: true)
         } else if let icon = item.icon {
             NavigationIconView(icon: icon, size: 20)
         } else {
             // The app's own glyph for an entry that came without a picture, at the weight of the pictures around it: a Lucide icon of a 24 grid at 20pt has a line of 1.67pt (the plugin's own
             // icons, 看板 and 收件箱, are drawn so), and the plain 2pt of `DuduIcon` made it the one bold icon of the list (owner, 2026-11-10: "那个定时任务的图标也很奇怪，是加粗的").
             DuduIcon(glyph(for: item), size: 20, scalesStroke: true)
+        }
+    }
+
+    private func normalizedLibraryGlyph(_ id: String) -> DuduGlyph? {
+        switch id {
+        case "plugins": return .plugins
+        case "schedules": return .schedule
+        case "insight", "dsh-context": return .context
+        case "archived-sessions": return .archive
+        case "forge-review": return .code
+        default: return nil
         }
     }
 

@@ -1305,6 +1305,30 @@ final class CoreStoreTests: XCTestCase {
         await restored.flushConversationCache()
     }
 
+    func testEarlierPageCanSupplyTheBoardMessageWhileReadReceiptWaits() async throws {
+        let transport = StoreTransportFixture()
+        let reply = TranscriptEntry(type: "assistant", id: "reply", seq: 12, text: "Earlier reply")
+        let tail = Transcript(entries: [TranscriptEntry(type: "assistant", id: "tool", seq: 100)],
+                              turns: [], beforeSeq: 100, throughSeq: 110, hasMore: true, synchronized: true)
+        let page = ConversationPage(transcript: Transcript(entries: [reply], turns: [], beforeSeq: 0,
+                                                            throughSeq: 110, hasMore: false, synchronized: true))
+        let cached = Transcript(entries: [reply], turns: [], beforeSeq: 0, throughSeq: 15, hasMore: false, synchronized: true)
+        try await transport.setHistory("b", transcript: cached)
+        let store = DuduStore(repository: StoreComputerFixture(), client: transport)
+        await store.start()
+        await store.selectSession(session("b"))
+        await store.selectSession(session("a"))
+        try await transport.setHistory("b", transcript: tail, page: page)
+        await store.selectSession(session("b"), position: BoardMessagePosition(sessionID: "b", seq: 12, entryID: nil, entries: [reply]))
+        XCTAssertTrue(store.isAwaitingPreview)
+        XCTAssertFalse(store.canReadConversation)
+        XCTAssertEqual(store.earlierHistoryBoundary, 100)
+        try await store.loadEarlierHistory(target: DraftTarget(computerID: "local-fixture", sessionID: "b"))
+        XCTAssertTrue(store.canReadConversation)
+        XCTAssertEqual(store.transcript?.entries.map(\.id), ["reply", "tool"])
+        XCTAssertNil(store.earlierHistoryBoundary)
+    }
+
     func testRecentConversationsKeepPagedHistoryAcrossSwitchesAndColdLaunch() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

@@ -91,6 +91,7 @@ import { LONG_POLL_MS } from './dist/long-poll.mjs';
 import { codexServiceTier, codexSpeedProjection, sessionSpeed } from './dist/providers/codex-speed.mjs';
 import { harnessTimingProjection } from './dist/providers/stats.mjs';
 import { canReadSessionHistory, readSessionHistory } from './dist/dsh-session-history.mjs';
+import { dshModelCatalog, dshRootContext, dshSessionProjection, dshSessionRecordWriter } from './dsh-compat.mjs';
 
 // How long an agent whose turn has ended must be left alone to be in deep sleep: half an hour. A test that cannot wait that long says how long in
 // DUDU_DEEP_SLEEP_MS (milliseconds).
@@ -143,7 +144,7 @@ export const name = 'dudu';
 export const inject = {
   connection: true, typertGateway: true, clientModules: true, webServer: true, llm: true, agents: true, sessions: true,
   sessionProjections: false, sessionPersistence: false, workspaceRegistry: false,
-  sessionController: false, sessionQuery: false, permissionPresets: false, userQuestions: false, agentDefaultModel: false,
+  sessionController: false, sessionQuery: false, permissionPresets: false, userQuestions: false, agentDefaultModel: false, modelController: false,
   tools: false, agentPresets: false, loader: false,
   // DSH's own commands: the conversation's Compact is its /compact.
   commands: false, jobs: false,
@@ -159,9 +160,7 @@ export const inject = {
 // The two halves do not depend on each other. The phone control needs a DSH new enough to hand out peers (the
 // Desktop's); the providers work wherever DSH can route models, such as `dsh web`.
 async function startProviders(ctx, folder, assignment) {
-  // Use the host's own Session module so the record and the session share the same runtime.
-  const records = await ctx.loader?.import('@deepseek-ai/dsh-session').catch(() => null);
-  const appendRecord = records?.appendPluginRecord;
+  const appendRecord = await dshSessionRecordWriter(ctx.loader);
   const speedHandle = await step('providers.projection.speed', () => ctx.sessionProjections?.register(codexSpeedProjection));
   const speedOf = session => speedHandle?.stateOf ? speedHandle.stateOf(session) : ctx.sessionProjections?.stateOf?.(session, codexSpeedProjection.key);
   const sessionDiagnostics = createSessionDiagnostics(folder);
@@ -348,8 +347,8 @@ async function startProviders(ctx, folder, assignment) {
     registerRoute(ctx, { path: '/api/dudu/overview/running', methods: ['POST'], requestBody: 'buffered', fetch: (request) => overview.handle('running', request) }),
     registerRoute(ctx, { path: '/api/dudu/quota/get', methods: ['POST'], requestBody: 'buffered', fetch: (request) => handleQuota(quota, request) }),
     registerRoute(ctx, { path: '/api/dudu/context-usage/get', methods: ['POST'], requestBody: 'buffered', fetch: (request) => handleContextUsage(contextUsageTracker, request) }),
-    registerRoute(ctx, { path: '/api/dudu/context-handoff/list', methods: ['POST'], requestBody: 'buffered', fetch: (request) => handleContextHandoff(contextHandoffs, request, { models: () => ctx.get('sessionController').modelCatalog() }) }),
-    registerRoute(ctx, { path: '/api/dudu/context-handoff/pending', methods: ['POST'], requestBody: 'buffered', fetch: (request) => handlePendingHandoff(nativeHandoffs.pendingOf, request, { models: () => ctx.get('sessionController').modelCatalog() }) }),
+    registerRoute(ctx, { path: '/api/dudu/context-handoff/list', methods: ['POST'], requestBody: 'buffered', fetch: (request) => handleContextHandoff(contextHandoffs, request, { models: () => dshModelCatalog(ctx) }) }),
+    registerRoute(ctx, { path: '/api/dudu/context-handoff/pending', methods: ['POST'], requestBody: 'buffered', fetch: (request) => handlePendingHandoff(nativeHandoffs.pendingOf, request, { models: () => dshModelCatalog(ctx) }) }),
   ];
   return {
     // Start native teardown as soon as plugin disposal begins; other services
@@ -618,15 +617,7 @@ async function startAssignment(ctx, folder, assignment) {
     onContent: (details) => boardAnnounce.content(details),
     receipts: readReceipts,
     projected: (id) => { const session = ctx.sessions.get(id); return session ? activityProjection?.stateOf(session) : null; },
-    readProjection: async (sessionId, signal) => {
-      if (typeof ctx.sessionPersistence?.openAtRevision === 'function' && typeof ctx.sessionController?.projections === 'function') {
-        const result = await ctx.sessionController.projections({ sessionId }, signal);
-        if (result === null) return null;
-        if (result.kind === 'sequenced') return result.values?.[sessionActivityProjection.key] ?? null;
-      }
-      try { return await ctx.sessionQuery.inspectSession(sessionId, (session) => activityProjection.stateOf(session), signal); }
-      catch (error) { if (error.code === 'SESSION_QUERY_SESSION_NOT_FOUND') return null; throw error; }
-    },
+    readProjection: (sessionId, signal) => dshSessionProjection(ctx, sessionId, sessionActivityProjection.key, signal),
     listProjections: async (signal) => (await ctx.sessionController.list({}, signal)).items,
     diagnostics: assignment.sessionDiagnostics,
     snapshotOf: hooks.snapshotOf, nativeSnapshotOf: (key) => snapshots.snapshotOf(key), liveOf: (id) => ctx.agents?.get(id),
@@ -952,7 +943,7 @@ async function startDashboard(ctx, folder, assignment) {
   const dashboard = createDashboard({ file: join(folder, 'assistant', 'dashboard.json'), engine: GridStackEngine });
   assignment.dashboard = dashboard;
   const api = createDashboardApi({ dashboard });
-  const host = ctx.root ?? ctx;
+  const host = dshRootContext(ctx);
   const caches = globalThis[pluginUpdateCache] ??= new WeakMap();
   const cache = caches.get(host) ?? {};
   caches.set(host, cache);
@@ -1085,13 +1076,14 @@ async function startConversation(ctx, folder, assignment) {
   let sessionPeer;
   let sessionOperations;
   assignment.sessionOperations = {
-    models: () => ctx.sessionController.modelCatalog(),
+    models: () => dshModelCatalog(ctx),
     execute: (action, args) => {
       if (!sessionOperations) {
         sessionPeer = ctx.connection.createPeer({ principal: { kind: 'owner' } });
         sessionOperations = createAssistantSessionOperations({
           rpc: createTypertRpcAdapter({ gateway: ctx.typertGateway, peer: sessionPeer }),
           dsh, controller: ctx.sessionController, questionBridge: assignment.questionBridge,
+          modelCatalog: () => dshModelCatalog(ctx),
         });
       }
       return sessionOperations.execute(action, args);
@@ -1212,7 +1204,7 @@ async function startPhoneControl(ctx, config, dshHome, folder, assignment) {
   const chatHome = assignment.chatHome;
   const disposers = [];
   try {
-    const rpc = createTypertRpcAdapter({ gateway: ctx.typertGateway, peer, diagnostics });
+    const rpc = createTypertRpcAdapter({ gateway: ctx.typertGateway, peer, diagnostics, modelCatalog: () => dshModelCatalog(ctx) });
     const dshFrontend = createDshMobileFrontend({ clientModules: ctx.clientModules });
     // 嘟嘟's own pages (its settings, in the web view) are served by the plugin itself; every other page is DSH's.
     const duduPages = createDuduPages({ assets: (name) => readFile(new URL(`./dist/phone/${name}`, import.meta.url)), call: runRoute });

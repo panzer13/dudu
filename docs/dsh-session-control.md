@@ -17,6 +17,10 @@
 旧 `readSession` 不接收信号，只能取消等待，底层只读请求可能继续。观察调用取消后迟到的租约也会释放。
 下文更早的自动进度处理是历史记录，当前事项工作流以主人手动修改为准，不随 Agent 状态变化。
 
+2026-12-13 内存排查：**读状态、标题和最近发言不再经过 `sessionQuery.observeSession`**。该 API 会将冷会话放入自己的完整历史缓存；对每个事项逐个读取事实时，依次访问许多会话仍可能让最近五份完整历史留在缓存。现在优先用公开 `sessionPersistence.stat` / `open(id, 'read')` 读取一次、核对 revision 后关闭句柄，并只保留精简事实；DSH 冷归档读取会解压整个归档，所以同一把句柄上只做一次整段 `read`，不把分段读取误当作降低归档解压成本。实时会话使用 `readEvents` 从末尾读取，较旧宿主才回退到 `eventAt`；没有对应接口的宿主仍按下表使用官方 query / controller 读取。
+
+**DSH 的备用正文索引只在出现搜索词时开始。** 打开 DSH 目录只取行元数据，不把冷会话塞进 `sessionQuery` 的完整历史缓存；需要备用全文索引时直接从 DSH 持久化接口读取，并沿用失败状态和显式刷新语义。Claude/Codex 搜索索引仍按原设计在会话列表打开后后台建立。事项恢复读取状态、标题、最后一轮和最近发言等事实；嘟嘟自身会话恢复、用户明确打开/接管会话、导入原生会话、正文搜索和原生会话索引仍读取相应的会话历史。
+
 ## 用到的接口
 
 插件的 `inject` 里都写成可选（`sessionController`、`sessionQuery`、`permissionPresets`、`userQuestions`、`agentDefaultModel`，`workspaceRegistry`、`sessionProjections` 原来就有），缺哪个，用到它的那一步报"This DSH has no … service"，别的功能照常。历史读取按能力选择观察、新查询或旧检查接口，均不存在时报 `UNSUPPORTED`。

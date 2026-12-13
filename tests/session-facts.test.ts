@@ -31,6 +31,70 @@ test('small session facts exclude tool payloads and never inherit an earlier tur
   assert.deepEqual(sessionFacts([]), { title: null, lastTurn: { last: null, at: null }, latest: {} });
 });
 
+test('indexed session facts fold a one-shot storage read without preparing a DSH history', async () => {
+  const cache = createCachedContentIndex();
+  const events: any[] = Array.from({ length: 300 }, (_, seq) => ({ type: 'tool/result', seq, data: { payload: 'large output'.repeat(100) } }));
+  events[0] = { type: 'session/title', seq: 0, time: 1, data: { title: 'Paged session' } };
+  events[297] = { type: 'turn/start', seq: 297, time: 298, data: { turn: 1 } };
+  events[298] = message('user/message', 298, 'Paged question');
+  events[299] = { type: 'turn/end', seq: 299, time: 300, data: { reason: { kind: 'completed' } } };
+  let reads = 0;
+  let closes = 0;
+  const persistence = {
+    identity: 'test-store',
+    stat: async () => ({ header, revision: 'r1', eventCount: events.length }),
+    openAtRevision: async () => ({ header, read: async (offset: number, length: number) => {
+      reads++;
+      return { events: events.slice(offset, offset + length) };
+    }, close: async () => { closes++; } }),
+  };
+  const facts = createSessionFacts({
+    cache, live: () => undefined, persistence: () => persistence,
+    read: async () => { throw new Error('paged reads must not prepare the whole DSH history'); },
+  });
+  try {
+    assert.deepEqual(await facts.read('one'), {
+      title: { title: 'Paged session', seq: 0, at: 1 },
+      lastTurn: { last: 'answer', at: 300 },
+      latest: { me: { text: 'Paged question', at: 299 } },
+    });
+    assert.equal(reads, 1);
+    assert.equal(closes, 1);
+  } finally { await facts.close(); await cache.close(); }
+});
+
+test('live session facts scan from the tail and use ranged reads for the newest title and messages', async () => {
+  const cache = createCachedContentIndex();
+  const events: any[] = Array.from({ length: 300 }, (_, seq) => ({ type: 'tool/result', seq, time: seq + 1, data: {} }));
+  events[0] = { type: 'session/title', seq: 0, time: 1, data: { title: 'Original' } };
+  events[294] = { type: 'session/title', seq: 294, time: 295, data: { title: 'Latest title' } };
+  events[295] = { type: 'turn/start', seq: 295, time: 296, data: { turn: 2 } };
+  events[296] = { ...message('user/message', 296, 'Latest question'), seq: 296, time: 297 };
+  events[297] = { ...message('assistant/message', 297, 'Latest answer'), seq: 297, time: 298 };
+  events[299] = { type: 'turn/end', seq: 299, time: 300, data: { reason: { kind: 'completed' } } };
+  const offsets: number[] = [];
+  const source = {
+    seq: events.length,
+    header,
+    async readEvents(from: number, to: number) { offsets.push(from); return events.slice(from, to); },
+    eventAt() { assert.fail('new hosts use the ranged read API'); },
+  };
+  const facts = createSessionFacts({
+    cache, live: () => source, persistence: () => undefined,
+    read: async () => { assert.fail('ranged live reads must not prepare a history'); },
+  });
+  try {
+    const result = await facts.read('one');
+    assert.equal(result.title?.title, 'Latest title');
+    assert.deepEqual(result.latest, {
+      me: { text: 'Latest question', at: 297 },
+      agent: { text: 'Latest answer', at: 298 },
+    });
+    assert.deepEqual(result.lastTurn, { last: 'answer', at: 300, ending: 'Latest answer' });
+    assert.equal(offsets[0], 172, 'only the newest page is read once it contains every required fact');
+  } finally { await facts.close(); await cache.close(); }
+});
+
 test('exact session facts survive restart, share one cold read, and invalidate on either revision or lifecycle changes', async (t) => {
   const folder = await mkdtemp(join(tmpdir(), 'dudu-session-facts-'));
   const file = join(folder, 'search.sqlite');
@@ -110,6 +174,29 @@ test('a live Session supersedes disk facts, advances with its cursor, and a canc
     pending.resolve({ header, source: 'live', events: [...savedEvents, message('assistant/message', 6, 'New answer')] });
     assert.equal((await other).latest.agent.text, 'New answer');
     assert.equal(reads, 3);
+  } finally { await facts.close(); await cache.close(); }
+});
+
+test('the live facts cache does not keep an unloaded Session or its event history alive', async () => {
+  const cache = createCachedContentIndex();
+  let source: any = undefined;
+  const facts = createSessionFacts({
+    cache, live: () => source, persistence: () => undefined,
+    read: async () => ({ events: source.events }),
+  });
+  try {
+    source = {
+      seq: 100,
+      events: Array.from({ length: 100 }, (_, index) => ({ type: 'tool/result', data: { content: 'synthetic '.repeat(1000), index } })),
+    };
+    const unloaded = new WeakRef(source);
+    await facts.read('one');
+    source = undefined;
+    for (let round = 0; round < 3 && unloaded.deref(); round++) {
+      await new Promise(setImmediate);
+      global.gc?.();
+    }
+    if (typeof global.gc === 'function') assert.equal(unloaded.deref(), undefined);
   } finally { await facts.close(); await cache.close(); }
 });
 

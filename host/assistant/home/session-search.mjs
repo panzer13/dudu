@@ -1,12 +1,12 @@
 import { setImmediate as yieldToHost } from 'node:timers/promises';
 import { createCachedContentIndex } from '../../providers/native/cached-content-index.mjs';
-import { readSessionHistory } from '../../dsh-session-history.mjs';
+import { readSessionHistory, scanSessionHistory } from '../../dsh-session-history.mjs';
 
 const textOf = (content) => typeof content === 'string' ? content
   : (Array.isArray(content) ? content : []).filter((block) => block?.type === 'text' && typeof block.text === 'string').map((block) => block.text).join('\n');
 
 /** Read-only fallback for DSH deployments whose own session-query index is disabled. No model, activation, or session writes. */
-export function createDshContentSearch({ controller, query, watch, file, log = console, diagnostics }) {
+export function createDshContentSearch({ controller, query, persistence, live, watch, file, log = console, diagnostics }) {
   const index = createCachedContentIndex({ file });
   const dirty = new Set();
   // Failed reads stay stopped. Only an explicit refresh clears them; ordinary list polling never retries them.
@@ -28,6 +28,9 @@ export function createDshContentSearch({ controller, query, watch, file, log = c
   const current = (row) => !dirty.has(row.id) && index.stamp(row.id) === stamp(row) && index.messageStamp(row.id) === stamp(row);
   // Its words are in the index, though not the newest ones (it is waiting for its next read): it can be searched.
   const searchable = (row) => index.has(row.id);
+  const watchEvents = () => {
+    unwatch ??= watch?.((id) => { dirty.add(id); });
+  };
   const settle = (rows) => {
     const missing = rows.filter((row) => !current(row) && !searchable(row)).length;
     progress = { running: false, done: rows.length - missing, total: rows.length, unsearchable: missing, failed: missing > 0 };
@@ -41,15 +44,24 @@ export function createDshContentSearch({ controller, query, watch, file, log = c
     if (loading.has(id)) return loading.get(id);
     const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(10_000)]);
     const task = (async () => {
-      const { events, meta } = await readSessionHistory({ controller: controller(), query: query?.() }, id, signal);
-      if (meta?.origin === 'subagent' || meta?.parentSession) throw Object.assign(new Error('Invalid session'), { code: 'invalid_session' });
       const messages = [];
-      for (const event of events) {
-        const role = event.type === 'user/message' ? 'user' : event.type === 'assistant/message' ? 'assistant' : null;
-        const text = role ? textOf(event.data?.message?.content ?? event.data?.content) : '';
-        if (text.trim()) messages.push({ role, ...(Number.isFinite(event.time) ? { at: event.time } : {}), text });
+      const consume = (events) => {
+        for (const event of events) {
+          const role = event.type === 'user/message' ? 'user' : event.type === 'assistant/message' ? 'assistant' : null;
+          const text = role ? textOf(event.data?.message?.content ?? event.data?.content) : '';
+          if (text.trim()) messages.push({ role, ...(Number.isFinite(event.time) ? { at: event.time } : {}), text });
+        }
+      };
+      const scanned = await scanSessionHistory({ id, persistence, live, signal, visit: consume });
+      let meta;
+      let events;
+      if (scanned) meta = scanned.header;
+      else {
+        ({ events, meta } = await readSessionHistory({ controller: controller(), query: query?.() }, id, signal));
+        consume(events);
       }
-      await remember(id, version ?? `${events.at(-1)?.time ?? 0}:`, messages);
+      if (meta?.origin === 'subagent' || meta?.parentSession) throw Object.assign(new Error('Invalid session'), { code: 'invalid_session' });
+      await remember(id, version ?? `${meta?.updatedAt ?? 0}:${scanned?.count ?? events.at(-1)?.seq ?? 0}`, messages);
     })().finally(() => { loading.delete(id); });
     loading.set(id, task);
     return task;
@@ -62,11 +74,12 @@ export function createDshContentSearch({ controller, query, watch, file, log = c
     saveMetadata: index.saveMetadata,
     messageStamp: index.messageStamp,
     page: index.page,
+    watch: watchEvents,
     load,
     update(rows, { refresh = false } = {}) {
       if (lifetime.signal.aborted) return;
       if (refresh) { unreadable.clear(); reads.clear(); }
-      unwatch ??= watch?.((id) => { dirty.add(id); });
+      watchEvents();
       const present = new Set(rows.map((row) => row.id));
       for (const key of index.keys()) if (!present.has(key)) { index.delete(key); dirty.delete(key); }
       for (const key of unreadable.keys()) if (!present.has(key)) unreadable.delete(key);

@@ -44,6 +44,7 @@ export function SessionsDialog({ open, onOpenChange }) {
         <DialogClose asChild><Button variant="ghost" size="icon-sm" className="size-7 rounded-md text-muted-foreground" aria-label={T.pet.close}><X /></Button></DialogClose>
       </div>
       <Sessions {...data}
+        onTakeOverSuccess={() => onOpenChange(false)}
         openIssue={(...args) => { onOpenChange(false); data.openIssue(...args); }}
         openSession={async (session) => { await data.openSession(session); onOpenChange(false); }} />
     </DialogContent>

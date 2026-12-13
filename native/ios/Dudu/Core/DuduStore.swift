@@ -219,8 +219,16 @@ final class DuduStore: ObservableObject {
     }
     private var submittedDrafts: [(id: UUID, target: DraftTarget, recovery: MessageDraftRecovery, requestID: String?)] = []
     var connectionRevision: Int { generation }
+    private var hasActiveWatch: Bool {
+        status == .connected && currentWatchID != nil && !isLoadingSession
+    }
     var canReadConversation: Bool {
-        status == .connected && currentWatchID != nil && !isLoadingSession && !isAwaitingPreview
+        hasActiveWatch && !isAwaitingPreview
+    }
+    // The board's last text can itself be on an older page after a long run of tools.
+    var earlierHistoryBoundary: Double? {
+        guard hasActiveWatch, transcript?.hasMore == true, let before = transcript?.beforeSeq, before > 0 else { return nil }
+        return before
     }
 
     private let repository: any DuduComputerStorage
@@ -777,7 +785,10 @@ final class DuduStore: ObservableObject {
         }
     }
 
-    func selectSession(_ session: SessionSummary, position: BoardMessagePosition? = nil, onPrepared: () -> Void = {}) async {
+    func selectSession(
+        _ session: SessionSummary, position: BoardMessagePosition? = nil,
+        openTrace: BoardOpenTrace? = nil, onPrepared: () -> Void = {}
+    ) async {
         guard let computerID = activeComputer?.id else {
             error = DuduFailure.disconnected.localizedDescription
             return
@@ -796,11 +807,12 @@ final class DuduStore: ObservableObject {
                 current.isAssistant = true
                 selectedSession = current
             }
-            await showBoardMessages(position)
+            openTrace?.record("cache", state: "retained")
+            await showBoardMessages(position, openTrace: openTrace)
             guard selectedSession?.id == session.id, activeComputer?.id == computerID else { return }
             onPrepared()
             if needsHistory, status == .connected, !isLoadingSession {
-                await refreshSessionWatch(sessionID: session.id, generation: generation, selection: sessionSelectionGeneration)
+                await refreshSessionWatch(sessionID: session.id, generation: generation, selection: sessionSelectionGeneration, openTrace: openTrace)
             }
             return
         }
@@ -865,15 +877,18 @@ final class DuduStore: ObservableObject {
         let openingSnapshotVersion = snapshotVersion
         if previousSession?.id != session.id,
            var cached = recentConversationDetails.first(where: { $0.session.id == session.id }) {
+            openTrace?.record("cache", state: "hit")
             cached.session = session
-            await apply(cached)
+            await apply(cached, openTrace: openTrace)
             guard activeComputer?.id == computerID, currentSelection == sessionSelectionGeneration else { return }
+        } else {
+            openTrace?.record("cache", state: previousSession?.id == session.id ? "retained" : "miss")
         }
-        await showBoardMessages(position)
+        await showBoardMessages(position, openTrace: openTrace)
         guard activeComputer?.id == computerID, currentSelection == sessionSelectionGeneration else { return }
-        // Navigation may now lay out the cached history, without waiting for the remote watch.
-        onPrepared()
         scheduleConversationSave()
+        // Cached history is ready to read. Start the page transition now and let the fresh watch update it in place.
+        onPrepared()
         guard currentGeneration == generation, status == .connected else {
             if currentWatchID == watchID { currentWatchID = nil }
             DuduLog.record(
@@ -881,25 +896,29 @@ final class DuduStore: ObservableObject {
                 elapsedMs: (ProcessInfo.processInfo.systemUptime - startedAt) * 1_000,
                 state: status.rawValue
             )
+            // Use any cached history when no remote watch can refresh it.
+            openTrace?.record("local", state: status.rawValue)
             return
         }
         do {
             // session.watch replaces the prior watch without waiting for its stream to close.
-            let result = try await request("session.watch", watchParameters(session, watchID: watchID))
+            let result = try await requestWatch(session, watchID: watchID, openTrace: openTrace)
             guard currentGeneration == generation,
                   currentSelection == sessionSelectionGeneration,
                   currentWatchID == watchID else { return }
-            let detail = try await json.decode(SessionDetail.self, from: result)
+            let detail = try await decodeWatch(result, openTrace: openTrace)
             guard currentGeneration == generation,
                   currentSelection == sessionSelectionGeneration,
                   currentWatchID == watchID else { return }
             guard detail.session.id == session.id else { throw DuduFailure.protocolError }
             if snapshotVersion == openingSnapshotVersion {
-                await apply(detail, watched: true)
+                await apply(detail, watched: true, openTrace: openTrace)
+            } else {
+                openTrace?.record("watch_skipped", state: "newer_snapshot")
             }
             error = nil
             DuduLog.record(
-                "session.select.ready",
+                "session.select.ready", requestId: openTrace?.id.uuidString,
                 elapsedMs: (ProcessInfo.processInfo.systemUptime - startedAt) * 1_000,
                 counts: ["messageCount": transcript == nil ? messages.count : transcriptRows.count]
             )
@@ -911,7 +930,7 @@ final class DuduStore: ObservableObject {
             if case .remote("NOT_FOUND") = safeFailure(for: error) { unavailableSessionID = session.id }
             self.error = safeMessage(for: error)
             DuduLog.record(
-                "session.select.fail", level: "warn",
+                "session.select.fail", level: "warn", requestId: openTrace?.id.uuidString,
                 elapsedMs: (ProcessInfo.processInfo.systemUptime - startedAt) * 1_000,
                 code: safeFailure(for: error).logCode
             )
@@ -920,6 +939,7 @@ final class DuduStore: ObservableObject {
                 await handleDisconnect(generation: currentGeneration, failure: failure)
             }
         }
+        guard activeComputer?.id == computerID, currentSelection == sessionSelectionGeneration else { return }
     }
 
     func projectDirectory(path: String) async throws -> ProjectDirectory {
@@ -1537,8 +1557,10 @@ final class DuduStore: ObservableObject {
 
     private var conversationCursor: String?
 
-    private func showBoardMessages(_ position: BoardMessagePosition?) async {
+    private func showBoardMessages(_ position: BoardMessagePosition?, openTrace: BoardOpenTrace?) async {
         guard let position, !position.entries.isEmpty, selectedSession?.id == position.sessionID else { return }
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        defer { openTrace?.measure("preview", since: startedAt) }
         let selection = sessionSelectionGeneration
         let connection = generation
         while selectedSession?.id == position.sessionID {
@@ -1575,23 +1597,42 @@ final class DuduStore: ObservableObject {
         return parameters
     }
 
-    private func refreshSessionWatch(sessionID: String, generation currentGeneration: Int, selection currentSelection: Int) async {
+    private func requestWatch(_ session: SessionSummary, watchID: String, openTrace: BoardOpenTrace?) async throws -> JSONValue {
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        defer { openTrace?.measure("watch", since: startedAt) }
+        return try await request("session.watch", watchParameters(session, watchID: watchID))
+    }
+
+    private func decodeWatch(_ result: JSONValue, openTrace: BoardOpenTrace?) async throws -> SessionDetail {
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        defer { openTrace?.measure("decode", since: startedAt) }
+        return try await json.decode(SessionDetail.self, from: result)
+    }
+
+    private func refreshSessionWatch(
+        sessionID: String, generation currentGeneration: Int, selection currentSelection: Int,
+        openTrace: BoardOpenTrace? = nil
+    ) async {
         let watchID = UUID().uuidString
         currentWatchID = watchID
         conversationCursor = nil
         let openingSnapshotVersion = snapshotVersion
         do {
             guard let session = selectedSession, session.id == sessionID else { return }
-            let result = try await request("session.watch", watchParameters(session, watchID: watchID))
-            let detail = try await json.decode(SessionDetail.self, from: result)
+            let result = try await requestWatch(session, watchID: watchID, openTrace: openTrace)
+            let detail = try await decodeWatch(result, openTrace: openTrace)
             guard currentGeneration == generation, currentSelection == sessionSelectionGeneration,
                   currentWatchID == watchID, selectedSession?.id == sessionID else { return }
             guard detail.session.id == sessionID else { throw DuduFailure.protocolError }
-            if snapshotVersion == openingSnapshotVersion { await apply(detail, watched: true) }
+            if snapshotVersion == openingSnapshotVersion {
+                await apply(detail, watched: true, openTrace: openTrace)
+            } else {
+                openTrace?.record("watch_skipped", state: "newer_snapshot")
+            }
         } catch {
             guard currentGeneration == generation, currentSelection == sessionSelectionGeneration,
                   currentWatchID == watchID, selectedSession?.id == sessionID else { return }
-            DuduLog.networkFailure("session.watch.refresh.fail", error: error)
+            DuduLog.networkFailure("session.watch.refresh.fail", error: error, requestId: openTrace?.id.uuidString)
             await handleDisconnect(generation: currentGeneration, failure: safeFailure(for: error))
         }
     }
@@ -1944,8 +1985,7 @@ final class DuduStore: ObservableObject {
     /// `beforeApply` runs once the page is in hand and before it is worked into the conversation: the history view uses it to wait until it is at rest.
     /// `willApply` runs in the same turn as `apply`, with nothing in between: the history view raises its flag there, so that no layout between the wait and the page can lower it.
     func loadEarlierHistory(target: DraftTarget, beforeApply: (() async -> Void)? = nil, willApply: (() -> Void)? = nil) async throws {
-        guard historyLoadTarget != target, let before = transcript?.beforeSeq,
-              transcript?.hasMore == true else { return }
+        guard target == selectedDraftTarget, historyLoadTarget != target, let before = earlierHistoryBoundary else { return }
         let identifier = UUID()
         historyLoadID = identifier
         historyLoadTarget = target
@@ -1985,6 +2025,11 @@ final class DuduStore: ObservableObject {
             guard revision == transcriptRevision else { continue }
             willApply?()
             apply(projection)
+            if requiredPreview?.isCovered(by: transcript) == true { requiredPreview = nil }
+            DuduLog.record("chat.history.page", counts: [
+                "itemCount": page.transcript.entries.count, "rowCount": transcriptRows.count,
+                "hasMore": transcript?.hasMore == true ? 1 : 0, "awaitingPreview": isAwaitingPreview ? 1 : 0
+            ])
             break
         }
         scheduleConversationSave()
@@ -2693,7 +2738,7 @@ final class DuduStore: ObservableObject {
         if !computers.isEmpty { failedPairing = nil }
     }
 
-    private func apply(_ detail: SessionDetail, watched: Bool = false) async {
+    private func apply(_ detail: SessionDetail, watched: Bool = false, openTrace: BoardOpenTrace? = nil) async {
         let preparationStartedAt = ProcessInfo.processInfo.systemUptime
         detailApplicationRevision &+= 1
         let application = detailApplicationRevision
@@ -2771,13 +2816,20 @@ final class DuduStore: ObservableObject {
         }
         scheduleConversationSave()
         let completedAt = ProcessInfo.processInfo.systemUptime
-        if completedAt - lastConversationMetricsAt >= 10 {
+        // Bound live-update sampling separately from the two snapshots of a board press.
+        if openTrace != nil || completedAt - lastConversationMetricsAt >= 10 {
             lastConversationMetricsAt = completedAt
+            let source = watched ? "watch" : "cache"
             DuduLog.record(
-                "chat.snapshot.prepare", elapsedMs: (commitStartedAt - preparationStartedAt) * 1_000,
-                counts: ["messageCount": transcriptRows.count + messages.count]
+                "chat.snapshot.prepare", requestId: openTrace?.id.uuidString,
+                elapsedMs: (commitStartedAt - preparationStartedAt) * 1_000,
+                counts: ["messageCount": transcriptRows.count + messages.count,
+                         "hasMore": transcript?.hasMore == true ? 1 : 0, "awaitingPreview": isAwaitingPreview ? 1 : 0], state: source
             )
-            DuduLog.record("chat.snapshot.apply", elapsedMs: (completedAt - commitStartedAt) * 1_000)
+            DuduLog.record(
+                "chat.snapshot.apply", requestId: openTrace?.id.uuidString,
+                elapsedMs: (completedAt - commitStartedAt) * 1_000, state: source
+            )
         }
         if watched {
             if requiredPreview?.entries.isEmpty != false || requiredPreview?.isCovered(by: transcript) == true {

@@ -1304,7 +1304,7 @@ window.__ModuleLoader__.load({
             const retain = async () => {
               signal?.throwIfAborted();
               onStage?.('history');
-              const reference = ctx.sessions.retain(sessionId, { source: 'duduIssuePreview' });
+              const reference = ui.retainIssuePreview(ctx.sessions, sessionId);
               try {
                 await withAbort(reference.ready, signal);
                 historyCache?.remember(issue, { sessionId });
