@@ -140,11 +140,12 @@ async function runRoute(action, body) {
 
 export const name = 'dudu';
 // Every service named here is waited for, `false` or not (docs/dsh-session-control.md, 试错记录 7): a DSH that lacks one does not start the plugin. These are services every
-// DSH from 0.2.0 has; what only some DSHs have is read with `ctx.get` or `ctx.inject` and is not named here.
+// DSH from 0.2.0 has; what only some DSHs have is read with `ctx.get` or `ctx.inject` and is not named here (`modelController` is DSH 0.3's: naming it kept
+// 0.5.1 and 0.5.3 from starting on DSH 0.2.x, `tests/dsh-compatibility.test.ts` pins this list).
 export const inject = {
   connection: true, typertGateway: true, clientModules: true, webServer: true, llm: true, agents: true, sessions: true,
   sessionProjections: false, sessionPersistence: false, workspaceRegistry: false,
-  sessionController: false, sessionQuery: false, permissionPresets: false, userQuestions: false, agentDefaultModel: false, modelController: false,
+  sessionController: false, sessionQuery: false, permissionPresets: false, userQuestions: false, agentDefaultModel: false,
   tools: false, agentPresets: false, loader: false,
   // DSH's own commands: the conversation's Compact is its /compact.
   commands: false, jobs: false,

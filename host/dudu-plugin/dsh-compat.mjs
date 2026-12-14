@@ -8,7 +8,9 @@ export function dshRootContext(context) {
 export async function dshModelCatalog(context) {
   let modern;
   let legacy;
-  try { modern = context?.modelController; } catch {}
+  // DSH 0.3's service, absent on 0.2.x: read it without naming it in the plugin's `inject` (a named service is waited for, and a DSH that lacks it never starts the plugin).
+  try { modern = typeof context?.get === 'function' ? context.get('modelController') : undefined; } catch {}
+  if (modern === undefined) { try { modern = context?.modelController; } catch {} }
   try { legacy = context?.sessionController; } catch {}
   if (typeof modern?.catalog === 'function') return modern.catalog();
   if (typeof legacy?.modelCatalog === 'function') return legacy.modelCatalog();
