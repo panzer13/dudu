@@ -818,7 +818,7 @@ export function createOarProvider({ id, name, runtime, runtimeFor, installation:
           // Only the harnesses whose OAR session reads background tasks (Claude, Codex) are asked for them.
           // Claude also needs its per-task stop declaration when only subagents are observed, without a job registry.
           if ((onTasks || observeSubagents) && backgroundTasks) sessionOptions.backgroundTasks = true;
-          if (id === 'codex' && observedSubagents?.length) sessionOptions.observedSubagents = observedSubagents;
+          if ((id === 'codex' || id === 'antigravity') && observedSubagents?.length) sessionOptions.observedSubagents = observedSubagents;
           return startOarRun({
             runtime: active, installation, sessionOptions, prompt, images, history, normalizer: normalizer({ name, login }),
             name, signal, queuesSteer, steering, onRecord, observeSubagents, observedSubagents, onInput, onTasks, previous,
