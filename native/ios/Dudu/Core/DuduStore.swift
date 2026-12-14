@@ -1265,6 +1265,8 @@ final class DuduStore: ObservableObject {
             observedSendingSubmissionIDs.remove(submission.requestId)
         }
         do {
+            // The watch may confirm the message before session.send returns.
+            if !attachments.isEmpty { await conversationImages.storeSubmission(submission, target: target) }
             var attachmentItems = try await json.encode(attachments).arrayValue ?? []
             attachmentItems += files.map { .object(["receiptId": .string($0.receiptId), "name": .string($0.name)]) }
             let attachmentValue = JSONValue.array(attachmentItems)
@@ -1451,6 +1453,26 @@ final class DuduStore: ObservableObject {
         }
     }
 
+    // The queue and history assign different attachment IDs. Only the request ID
+    // and the order among images survive both transitions (text and files also have block indices).
+    private func submittedImageID(for attachmentID: String) -> String? {
+        func match(_ requestId: String?, _ attachments: [TranscriptAttachment]?) -> String? {
+            guard let requestId, let attachments,
+                  let index = attachments.lazy.filter({ $0.kind == "image" }).enumerated()
+                    .first(where: { $0.element.id == attachmentID })?.offset else { return nil }
+            return AcceptedSubmission.imageID(requestId: requestId, index: index)
+        }
+        for message in queuedMessages + (transcript?.pendingInputs ?? []) {
+            if let id = match(message.requestId, message.attachments) { return id }
+        }
+        if let transcript {
+            for entry in transcript.entries.reversed() where entry.type == "user" && entry.attachments != nil {
+                if let id = match(entry.requestId, entry.attachments) { return id }
+            }
+        }
+        return nil
+    }
+
     func conversationImage(
         _ attachment: TranscriptAttachment, target: DraftTarget, fullSize: Bool
     ) async -> PreparedPhotoImage? {
@@ -1469,7 +1491,12 @@ final class DuduStore: ObservableObject {
         let isMarkdown = attachment.kind == "markdown"
         let currentGeneration = generation
         do {
-            if let cached = try await conversationImages.load(key, fullSize: fullSize) {
+            var cached = try await conversationImages.load(key, fullSize: fullSize)
+            if cached == nil, attachment.kind == "image", let id = submittedImageID(for: attachmentID) {
+                let local = ConversationImageKey(target: target, attachmentID: id)
+                cached = try? await conversationImages.load(local, fullSize: fullSize)
+            }
+            if let cached {
                 guard !Task.isCancelled, currentGeneration == generation,
                       target.computerID == activeComputer?.id, target.sessionID == selectedSession?.id else { return nil }
                 return cached

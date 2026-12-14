@@ -756,6 +756,31 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
         return result
     }
 
+    internal suspend fun sentPhoto(photo: SentPhoto): JSONObject? {
+        val computer = computerId
+        val key = photo.key(computer)
+        attachmentCache[key]?.let { return it }
+        val data = vault.read(key)
+        if (computer != computerId) throw CancellationException("Computer switched")
+        if (data == null) return null
+        val payload = json("dataBase64" to data)
+        rememberAttachment(key, payload)
+        return payload
+    }
+
+    private suspend fun cacheSentPhotos(session: String, outgoing: Outgoing) {
+        val computer = computerId
+        val photos = outgoing.photos(session)
+        if (photos.isEmpty()) return
+        // The watch can replace the outbox row before the HTTP receipt arrives.
+        for ((photo, data) in photos) rememberAttachment(photo.key(computer), json("dataBase64" to data))
+        viewModelScope.launch {
+            try { vault.savePhotos(computer, photos) }
+            catch (error: CancellationException) { throw error }
+            catch (error: Exception) { DuduLog.failure("conversation.image.cache.fail", error) }
+        }
+    }
+
     private suspend fun rememberAttachment(key: String, result: JSONObject) {
         // Pictures are small, but a delivered file read for its preview can be tens of MB: the cache holds at most 40 answers and 48 MB of data, and none over 8 MB.
         val bytes = result.optString("dataBase64", result.optString("data")).length.toLong()
@@ -1062,6 +1087,7 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
             // Its videos go with it, as on the iPhone (`VideoPreviewStorage.remove(for:)`), and so does its board's filter.
             try { app.dudu.android.media.VideoPreviewStorage.remove(getApplication(), id) }
             catch (e: java.io.IOException) { DuduLog.failure("video.cache.remove.fail", e) }
+            vault.removePhotos(id)
             vault.delete(filtersName(id))
             vault.delete(displayName(id))
             vault.delete(searchName(id))
@@ -1852,6 +1878,7 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
                 // The input and its stable identity are durable before any network mutation.
                 writeOutbox(outgoingKey, updated)
                 if (ownsDraft) writeDraft(name, outgoing.text, outgoing.attachments, next)
+                if (!forwarded && currentGeneration == generation) cacheSentPhotos(session.id, outgoing)
                 val receipt = if (forwarded) {
                     val params = json("sessionId" to session.id, "id" to mention!!.id, "text" to mention.body,
                         "attachments" to JSONArray(outgoing.attachments.filter { it.has("dataBase64") }),
