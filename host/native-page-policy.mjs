@@ -416,10 +416,15 @@ export function pageStreamItem(page, endpoint, item) {
       };
     }
     if (item?.type === 'projection' && !page.sessionIds.has(item.sessionId)) return undefined;
-    if (page.kind === 'team' && item?.type === 'projection'
-      && ['agentTeam', 'subagentCatalog'].includes(item.key)) {
-      acceptPageResult(page, 'session/projections', { ok: true, value: { values: { [item.key]: item.value } } },
-        { request: { sessionId: item.sessionId } });
+    if (page.kind === 'team' && item?.type === 'projection') {
+      // DSH 0.2.2 and newer: `changes: [{ key, val }]`; 0.2.1: one `key` and `value` per frame.
+      const changes = Array.isArray(item.changes) ? item.changes.filter((change) => change && typeof change === 'object').map((change) => [change.key, change.val])
+        : [[item.key, item.value]];
+      for (const [key, value] of changes) {
+        if (!['agentTeam', 'subagentCatalog'].includes(key)) continue;
+        acceptPageResult(page, 'session/projections', { ok: true, value: { values: { [key]: value } } },
+          { request: { sessionId: item.sessionId } });
+      }
     }
   }
   return item;

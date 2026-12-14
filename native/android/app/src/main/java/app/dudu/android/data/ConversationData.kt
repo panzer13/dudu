@@ -43,12 +43,14 @@ data class Outgoing(
      * history that moves into the panel when the computer's answer arrives (owner, 2026-11-21: "排队消息会先出现在屏幕上，然后再回到排队消息，有个闪动的过程").
      */
     val queued: Boolean = false,
+    /** An @ message in 嘟嘟's conversation: it goes to that issue's agent (`assistant.forward`), and it is still one when it is sent again after the app ended. */
+    val forward: Boolean = false,
 ) {
     internal fun photos(session: String) = attachments.mapNotNull { it.nullableString("dataBase64") }
         .mapIndexed { index, data -> SentPhoto(session, requestId, index) to data }
 
     fun json() = json("requestId" to requestId, "text" to text,
-        "attachments" to JSONArray(attachments), "accepted" to accepted, "failed" to failed, "queued" to queued)
+        "attachments" to JSONArray(attachments), "accepted" to accepted, "failed" to failed, "queued" to queued, "forward" to forward)
     fun message() = Message(requestId, "user", text, false, requestId,
         attachments = attachments.mapIndexed { index, file ->
             // A staged video is a video on its way, named by its receipt: the phone kept it under that id (the iPhone's `AcceptedSubmission.attachments`).
@@ -62,7 +64,7 @@ data class Outgoing(
     fun queuedMessage() = message().copy(id = "submission:$requestId", raw = json("editable" to false, "optimistic" to true))
     companion object {
         fun parse(o: JSONObject) = Outgoing(o.getString("requestId"), o.optString("text"),
-            o.rows("attachments"), o.optBoolean("accepted"), o.optBoolean("failed"), o.optBoolean("queued"))
+            o.rows("attachments"), o.optBoolean("accepted"), o.optBoolean("failed"), o.optBoolean("queued"), o.optBoolean("forward"))
     }
 }
 

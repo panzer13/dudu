@@ -20,16 +20,12 @@ struct TaskPanel: View {
     }
 
     var body: some View {
-        Color.clear
-            .frame(height: 44)
-            .overlay(alignment: .bottom) {
-                panel
-                    .fixedSize(horizontal: false, vertical: true)
-                    .background { DuduPanelBackdrop() }
-            }
-            .onChange(of: overlayHeight, initial: true) { _, height in
-                onOverlayHeightChange(height)
-            }
+        // The panel takes its real height in the bar. It used to be drawn upwards from a 44 pt slot, outside the bar's own frame, where the
+        // bar (iOS 26 `safeAreaBar`) gets no touch: once open, its header could not be tapped and the list never folded again (owner, 2026-12-14).
+        // Below iOS 26 the bar's one progressive blur starts at this card's top (ChatView.bottomChrome); no backing of its own on top of it.
+        panel
+            // What the open list adds to the bar: the history's inset leaves it out, so opening does not move the history (native/ios/AGENTS.md).
+            .onChange(of: overlayHeight, initial: true) { _, height in onOverlayHeightChange(height) }
             .onDisappear { onOverlayHeightChange(0) }
     }
 
@@ -53,7 +49,8 @@ struct TaskPanel: View {
                         .foregroundStyle(DuduStyle.chatTertiary)
                         .lineLimit(1)
                     Spacer(minLength: 8)
-                    DuduIcon(.options, size: 20)
+                    // DSH's own panel: a chevron down while open, up while folded (owner, 2026-12-14).
+                    DuduIcon(isExpanded ? .down : .up, size: 18)
                         .foregroundStyle(DuduStyle.chatTertiary)
                 }
                 .padding(.horizontal, 14)
@@ -81,12 +78,8 @@ struct TaskPanel: View {
                 .accessibilityIdentifier("tasks.list")
             }
         }
-        .background(DuduStyle.chatPanel, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(DuduStyle.chatBorder, lineWidth: 0.5)
-                .allowsHitTesting(false)
-        }
+        // The system's own glass, as the to-do cards and the composer (owner, 2026-12-14).
+        .duduGlass(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("tasks.panel")
     }

@@ -1,3 +1,4 @@
+import { modelBadge } from './model-badge.mjs';
 import { nativeLabels, nativeLocale, nativeText } from './native-locale.mjs';
 // 嘟嘟's own settings for the phone, drawn by the app itself (owner, 2026-11-07: "嘟嘟自己的设置不用 webview 用原生实现"). The plugin describes a page, the app draws it with its own controls, and what the
 // person changes goes back here: the actions are the desktop interface's (`assistant/settings`, `issues/status-update`, `collectors/add`…), the same list the web pages were allowed
@@ -148,7 +149,7 @@ const FIELDS = {
   'assistant/settings': { settings: { deepSleep: true } },
   'assistant/conversation-settings': {
     model: { provider: true, model: true, reasoningEffort: true }, settings: { permission: true }, permissions: { value: true, name: true },
-    groups: { id: true, name: true, models: { id: true, name: true, reasoning: { efforts: { id: true, name: true }, defaultEffort: true } } },
+    groups: { id: true, name: true, models: { id: true, name: true, badge: true, reasoning: { efforts: { id: true, name: true }, defaultEffort: true } } },
   },
   'issues/statuses': { counts: true, statuses: { id: true, name: true, description: true, color: true, category: true, type: true, isDefault: true, archived: true, iconProgress: true } },
   // `how`, `trying`, `from`, `fresh`, `state.url` and `attempts` (2026-11-23) are for the connectors page of the apps after 0.1.1; an older app reads none of them.
@@ -245,7 +246,7 @@ export function createNativeSettings({ call }) {
       })] },
       { header: nativeText('嘟嘟 · 默认'), rows: [
         { id: 'model', kind: 'choice', title: nativeText('模型'), selected: current ? JSON.stringify([current.provider, current.id]) : '', act: { name: 'conversation', args: { field: 'model' } },
-          options: models.map((model) => ({ id: JSON.stringify([model.provider, model.id]), title: model.name, ...((conversation.groups ?? []).length > 1 ? { subtitle: model.group } : {}) })) },
+          options: models.map((model) => ({ id: JSON.stringify([model.provider, model.id]), title: model.name, ...((conversation.groups ?? []).length > 1 ? { subtitle: model.group } : {}), ...modelBadge(model.badge) })) },
         ...(efforts.length ? [{ id: 'effort', kind: 'choice', title: nativeText('推理等级'), selected: conversation.model?.reasoningEffort ?? current.reasoning.defaultEffort ?? '', act: { name: 'conversation', args: { field: 'effort' } },
           options: [...(!current.reasoning.defaultEffort ? [{ id: '', title: nativeText('默认') }] : []), ...efforts.map((item) => ({ id: item.id, title: item.name }))] }] : []),
         { id: 'permission', kind: 'choice', title: nativeText('访问模式'), selected: conversation.settings?.permission ?? '', act: { name: 'conversation', args: { field: 'permission' } },
@@ -706,7 +707,12 @@ export function createNativeSettings({ call }) {
   async function dataOf(sectionName, target) {
     const entries = await Promise.all(READS[sectionName](target).map(async ([action, body = {}, optional = false]) => {
       const answer = optional ? await ask(action, body).catch(() => ({})) : await ask(action, body);
-      return [action, shape(answer, FIELDS[action])];
+      const values = shape(answer, FIELDS[action]);
+      // A model's badge goes to the app in the one shape of every form (the text, its Chinese entry, a tone), not as DSH's translation table.
+      if (action === 'assistant/conversation-settings' && Array.isArray(values.groups)) {
+        values.groups = values.groups.map((group) => ({ ...group, models: (group.models ?? []).map(({ badge, ...model }) => ({ ...model, ...modelBadge(badge) })) }));
+      }
+      return [action, values];
     }));
     return Object.fromEntries(entries);
   }

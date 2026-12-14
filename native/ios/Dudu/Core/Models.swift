@@ -177,6 +177,8 @@ struct Choice: Codable, Identifiable, Sendable, Equatable {
     /// The configured model source, distinct from its agent family. Optional for older catalogs and caches.
     var sourceID: String? = nil
     var sourceName: String? = nil
+    /// The catalog's short label beside the model's name. Optional for older computers and caches.
+    var badge: IssueModelBadge? = nil
 
     var modelSourceID: String { sourceID ?? id.components(separatedBy: ":").first ?? id }
     var modelSourceName: String { sourceName ?? modelSourceID }
@@ -275,6 +277,8 @@ struct SessionDetail: Codable, Sendable, Equatable {
     /// Structured chat entries; present when the desktop plugin supports the transcript format.
     var transcript: Transcript?
     var goal: SessionGoal?
+    /// Another agent is chosen and no message has carried it yet (`conversation.handoff.pending`): 待交接 at the end of the conversation.
+    var handoffPending: TranscriptHandoff? = nil
     /// DSH's task list for this conversation; nil when it has none.
     var todos: [TodoItem]?
     var queuedMessages: [QueuedMessage]
@@ -291,7 +295,7 @@ struct SessionDetail: Codable, Sendable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case session, messages, modelId, permissionId, context, trace, team, approvals
         case transcript, goal, todos, queuedMessages, questions, planMode, reasoningEffort, agentPreset
-        case canceledRequestIds, readPosition, codexSpeed, conversationCursor
+        case canceledRequestIds, readPosition, codexSpeed, conversationCursor, handoffPending
     }
 
     init(
@@ -305,6 +309,7 @@ struct SessionDetail: Codable, Sendable, Equatable {
         approvals: [Approval] = [],
         transcript: Transcript? = nil,
         goal: SessionGoal? = nil,
+        handoffPending: TranscriptHandoff? = nil,
         todos: [TodoItem]? = nil,
         queuedMessages: [QueuedMessage] = [],
         questions: [ConversationQuestions] = [],
@@ -325,6 +330,7 @@ struct SessionDetail: Codable, Sendable, Equatable {
         self.approvals = approvals
         self.transcript = transcript
         self.goal = goal
+        self.handoffPending = handoffPending
         self.todos = todos
         self.queuedMessages = queuedMessages
         self.questions = questions
@@ -348,6 +354,7 @@ struct SessionDetail: Codable, Sendable, Equatable {
         approvals = try container.decodeIfPresent([Approval].self, forKey: .approvals) ?? []
         transcript = try container.decodeIfPresent(Transcript.self, forKey: .transcript)
         goal = try container.decodeIfPresent(SessionGoal.self, forKey: .goal)
+        handoffPending = try? container.decodeIfPresent(TranscriptHandoff.self, forKey: .handoffPending)
         todos = try container.decodeIfPresent([TodoItem].self, forKey: .todos)
         queuedMessages = try container.decodeIfPresent([QueuedMessage].self, forKey: .queuedMessages) ?? []
         questions = try container.decodeIfPresent([ConversationQuestions].self, forKey: .questions) ?? []

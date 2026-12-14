@@ -53,6 +53,7 @@ object AppDeclaration {
      * `board.latest`: its chat rows are drawn as the plugin sends them, so it may be sent the owner's own last message as a row's preview and time (the newest message of either side).
      * `notifications.events`: it shows a `notification` event as a notification (its background connection, `DuduConnectionService`), where the iPhone is pushed by Apple.
      * `conversation.handoff`: it draws the agent switch (`handoff` on a `user` entry of the transcript) as one line above the owner's message that carried it.
+     * `conversation.handoff.pending`: it draws 待交接 (`handoffPending` of a watched conversation) after the last message while another agent is chosen and no message has carried it yet.
      * `relay`: it knows the `relay=<hostId>` route of a pairing link and of `ready.relay`, and the text mode of a connection that came through Relay (`ready.textOnly`: no pictures, videos or files).
      * `navigation.version`: it keeps the navigation list with the `version` the plugin gave it and sends that back as `known`, so that a list that did not change is not sent again (`unchanged`).
      * `board.version`: the same for the board (`board.list`): the version of the board it holds goes back as `known`, and a board that did not change is answered `unchanged`.
@@ -61,7 +62,7 @@ object AppDeclaration {
      * `conversation.thinking.lazy`: load the full thinking text when its row is expanded.
      * `connection.id`: scope requests, event polls and disconnects to the exact connection token returned in ready.
      */
-    val capabilities = listOf("settings.rich", "board.push", "board.latest", "notifications.events", "search.filters", "inbox.forward-note", "issues.models", "conversation.video-links", "conversation.video-stream", "conversation.handoff", "conversation.codex-speed", "relay", "relay.images", "navigation.version", "board.version", "sessions.version",
+    val capabilities = listOf("settings.rich", "board.push", "board.latest", "notifications.events", "search.filters", "inbox.forward-note", "issues.models", "conversation.video-links", "conversation.video-stream", "conversation.handoff", "conversation.handoff.pending", "conversation.codex-speed", "relay", "relay.images", "navigation.version", "board.version", "sessions.version",
         "sessions.archived", "sessions.delta", "board.delta", "inbox.version", "lists.push", "board.sync", "board.messages", "board.fields", "conversation.sync", "conversation.tools.compact", "conversation.thinking.lazy", "catalog.version", "config.v1", "connection.id")
     @Volatile var version = ""
     @Volatile var build = ""

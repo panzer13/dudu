@@ -19,13 +19,10 @@ struct QueuedMessagesPanel: View {
     }
 
     var body: some View {
-        Color.clear
-            .frame(height: 44)
-            .overlay(alignment: .bottom) {
-                panel
-                    .fixedSize(horizontal: false, vertical: true)
-                    .background { DuduPanelBackdrop() }
-            }
+        // Its real height in the bar, as the goal and the task card (owner, 2026-12-15); what it adds when open stays out of the history's inset.
+        panel
+            .fixedSize(horizontal: false, vertical: true)
+            .background { DuduPanelBackdrop() }
             .onChange(of: overlayHeight, initial: true) { _, height in onOverlayHeightChange(height) }
             .onDisappear { onOverlayHeightChange(0) }
     }
@@ -66,12 +63,8 @@ struct QueuedMessagesPanel: View {
                 }
             }
         }
-        .background(DuduStyle.chatPanel, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(DuduStyle.chatBorder, lineWidth: 0.5)
-                .allowsHitTesting(false)
-        }
+        // The system's own glass, as the to-do cards and the composer (owner, 2026-12-14).
+        .duduGlass(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("queue.panel")
     }

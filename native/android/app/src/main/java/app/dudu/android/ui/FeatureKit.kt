@@ -282,6 +282,7 @@ internal fun LibraryRowGroup(first: Boolean, last: Boolean, grouped: Boolean, in
 fun Line(title: String, detail: String? = null, icon: Int? = null, danger: Boolean = false,
     enabled: Boolean = true, tag: String = "", leading: @Composable (() -> Unit)? = null,
     trailing: @Composable (() -> Unit)? = null,
+    badge: @Composable (() -> Unit)? = null,
     minHeight: Int = 56,
     onLongClick: (() -> Unit)? = null,
     action: (() -> Unit)? = null) {
@@ -293,8 +294,13 @@ fun Line(title: String, detail: String? = null, icon: Int? = null, danger: Boole
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         if (leading != null) leading() else icon?.let { Glyph(it, size = 21, tint = color) }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(title, color = color, fontSize = 15.sp, lineHeight = 21.sp,
+            if (badge == null) Text(title, color = color, fontSize = 15.sp, lineHeight = 21.sp,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
+            else Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(title, Modifier.weight(1f, fill = false), color = color, fontSize = 15.sp, lineHeight = 21.sp,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                badge()
+            }
             detail?.takeIf(String::isNotBlank)?.let {
                 Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp,
                     lineHeight = 18.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)

@@ -203,6 +203,17 @@ private actor ReviewTransport: DuduTransport {
         "流式输出第 \($0) 段：持续补充回答，检查滚动位置。"
     }.joined(separator: "\n\n")
     private var sentMessages: [String: [ChatMessage]] = [:]
+    /// `-dudu-review-refuse-twice`: the computer refuses the first two opens and the first two sends of `review-second`, then takes them (a busy DSH, 2026-12-14).
+    private var refusedOpens = 0
+    private var refusedSends = 0
+    private static let refusesTwice = ProcessInfo.processInfo.arguments.contains("-dudu-review-refuse-twice")
+    /// `-dudu-review-refuse-opens <n>` / `-dudu-review-refuse-sends <n>`: as `-dudu-review-refuse-twice`, n times (a large n: always). `-dudu-review-open-missing`: the computer says
+    /// `review-second` does not exist. `-dudu-review-watch-fails`: two seconds after `review-second` opens, the computer says on the connection that its watch failed, once.
+    private static let refusedOpenLimit = reviewArgument("-dudu-review-refuse-opens").flatMap(Int.init) ?? (refusesTwice ? 2 : 0)
+    private static let refusedSendLimit = reviewArgument("-dudu-review-refuse-sends").flatMap(Int.init) ?? (refusesTwice ? 2 : 0)
+    private static let openMissing = ProcessInfo.processInfo.arguments.contains("-dudu-review-open-missing")
+    private static let watchFails = ProcessInfo.processInfo.arguments.contains("-dudu-review-watch-fails")
+    private var failedWatch = false
     /// `-dudu-review-quick-cards <file>`: 嘟嘟's own conversation, with the cards the plugin's card module made (the file holds the command entries as its bridge attaches the rows to them:
     /// `.local/designs/quick-chips-2026-11-09/verify/make-phone-cards.mjs`). `-dudu-review-quick-cards-initial N` shows the first N of them from the start; a tap on a button adds
     /// the last one of its kind, as `assistant.card` does on a real computer, and `-dudu-review-slow-card` makes that answer take a while.
@@ -639,6 +650,19 @@ private actor ReviewTransport: DuduTransport {
                 // The conversation takes a long while to arrive: the chat shows its loading state meanwhile.
                 try await Task.sleep(nanoseconds: 30_000_000_000)
             }
+            if Self.openMissing, params["id"]?.stringValue == "review-second" { throw DuduFailure.remote("NOT_FOUND") }
+            if params["id"]?.stringValue == "review-second", refusedOpens < Self.refusedOpenLimit {
+                refusedOpens += 1
+                throw DuduFailure.remote("UPSTREAM_UNAVAILABLE")
+            }
+            if Self.watchFails, !failedWatch, params["id"]?.stringValue == "review-second", let failingWatch = params["watchId"]?.stringValue {
+                failedWatch = true
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    await self?.onEvent?(.object(["type": .string("event"), "topic": .string("session.watch.failed"),
+                        "params": .object(["watchId": .string(failingWatch), "code": .string("UPSTREAM_UNAVAILABLE")])]))
+                }
+            }
             selectedID = params["id"]?.stringValue ?? selectedID
             watchID = params["watchId"]?.stringValue ?? watchID
             wantsTranscript = params["transcript"]?.boolValue == true
@@ -738,6 +762,10 @@ private actor ReviewTransport: DuduTransport {
         case "session.send":
             let id = params["id"]?.stringValue ?? selectedID
             let text = params["text"]?.stringValue ?? ""
+            if id == "review-second", refusedSends < Self.refusedSendLimit {
+                refusedSends += 1
+                throw DuduFailure.remote("UPSTREAM_UNAVAILABLE")
+            }
             if ProcessInfo.processInfo.arguments.contains("-dudu-review-slow-send") {
                 try await Task.sleep(nanoseconds: 4_000_000_000)
             }
@@ -1059,7 +1087,13 @@ private actor ReviewTransport: DuduTransport {
         }
         let all = messages + (sentMessages[id] ?? [])
         let arguments = ProcessInfo.processInfo.arguments
-        let transcript = wantsTranscript ? reviewTranscript(id, messages: all) : nil
+        var transcript = wantsTranscript ? reviewTranscript(id, messages: all) : nil
+        // `-dudu-review-handoff-pending`: another agent is chosen for `review-chat` (待交接 after the last message) until a message is sent, which then carries the switch (已交接 above it).
+        let switched = TranscriptHandoff(from: .init(agent: "claude", name: "Claude"), to: .init(agent: "deepseek", name: "DeepSeek"))
+        let handoffReview = arguments.contains("-dudu-review-handoff-pending") && id == "review-chat"
+        if handoffReview, let carrier = sentMessages[id]?.first?.id, let index = transcript?.entries.firstIndex(where: { $0.id == carrier }) {
+            transcript?.entries[index].handoff = switched
+        }
         let homeReviewPosition = Self.reviewArgument("-dudu-review-home-url") == nil ? nil
             : SessionReadPosition(seq: Int(transcript?.entries.compactMap(\.seq).max() ?? -1))
         return SessionDetail(
@@ -1077,6 +1111,7 @@ private actor ReviewTransport: DuduTransport {
             ] : [],
             transcript: transcript,
             goal: goal.map { SessionGoal(id: "review-goal", phase: $0.phase, objective: $0.objective) },
+            handoffPending: handoffReview && sentMessages[id]?.isEmpty != false ? switched : nil,
             // `-dudu-review-tasks`: a task list like the one DSH shows above its composer.
             todos: reviewTodos(id, arguments: arguments),
             queuedMessages: arguments.contains("-dudu-review-queue-image") && id == "review-chat"

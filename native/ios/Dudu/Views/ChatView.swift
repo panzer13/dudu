@@ -18,7 +18,6 @@ struct ChatView: View {
     @State private var draft = ""
     @State private var previousDraftTarget: DraftTarget?
     @State private var preparedPhotos: [PreparedPhotoAttachment] = []
-    @State private var failedAttachments: [DraftTarget: [SubmittedComposerAttachments]] = [:]
     @State private var compressedPhotoBytes = 0
     @State private var selectedPhotos: [PhotosPickerItem] = []
     @State private var isPhotoPickerPresented = false
@@ -193,9 +192,6 @@ struct ChatView: View {
             editorSelection = nil
             resetComposerAttachments()
             restoreDraft()
-            if let target = draftTarget, let attachments = failedAttachments.removeValue(forKey: target) {
-                for submitted in attachments.reversed() { restoreSubmittedAttachments(submitted) }
-            }
             queueUpdate = nil
             queueEditorError = nil
             followsLatestMessage = true
@@ -421,14 +417,6 @@ struct ChatView: View {
         cancelVoiceCapture()
     }
 
-    private func restoreSubmittedAttachments(_ submitted: SubmittedComposerAttachments) {
-        let photoIDs = Set(preparedPhotos.map(\.id))
-        let fileIDs = Set(preparedFiles.map(\.id))
-        preparedPhotos.insert(contentsOf: submitted.photos.filter { !photoIDs.contains($0.id) }, at: 0)
-        preparedFiles.insert(contentsOf: submitted.files.filter { !fileIDs.contains($0.id) }, at: 0)
-        compressedPhotoBytes = preparedPhotos.reduce(0) { $0 + $1.compressedBytes }
-    }
-
     private struct HistoryPresentation {
         let items: [ConversationHistoryItem]
         let target: DraftTarget?
@@ -468,7 +456,8 @@ struct ChatView: View {
             ConversationHistoryView(
                 items: items, target: target,
                 // Leave room at the end while rows can still scroll behind the composer's blur.
-                topInset: historyTopInset + 7, bottomInset: chromeHeight + 11,
+                // The cards above the composer open within the bar; what they add is left out, so opening one never moves the history.
+                topInset: historyTopInset + 7, bottomInset: max(0, chromeHeight - taskOverlayHeight - goalOverlayHeight - queueOverlayHeight) + 11,
                 canLoadAttachments: canLoadAttachments, keyboardVisible: keyboardVisible,
                 isCovered: historyIsCovered, earlierBoundary: canPage ? store.earlierHistoryBoundary : nil,
                 loadingEarlier: historyRequestID != nil,
@@ -492,7 +481,7 @@ struct ChatView: View {
             }
             .id(target)
         }
-        .modifier(DuduScrollEdgeBar(edge: .bottom, underlapsBar: true, showsEffect: false) {
+        .modifier(DuduScrollEdgeBar(edge: .bottom, underlapsBar: true, showsEffect: true) {
             if store.selectedSession?.subagent == nil {
                 bottomChrome()
                     // OpenClaw's behaviour probe (DEBUG, `--openclaw-behavior-probe` only): the composer's top tells whether the end of the history is in view.
@@ -506,9 +495,8 @@ struct ChatView: View {
         .overlay(alignment: .bottom) {
             // The jump button must not extend the native bottom edge into readable history.
             latestButton()
-                .padding(.bottom, chromeHeight + 2 + taskOverlayHeight + goalOverlayHeight + queueOverlayHeight)
-                .animation(.easeOut(duration: 0.18), value: taskOverlayHeight)
-                .animation(.easeOut(duration: 0.18), value: goalOverlayHeight)
+                // 10 pt clear of the topmost card: 2 pt sat too close to the composer (owner, 2026-12-15).
+                .padding(.bottom, chromeHeight + 10)
         }
         .overlay {
             if emptyStateVisible {
@@ -591,6 +579,7 @@ struct ChatView: View {
             if draftTarget != nil {
                 trailing += store.questions.map(ConversationHistoryItem.questions)
             }
+            if let pending = store.handoffPending { trailing.append(.handoffPending(pending)) }
             items = ConversationHistoryItem.transcriptItems(
                 store.displayedTranscriptRows, timeSeparators: store.transcriptTimeSeparators, trailing: trailing,
                 showsRunning: showsRunning
@@ -629,6 +618,8 @@ struct ChatView: View {
                 onApprove: { respond(to: approval, allow: true) },
                 onRevise: { revise(approval) }, onOpenFull: { planPreview = approval }
             )
+        case let .handoffPending(handoff):
+            HandoffStrip(handoff: handoff, isPending: true)
         case let .questions(batch):
             if let target {
                 ConversationQuestionsView(batch: batch, connected: canLoadAttachments, autoOpen: questionsMayOpen, onPresentationChange: { open in
@@ -803,35 +794,28 @@ struct ChatView: View {
         return VStack(spacing: 8) {
             if store.transcript == nil { approvalCards }
             taskPanel
-                .offset(y: -goalOverlayHeight - queueOverlayHeight)
-                .animation(.easeOut(duration: 0.18), value: goalOverlayHeight)
             VStack(spacing: 8) {
                 goalBanner
-                    .offset(y: -queueOverlayHeight)
                 queuedMessagesPanel
                 contextChips
                 if assistantCompletion.query != nil, !isVoiceMode, !isOverlayOpen {
                     AssistantSuggestions(completion: assistantCompletion, onSelect: chooseAssistantCompletion)
                 }
                 quickChips
+                // iOS 26+: only the system's own soft scroll-edge effect behind the bar, which covers the whole bar (task card, the gaps,
+                // the composer). The white material that was under the composer washed the history out to a flat grey (owner, 2026-12-15).
                 composerCapsule
-                    .background(alignment: .top) {
-                        if DuduScrollEdges.usesSystemEffect {
-                            DuduComposerBackdrop(bottomGap: gap)
-                        }
-                    }
             }
             .background {
                 if !DuduScrollEdges.usesSystemEffect,
                    store.goal != nil || !store.displayedQueuedMessages.isEmpty {
                     DuduPanelBackdrop()
-                        .padding(.top, -goalOverlayHeight - queueOverlayHeight)
-                        .animation(.easeOut(duration: 0.18), value: goalOverlayHeight)
                 }
             }
         }
         .padding(.horizontal, DuduLayout.composerSideMargin)
-        .padding(.top, 6)
+        // No space above the topmost card: the system's bottom edge blur starts at the bar's top, which is then the top edge of whatever is
+        // highest (task card, goal, queue, chips or the composer itself), not 6 pt above it (owner, 2026-12-15).
         .padding(.bottom, gap)
         .animation(.easeOut(duration: 0.18), value: showsQuickChips)
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
@@ -839,13 +823,17 @@ struct ChatView: View {
         }
         .background(alignment: .bottom) {
             if !DuduScrollEdges.usesSystemEffect {
-                bottomEdge(height: composerHeight + gap)
+                // The same fixed band as the system's soft edge on iOS 27 (measured there: about 93 pt up from the bottom, whatever
+                // cards stand in the bar), so both systems behave alike (owner, 2026-12-15).
+                bottomEdge(height: Self.bottomBandHeight)
             }
         }
     }
 
-    /// The history blurs away at the bottom edge of the screen, and only there: a strip as tall as the
-    /// composer and the gap under it, however much else (the jump button, notices, chips) stands above.
+    private static let bottomBandHeight: CGFloat = 93
+
+    /// Below iOS 26 the history blurs away at the bottom edge of the screen, and only there: a strip of fixed
+    /// height, however much else (the task card, the goal, notices, chips) stands above.
     private func bottomEdge(height: CGFloat) -> some View {
         ZStack(alignment: .bottom) {
             DuduEdgeBlur(edge: .bottom, height: height, strength: 0.8)
@@ -1662,6 +1650,8 @@ struct ChatView: View {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !isGoalWorking else { return }
         isGoalWorking = true
+        // The box empties as the goal is sent and never takes the words back, whatever the answer (owner, 2026-12-15).
+        updateDraft("")
         Task {
             let argument = text
             let outcome = await store.runCommand(.goal, argument: argument)
@@ -1669,7 +1659,6 @@ struct ChatView: View {
             guard let outcome else { return }
             reportCommand(.goal, argument: argument, outcome: outcome)
             if !outcome.isError {
-                updateDraft("")
                 composerIntent = .message
                 composerFocused = false
             }
@@ -1789,45 +1778,27 @@ struct ChatView: View {
         let attachments = preparedPhotos.map(\.attachment)
         guard let sessionID = store.selectedSession?.id,
               let computerID = store.activeComputer?.id,
-              !text.isEmpty || !attachments.isEmpty || !preparedFiles.isEmpty,
-              !store.isSending else { return }
+              !text.isEmpty || !attachments.isEmpty || !preparedFiles.isEmpty else { return }
 
         DuduLog.record("message.send")
         let target = DraftTarget(computerID: computerID, sessionID: sessionID)
-        let submittedText = draft
-        let submitted = SubmittedComposerAttachments(
-            photos: preparedPhotos, files: preparedFiles
-        )
         let forwarding = store.isAssistantConversation && text.hasPrefix("@")
         if !forwarding { followSentMessage() }
         assistantCompletion.close()
         let files = preparedFiles
         let recipient = assistantCompletion.recipient
+        // The message leaves the box for good: it stays in the conversation until the computer has it, and nothing comes back here (owner, 2026-12-15).
         Task {
             guard draftTarget == target else { return }
-            var handedOff = false
-            do {
-                try await store.send(
-                    text: text, attachments: attachments, files: files,
-                    assistantRecipient: recipient,
-                    draftText: submittedText
-                ) {
-                    handedOff = true
-                    updateDraft("")
-                    preparedPhotos = []
-                    preparedFiles = []
-                    compressedPhotoBytes = 0
-                    composerFocused = false
-                }
-            } catch {
-                guard handedOff else { return }
-                if draftTarget == target, previousDraftTarget == target {
-                    updateDraft(store.messageDrafts[target] ?? "")
-                    restoreSubmittedAttachments(submitted)
-                } else {
-                    failedAttachments[target, default: []].append(submitted)
-                }
-                // DuduStore exposes a safe, user-facing error in its published state.
+            try? await store.send(
+                text: text, attachments: attachments, files: files,
+                assistantRecipient: recipient
+            ) {
+                updateDraft("")
+                preparedPhotos = []
+                preparedFiles = []
+                compressedPhotoBytes = 0
+                composerFocused = false
             }
         }
     }
@@ -1839,18 +1810,10 @@ struct ChatView: View {
               store.activeComputer?.id == computerID,
               !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let text = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !store.isSending else {
-            preserveVoiceTranscriptAsDraft(text, sessionID: sessionID, computerID: computerID)
-            return
-        }
         DuduLog.record("voice.send")
         Task {
             guard store.selectedSession?.id == sessionID,
                   store.activeComputer?.id == computerID else { return }
-            guard !store.isSending else {
-                preserveVoiceTranscriptAsDraft(text, sessionID: sessionID, computerID: computerID)
-                return
-            }
             followSentMessage()
             try? await store.send(text: text)
         }
@@ -1989,11 +1952,6 @@ private struct GoalEditorRequest: Identifiable {
     let goalID: String
     let objective: String
     let target: DraftTarget
-}
-
-private struct SubmittedComposerAttachments {
-    let photos: [PreparedPhotoAttachment]
-    let files: [UploadedFile]
 }
 
 private struct ChatMessageRow: View, Equatable {

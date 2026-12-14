@@ -358,12 +358,13 @@ internal fun HandoffAbove(handoff: Handoff?, content: @Composable () -> Unit) {
  * now, a hairline. 24 dp high, one line that never wraps, with no touch of its own. It spans the history's side margins. Its words are the 13 sp of the time over a row in the tertiary grey (the word in
  * medium weight); the marks are the agents' own (`AgentLogo`, 14 dp) and the names are as the computer sent them, in the conversation's ink for every agent (owner, 2026-12-09). What is too wide gives way in this order: the two hairlines, with
  * their 8 dp gaps, shrink to nothing; then the names are cut with … (`HandoffAgents`); the word, the marks and the arrow stay whole. One element for TalkBack, described by the switch.
+ * `pending`: the same line reads 待交接 after the last message while another agent is chosen and no message has carried it yet (`conversation.handoff.pending`, 2026-12-14).
  */
 @Composable
-internal fun HandoffStrip(handoff: Handoff) {
+internal fun HandoffStrip(handoff: Handoff, pending: Boolean = false) {
     val tertiary = chatTertiary()
     val rule = chatDivider()
-    val description = stringResource(R.string.handoff_description, handoff.from.name, handoff.to.name)
+    val description = stringResource(if (pending) R.string.handoff_pending_description else R.string.handoff_description, handoff.from.name, handoff.to.name)
     Row(Modifier.fillMaxWidth().heightIn(min = 24.dp).clearAndSetSemantics { contentDescription = description },
         verticalAlignment = Alignment.CenterVertically) {
         HorizontalDivider(Modifier.weight(1f).padding(end = 8.dp), thickness = .5.dp, color = rule)
@@ -371,7 +372,7 @@ internal fun HandoffStrip(handoff: Handoff) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             StrokeGlyph(13.dp, tertiary, arrowRightLeft)
             Spacer(Modifier.width(6.dp))
-            Text(stringResource(R.string.handoff), fontSize = 13.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium, color = tertiary,
+            Text(stringResource(if (pending) R.string.handoff_pending else R.string.handoff), fontSize = 13.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium, color = tertiary,
                 maxLines = 1, softWrap = false)
             Spacer(Modifier.width(8.dp))
             HandoffAgents(handoff.from, handoff.to, chatInk(), tertiary)

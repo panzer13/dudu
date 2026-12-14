@@ -82,11 +82,23 @@ struct IssueModelSelection: Codable, Equatable, Sendable {
     }
 }
 
+/// The catalog's short label beside a model's name: its text, the Chinese entry when there is one, and how loud it is (neutral, info, success, warning).
+struct IssueModelBadge: Codable, Equatable, Sendable {
+    var text: String
+    var zh: String?
+    var tone: String?
+
+    var label: String { L10n.language == "zh-Hans" ? (zh ?? text) : text }
+}
+
 struct IssueModelChoice: Decodable, Identifiable, Sendable {
     var id: String
     var provider: String
     var model: String
     var name: String
+    /// The catalog's group of the model (an account, an API key, a route). A computer that does not send it leaves the list in one piece.
+    var group: String?
+    var badge: IssueModelBadge?
     var efforts: [Choice]
     var defaultEffort: String?
 

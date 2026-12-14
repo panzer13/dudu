@@ -384,13 +384,17 @@ private fun PickerDivider() {
 @Composable
 fun IssueChoiceRow(title: String, subtitle: String? = null, selected: Boolean = false,
     enabled: Boolean = true, tag: String = "", icon: (@Composable () -> Unit)? = null,
-    trailing: (@Composable () -> Unit)? = null, action: () -> Unit) {
+    badge: (@Composable () -> Unit)? = null, trailing: (@Composable () -> Unit)? = null, action: () -> Unit) {
     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(enabled = enabled, onClick = action)
         .testTag(tag).semantics { this.selected = selected }.padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         if (icon != null) Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) { icon() }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(title, fontSize = 15.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 1f else .4f))
+            if (badge == null) Text(title, fontSize = 15.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 1f else .4f))
+            else Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(title, Modifier.weight(1f, fill = false), fontSize = 15.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 1f else .4f))
+                badge()
+            }
             subtitle?.takeIf { it.isNotBlank() }?.let { Text(it, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
         }
         if (selected) Glyph(DuduGlyphs.check, size = 18)

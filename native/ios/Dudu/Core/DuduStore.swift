@@ -60,6 +60,8 @@ final class DuduStore: ObservableObject {
     /// Structured chat from a transcript-capable desktop plugin; nil means render `messages`.
     @Published var transcript: Transcript?
     @Published var goal: SessionGoal?
+    /// 待交接: another agent is chosen for the open conversation and no message has carried it yet (`SessionDetail.handoffPending`).
+    @Published var handoffPending: TranscriptHandoff?
     /// The conversation's task list (DSH's "任务" panel); empty when it has none.
     @Published var todos: [TodoItem] = []
     @Published private(set) var queuedMessages: [QueuedMessage] = []
@@ -75,6 +77,8 @@ final class DuduStore: ObservableObject {
     /// How long a confirmed send waits for the normal snapshot-driven retirement before `scheduleDeliveryFallback` does it anyway.
     /// Not private: a test shortens it to run the fallback in milliseconds instead of two minutes.
     var deliveryFallbackSeconds: Double = 120
+    /// The first gap before a message the computer refused is sent again; it doubles up to 30 times this (tests shorten it).
+    var refusedResendSeconds: Double = 1
     /// Empty local arrays do not establish that the computer's conversation is empty.
     @Published private var loadedConversationTarget: DraftTarget?
     @Published private var requiredPreview: BoardMessagePosition?
@@ -155,7 +159,6 @@ final class DuduStore: ObservableObject {
     @Published private(set) var isLoadingSession = false
     @Published private(set) var isOpeningAssistant = false
     private var assistantRelayRetry: (signature: JSONValue, entryID: Int)?
-    private var assistantRelayPending: (signature: JSONValue, requestID: String)?
     @Published private(set) var loadingLibrarySections: Set<String> = []
     @Published private(set) var libraryErrors: [String: String] = [:]
     @Published var isRestoring = true
@@ -217,7 +220,12 @@ final class DuduStore: ObservableObject {
     var messageDrafts: [DraftTarget: String] = [:] {
         didSet { scheduleConversationSave() }
     }
-    private var submittedDrafts: [(id: UUID, target: DraftTarget, recovery: MessageDraftRecovery, requestID: String?)] = []
+    /// The messages on their way to the computer in use (`PendingMessage`), kept in `outboxStorage`, and the deliveries working through them.
+    private let outboxStorage: any DuduOutboxStorage
+    private var outbox: [PendingMessage] = []
+    private var outboxComputerID: String?
+    private var outboxSave: Task<Void, Never>?
+    private var deliveryTasks: [String: Task<Void, Never>] = [:]
     var connectionRevision: Int { generation }
     private var hasActiveWatch: Bool {
         status == .connected && currentWatchID != nil && !isLoadingSession
@@ -244,6 +252,8 @@ final class DuduStore: ObservableObject {
     private var conversationWriteTask: Task<Void, Never>?
     private var isApplyingConversationCache = false
     private var unavailableSessionID: String?
+    /// Opens the conversation on screen again after an open of it failed: quietly, at growing gaps, while it stays on screen (`scheduleWatchRetry`).
+    private var watchRetryTask: Task<Void, Never>?
     private let json = DuduJSON()
     private var generation = 0
     private var sessionSelectionGeneration = 0 {
@@ -300,7 +310,7 @@ final class DuduStore: ObservableObject {
     convenience init() {
         self.init(
             repository: ComputerRepository.shared, client: DuduHTTPClient(),
-            conversationStorage: FileConversationStorage(), networkMonitor: ConnectionNetworkMonitor(),
+            conversationStorage: FileConversationStorage(), outboxStorage: FileOutboxStorage(), networkMonitor: ConnectionNetworkMonitor(),
             beforeRemovingComputer: { computer, store in await AppNotifications.shared.unregister(computer, using: store) }
         )
     }
@@ -309,12 +319,14 @@ final class DuduStore: ObservableObject {
         repository: any DuduComputerStorage,
         client: any DuduTransport,
         conversationStorage: any DuduConversationStorage = MemoryConversationStorage(),
+        outboxStorage: any DuduOutboxStorage = MemoryOutboxStorage(),
         networkMonitor: (any ConnectionNetworkMonitoring)? = nil,
         beforeRemovingComputer: ((Computer, DuduStore) async -> Void)? = nil
     ) {
         self.repository = repository
         self.client = client
         self.conversationStorage = conversationStorage
+        self.outboxStorage = outboxStorage
         self.networkMonitor = networkMonitor
         self.beforeRemovingComputer = beforeRemovingComputer
         self.networkMonitor?.start { [weak self] in
@@ -470,6 +482,7 @@ final class DuduStore: ObservableObject {
             useNativeConfig(nativeConfig)
             supportsConversationSync = conversationSync
             status = .connected
+            resumeOutbox()
             connectionFailure = nil
             error = nil
             showsConnectionGuide = false
@@ -725,66 +738,6 @@ final class DuduStore: ObservableObject {
         }
     }
 
-    /// Explicit @issue messages go to the desktop's routing action, without a turn in Dudu.
-    /// A lost HTTP reply retries the same request; a saved-but-undelivered note retries its entry.
-    private func forwardAssistant(
-        text: String, recipient: AssistantRecipient?, images: [UploadAttachment],
-        files: [UploadedFile]
-    ) async throws {
-        guard let session = selectedSession, let computerID = activeComputer?.id else { throw DuduFailure.disconnected }
-        guard let addressed = AssistantCompletion.address(text), !addressed.body.isEmpty else {
-            let code = AssistantCompletion.address(text) == nil ? "recipient_unavailable" : "empty_request"
-            error = AssistantRelayResult(outcome: "needs_clarification", code: code).errorText
-            throw DuduFailure.remote("BAD_REQUEST")
-        }
-        let currentGeneration = generation
-        let currentSelection = sessionSelectionGeneration
-        do {
-            var params: [String: JSONValue] = [
-                "sessionId": .string(session.id), "id": .string(addressed.id), "text": .string(addressed.body),
-                "attachments": try await json.encode(images),
-            ]
-            if let recipient, recipient.address.lowercased() == addressed.id.lowercased() {
-                params["session"] = .string(recipient.session)
-            }
-            params["files"] = .array(files.map { .object(["name": .string($0.name), "receiptId": .string($0.receiptId)]) })
-            guard generation == currentGeneration, currentSelection == sessionSelectionGeneration,
-                  activeComputer?.id == computerID else { throw DuduFailure.switchedComputer }
-            let signature = JSONValue.object(["computerID": .string(computerID), "message": .object(params)])
-            if let retry = assistantRelayRetry, retry.signature == signature {
-                params["retryEntry"] = .number(Double(retry.entryID))
-            }
-            let pendingSignature = JSONValue.object(["message": signature, "retryEntry": params["retryEntry"] ?? .null])
-            let requestID = assistantRelayPending?.signature == pendingSignature
-                ? assistantRelayPending!.requestID : UUID().uuidString
-            assistantRelayPending = (pendingSignature, requestID)
-            params["requestId"] = .string(requestID)
-            guard generation == currentGeneration, currentSelection == sessionSelectionGeneration else { throw DuduFailure.switchedComputer }
-            let value = try await request("assistant.forward", params, timeoutSeconds: 180)
-            let result = try await json.decode(AssistantRelayResult.self, from: value)
-            guard generation == currentGeneration, currentSelection == sessionSelectionGeneration else { throw DuduFailure.switchedComputer }
-            assistantRelayPending = nil
-            if !result.succeeded {
-                if result.saved == true, let id = result.entryId { assistantRelayRetry = (signature, id) }
-                error = result.errorText
-                throw DuduFailure.remote("DELIVERY_FAILED")
-            }
-            assistantRelayRetry = nil
-        } catch {
-            let failure = safeFailure(for: error)
-            if currentSelection == sessionSelectionGeneration, activeComputer?.id == computerID,
-               generation == currentGeneration || failure == .resultUnknown {
-                if case .remote = failure { assistantRelayPending = nil }
-                if case .remote("DELIVERY_FAILED") = failure {
-                    // The desktop's exact delivery error is already displayed above.
-                } else if let failure = error as? FileAttachments.LoadError {
-                    self.error = FileAttachments.message(for: failure)
-                } else { self.error = featureMessage(for: error) }
-            }
-            throw error
-        }
-    }
-
     func selectSession(
         _ session: SessionSummary, position: BoardMessagePosition? = nil,
         openTrace: BoardOpenTrace? = nil, onPrepared: () -> Void = {}
@@ -852,6 +805,7 @@ final class DuduStore: ObservableObject {
             conversationMarkdown = .empty
             transcriptRevision &+= 1
             goal = nil
+            handoffPending = nil
             todos = []
             queuedMessages = []
             updatingQueueItemID = nil
@@ -928,15 +882,19 @@ final class DuduStore: ObservableObject {
                   currentWatchID == watchID else { return }
             currentWatchID = nil
             if case .remote("NOT_FOUND") = safeFailure(for: error) { unavailableSessionID = session.id }
-            self.error = safeMessage(for: error)
             DuduLog.record(
                 "session.select.fail", level: "warn", requestId: openTrace?.id.uuidString,
                 elapsedMs: (ProcessInfo.processInfo.systemUptime - startedAt) * 1_000,
                 code: safeFailure(for: error).logCode
             )
+            // A conversation that did not open says nothing and leaves the connection alone (owner, 2026-12-14: 「什么都不需要提示」, and reconnecting is the connection's own
+            // business, not a conversation's): what the phone has stays on screen and the conversation is opened again quietly. Only a request that never reached the computer is
+            // the connection's.
             let failure = safeFailure(for: error)
-            if supportsConversationSync && (failure.isConnectionInterruption || failure == .remote("UPSTREAM_UNAVAILABLE")) {
+            if supportsConversationSync && failure.isConnectionInterruption {
                 await handleDisconnect(generation: currentGeneration, failure: failure)
+            } else {
+                scheduleWatchRetry(sessionID: session.id, generation: currentGeneration, selection: currentSelection)
             }
         }
         guard activeComputer?.id == computerID, currentSelection == sessionSelectionGeneration else { return }
@@ -989,6 +947,7 @@ final class DuduStore: ObservableObject {
         conversationMarkdown = .empty
         transcriptRevision &+= 1
         goal = nil
+        handoffPending = nil
         todos = []
         queuedMessages = []
         updatingQueueItemID = nil
@@ -1197,131 +1156,243 @@ final class DuduStore: ObservableObject {
         presets.first { $0.id == selectedPresetId } ?? presets.first { $0.isDefault == true }
     }
 
+    /// A message leaves the box at once and stays in the conversation, turning, until the computer has taken it; nothing ever goes back into the box (owner, 2026-12-15:
+    /// 「手机逻辑里面所有的“回到输入框”全都删掉，一个都不要留」). It is kept in the computer's outbox on the phone (`PendingMessage`), the messages of one conversation go to the computer one
+    /// after the other in the order they were sent, and each is sent again with its own id (DSH keeps one message per id) after 1, 2, 4… up to 30 seconds while the computer refuses it,
+    /// or as soon as the connection is back. Only an @ message that names no issue is refused here, before it leaves the box.
     func send(
         text: String, attachments: [UploadAttachment] = [], files: [UploadedFile] = [],
-        assistantRecipient: AssistantRecipient? = nil,
-        draftText: String? = nil, onSubmitted: (() -> Void)? = nil
+        assistantRecipient: AssistantRecipient? = nil, onSubmitted: (() -> Void)? = nil
     ) async throws {
         guard let selectedSession, let computerID = activeComputer?.id else { throw DuduFailure.disconnected }
-        guard !isSending, !isChoosingProvider else { throw DuduFailure.remote("BUSY") }
-        let target = DraftTarget(computerID: computerID, sessionID: selectedSession.id)
-        let draftID = UUID()
-        sendingDraftTargets[draftID] = target
-        refreshSubmissionPresentation()
-        defer {
-            sendingDraftTargets.removeValue(forKey: draftID)
-            refreshSubmissionPresentation()
-        }
-        if let draftText {
-            submittedDrafts.append((draftID, target, MessageDraftRecovery(text: draftText), nil))
-        }
-        // Hand the draft to the outgoing message in the same main-actor turn as its echo.
-        // Keep a recovery copy in the durable draft until delivery is known.
-        onSubmitted?()
-        do {
-            if isAssistantConversation, text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("@") {
-                try await forwardAssistant(text: text, recipient: assistantRecipient, images: attachments, files: files)
-            } else {
-                try await sendConversation(text: text, attachments: attachments, files: files, draftID: draftID)
+        guard !isChoosingProvider else { throw DuduFailure.remote("BUSY") }
+        let forward = isAssistantConversation && text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("@")
+        var recipientSession: String?
+        if forward {
+            guard let addressed = AssistantCompletion.address(text), !addressed.body.isEmpty else {
+                let code = AssistantCompletion.address(text) == nil ? "recipient_unavailable" : "empty_request"
+                error = AssistantRelayResult(outcome: "needs_clarification", code: code).errorText
+                throw DuduFailure.remote("BAD_REQUEST")
             }
-            finishSubmittedDraft(draftID, restoring: false)
-        } catch {
-            finishSubmittedDraft(draftID, restoring: true)
-            throw error
+            if let assistantRecipient, assistantRecipient.address.lowercased() == addressed.id.lowercased() {
+                recipientSession = assistantRecipient.session
+            }
         }
-    }
-
-    private func finishSubmittedDraft(_ id: UUID, restoring: Bool) {
-        guard let index = submittedDrafts.firstIndex(where: { $0.id == id }) else { return }
-        let submitted = submittedDrafts.remove(at: index)
-        if restoring {
-            messageDrafts[submitted.target] = submitted.recovery.restoring(before: messageDrafts[submitted.target])
-            DuduLog.record("message.draft.restored", requestId: submitted.requestID)
-        }
-        scheduleConversationSave()
-    }
-
-    private func sendConversation(
-        text: String, attachments: [UploadAttachment], files: [UploadedFile], draftID: UUID
-    ) async throws {
-        guard let selectedSession, let target = selectedDraftTarget else { throw DuduFailure.disconnected }
-        let computerRevision = submissionComputerRevision
-        let sessionId = selectedSession.id
-        let submission = AcceptedSubmission(
-            requestId: UUID().uuidString, text: text, time: Date().timeIntervalSince1970 * 1_000,
-            placement: selectedSession.status == "running" ? .queued : .transcript,
-            images: attachments, files: files
+        await ensureOutbox(for: computerID)
+        guard activeComputer?.id == computerID, self.selectedSession?.id == selectedSession.id else { throw DuduFailure.switchedComputer }
+        let message = PendingMessage(
+            sessionID: selectedSession.id, requestId: UUID().uuidString, text: text, time: Date().timeIntervalSince1970 * 1_000,
+            queued: !forward && selectedSession.status == "running", images: attachments,
+            files: files.map { .init(receiptId: $0.receiptId, name: $0.name, bytes: $0.bytes) },
+            forward: forward, recipientSession: recipientSession
         )
-        if let index = submittedDrafts.firstIndex(where: { $0.id == draftID }) {
-            submittedDrafts[index].requestID = submission.requestId
-        }
-        // Ordinary disconnects retain this echo and its recovery draft. The existing connection
-        // lifecycle wakes the send; every attempt carries the same id for DSH's durable deduplication.
-        sendingSubmissionIDs.insert(submission.requestId)
+        onSubmitted?()
+        let target = DraftTarget(computerID: computerID, sessionID: selectedSession.id)
+        // The echo keeps the files as they were chosen (a video keeps its preview).
+        let submission = AcceptedSubmission(
+            requestId: message.requestId, text: text, time: message.time,
+            placement: message.queued ? .queued : .transcript, images: attachments, files: files
+        )
         setSubmissions(submissionsByTarget[target, default: []] + [submission], for: target)
-        DuduLog.record("message.delivery.pending", requestId: submission.requestId, state: status.rawValue)
-        defer {
-            sendingSubmissionIDs.remove(submission.requestId)
-            observedSendingSubmissionIDs.remove(submission.requestId)
-        }
+        outbox.append(message)
+        saveOutbox()
+        DuduLog.record("message.delivery.pending", requestId: message.requestId, state: status.rawValue)
+        if !attachments.isEmpty { await conversationImages.storeSubmission(submission, target: target) }
+        deliver(message)
+    }
+
+    /// Waits until the outbox as it is now is saved (tests).
+    func flushOutbox() async { await outboxSave?.value }
+
+    /// Waits until every message on its way has been taken or has stopped waiting (tests).
+    func waitForDeliveries() async {
+        while let task = deliveryTasks.values.first { await task.value }
+    }
+
+    /// Reads the outbox of this computer once it is the one in use, before anything is added to it.
+    private func ensureOutbox(for computerID: String) async {
+        guard outboxComputerID != computerID else { return }
+        let loaded: [PendingMessage]
         do {
-            // The watch may confirm the message before session.send returns.
-            if !attachments.isEmpty { await conversationImages.storeSubmission(submission, target: target) }
-            var attachmentItems = try await json.encode(attachments).arrayValue ?? []
-            attachmentItems += files.map { .object(["receiptId": .string($0.receiptId), "name": .string($0.name)]) }
-            let attachmentValue = JSONValue.array(attachmentItems)
-            guard computerRevision == submissionComputerRevision else {
-                throw DuduFailure.switchedComputer
+            loaded = try await outboxStorage.load(for: computerID)
+        } catch {
+            DuduLog.record("message.outbox.load.fail", level: "warn", code: "CACHE_INVALID_DATA")
+            loaded = []
+        }
+        guard activeComputer?.id == computerID, outboxComputerID != computerID else { return }
+        outbox = loaded
+        outboxComputerID = computerID
+    }
+
+    private func saveOutbox() {
+        guard let computerID = outboxComputerID else { return }
+        let messages = outbox
+        let storage = outboxStorage
+        let previous = outboxSave
+        outboxSave = Task {
+            _ = await previous?.value
+            do {
+                try await storage.save(messages, for: computerID)
+            } catch {
+                DuduLog.record("message.outbox.save.fail", level: "warn", code: "CACHE_LIMIT_EXCEEDED")
             }
-            let params: [String: JSONValue] = [
-                "id": .string(sessionId),
-                "requestId": .string(submission.requestId),
-                "text": .string(text),
-                "attachments": attachmentValue
-            ]
+        }
+    }
+
+    /// What was on its way to this computer when the App ended or another computer was chosen goes now, conversation by conversation, in its order, and shows in its conversation again.
+    private func resumeOutbox() {
+        guard let computerID = activeComputer?.id else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            await self.ensureOutbox(for: computerID)
+            guard self.activeComputer?.id == computerID else { return }
+            for message in self.outbox {
+                let target = DraftTarget(computerID: computerID, sessionID: message.sessionID)
+                if self.submissionsByTarget[target]?.contains(where: { $0.requestId == message.requestId }) != true {
+                    let submission = message.submission
+                    self.setSubmissions(self.submissionsByTarget[target, default: []] + [submission], for: target)
+                    if !message.images.isEmpty { await self.conversationImages.storeSubmission(submission, target: target) }
+                }
+                self.deliver(message)
+            }
+        }
+    }
+
+    /// One delivery for the messages of a conversation, which keeps their order; an @ message goes to another issue's agent and waits for nobody.
+    private func deliver(_ message: PendingMessage) {
+        guard let computerID = outboxComputerID else { return }
+        let key = message.forward ? "forward:\(message.requestId)" : "session:\(message.sessionID)"
+        guard deliveryTasks[key] == nil else { return }
+        let revision = submissionComputerRevision
+        deliveryTasks[key] = Task { [weak self] in
+            while let self, revision == self.submissionComputerRevision,
+                  let next = message.forward
+                    ? self.outbox.first(where: { $0.requestId == message.requestId })
+                    : self.outbox.first(where: { !$0.forward && $0.sessionID == message.sessionID }) {
+                guard await self.deliverUntilTaken(next, computerID: computerID, computerRevision: revision) else { break }
+            }
+            if let self, revision == self.submissionComputerRevision { self.deliveryTasks[key] = nil }
+        }
+    }
+
+    /// Sends one message until the computer has taken it: true then, false when another computer was chosen or this one's connection cannot be used any more (pairing removed); the
+    /// message then stays in that computer's outbox for the next connection. The computer answered and did not take it (owner, 2026-12-14: no prompt, nothing back in the box): it is sent
+    /// again with the same id after a growing gap, the way a message waits while the computer cannot be reached.
+    private func deliverUntilTaken(_ message: PendingMessage, computerID: String, computerRevision: Int) async -> Bool {
+        let target = DraftTarget(computerID: computerID, sessionID: message.sessionID)
+        let submission = submissionsByTarget[target]?.first { $0.requestId == message.requestId } ?? message.submission
+        sendingSubmissionIDs.insert(message.requestId)
+        defer {
+            sendingSubmissionIDs.remove(message.requestId)
+            observedSendingSubmissionIDs.remove(message.requestId)
+        }
+        var refusedDelay: UInt64 = 1
+        do {
+            let params: [String: JSONValue]
+            if message.forward {
+                guard let forwarded = try await forwardParams(message) else {
+                    // An @ message that names no issue never leaves the box (`send`); one from an older outbox is dropped.
+                    taken(message, submission: submission, target: target, retiring: true)
+                    return true
+                }
+                params = forwarded
+            } else {
+                params = try await sendParams(message)
+            }
             while true {
-                try await waitForSendConnection(computerRevision: computerRevision, requestID: submission.requestId)
-                if observedSendingSubmissionIDs.contains(submission.requestId) { return }
+                try await waitForSendConnection(computerRevision: computerRevision, requestID: message.requestId)
+                if observedSendingSubmissionIDs.contains(message.requestId) { break }
                 let attemptGeneration = generation
                 do {
-                    DuduLog.record("message.delivery.attempt", requestId: submission.requestId)
-                    let receipt = try await request("session.send", params)
-                    guard computerRevision == submissionComputerRevision else {
-                        retire(submission, target: target)
-                        return
+                    DuduLog.record("message.delivery.attempt", requestId: message.requestId)
+                    if message.forward {
+                        if try await forwardOnce(params, computerID: computerID, requestID: message.requestId) { break }
+                    } else {
+                        let receipt = try await request("session.send", params)
+                        guard computerRevision == submissionComputerRevision else { return false }
+                        // Older plugins cannot reconcile an echo by its request identity.
+                        if receipt["requestId"]?.stringValue != message.requestId { retire(submission, target: target) }
+                        else { scheduleDeliveryFallback(submission, target: target) }
+                        break
                     }
-                    // Older plugins cannot reconcile an echo by its request identity.
-                    if receipt["requestId"]?.stringValue != submission.requestId { retire(submission, target: target) }
-                    DuduLog.record("message.delivery.accepted", requestId: submission.requestId)
-                    scheduleDeliveryFallback(submission, target: target)
-                    return
                 } catch {
-                    if observedSendingSubmissionIDs.contains(submission.requestId) { return }
+                    if observedSendingSubmissionIDs.contains(message.requestId) { break }
                     try Task.checkCancellation()
                     let failure = safeFailure(for: error)
-                    guard computerRevision == submissionComputerRevision,
-                          failure.isConnectionInterruption || failure == .switchedComputer else { throw error }
-                    // A transport normally invalidates its failed route first. If it did not,
-                    // hand the failure to the same reconnect lifecycle rather than retrying in a loop.
-                    if generation == attemptGeneration, status == .connected {
-                        await handleDisconnect(generation: attemptGeneration, failure: failure)
+                    guard computerRevision == submissionComputerRevision else { return false }
+                    if failure.isConnectionInterruption || failure == .switchedComputer {
+                        // A transport normally invalidates its failed route first. If it did not,
+                        // hand the failure to the same reconnect lifecycle rather than retrying in a loop.
+                        if generation == attemptGeneration, status == .connected {
+                            await handleDisconnect(generation: attemptGeneration, failure: failure)
+                        }
+                        continue
                     }
+                    DuduLog.record("message.delivery.retry", level: "warn", requestId: message.requestId, code: failure.logCode)
                 }
+                try await Task.sleep(nanoseconds: UInt64(Double(refusedDelay) * refusedResendSeconds * 1_000_000_000))
+                refusedDelay = min(refusedDelay * 2, 30)
             }
         } catch {
-            retire(submission, target: target)
-            // A watch can confirm admission (or cancellation) before a lost HTTP reply.
-            // That message must not be put back into the composer as an unsent draft.
-            if observedSendingSubmissionIDs.contains(submission.requestId) { return }
-            let failure = safeFailure(for: error)
-            DuduLog.record("message.delivery.fail", level: "warn", requestId: submission.requestId, code: failure.logCode)
-            if computerRevision == submissionComputerRevision,
-               selectedDraftTarget == target,
-               !(error is CancellationError) {
-                self.error = safeMessage(for: failure)
-            }
-            throw failure
+            DuduLog.record("message.delivery.wait", requestId: message.requestId, code: safeFailure(for: error).logCode)
+            return false
         }
+        guard computerRevision == submissionComputerRevision else { return false }
+        DuduLog.record("message.delivery.accepted", requestId: message.requestId)
+        taken(message, submission: submission, target: target, retiring: message.forward)
+        return true
+    }
+
+    /// The computer took it: it leaves the outbox; the echo of a message of the conversation goes when the conversation shows it, that of an @ message at once.
+    private func taken(_ message: PendingMessage, submission: AcceptedSubmission, target: DraftTarget, retiring: Bool) {
+        if retiring { retire(submission, target: target) }
+        outbox.removeAll { $0.requestId == message.requestId }
+        saveOutbox()
+    }
+
+    private func sendParams(_ message: PendingMessage) async throws -> [String: JSONValue] {
+        var attachmentItems = try await json.encode(message.images).arrayValue ?? []
+        attachmentItems += message.files.map { .object(["receiptId": .string($0.receiptId), "name": .string($0.name)]) }
+        return [
+            "id": .string(message.sessionID),
+            "requestId": .string(message.requestId),
+            "text": .string(message.text),
+            "attachments": .array(attachmentItems)
+        ]
+    }
+
+    /// An @ message goes to the desktop's routing action, without a turn in Dudu, with the chosen issue's session.
+    private func forwardParams(_ message: PendingMessage) async throws -> [String: JSONValue]? {
+        guard let addressed = AssistantCompletion.address(message.text), !addressed.body.isEmpty else { return nil }
+        var params: [String: JSONValue] = [
+            "sessionId": .string(message.sessionID), "id": .string(addressed.id), "text": .string(addressed.body),
+            "attachments": try await json.encode(message.images),
+        ]
+        if let session = message.recipientSession { params["session"] = .string(session) }
+        params["files"] = .array(message.files.map { .object(["name": .string($0.name), "receiptId": .string($0.receiptId)]) })
+        params["requestId"] = .string(message.requestId)
+        return params
+    }
+
+    /// One try of an @ message (`assistant.forward`): true once the plugin took it. One it refused is tried again like any message; a note it saved without delivering is tried again as
+    /// that note (`retryEntry`).
+    private func forwardOnce(_ base: [String: JSONValue], computerID: String, requestID: String) async throws -> Bool {
+        var params = base
+        var message = base
+        message["requestId"] = nil
+        let signature = JSONValue.object(["computerID": .string(computerID), "message": .object(message)])
+        if let retry = assistantRelayRetry, retry.signature == signature {
+            params["retryEntry"] = .number(Double(retry.entryID))
+        }
+        let value = try await request("assistant.forward", params, timeoutSeconds: 180)
+        let result = try await json.decode(AssistantRelayResult.self, from: value)
+        if result.succeeded {
+            assistantRelayRetry = nil
+            return true
+        }
+        if result.saved == true, let id = result.entryId { assistantRelayRetry = (signature, id) }
+        DuduLog.record("message.forward.refused", level: "warn", requestId: requestID, code: "DELIVERY_FAILED")
+        return false
     }
 
     /// Suspend a send without polling. Reconnect, foregrounding, confirmation or a destination
@@ -1357,6 +1428,11 @@ final class DuduStore: ObservableObject {
     private func submissionComputerChanged() {
         submissionComputerRevision &+= 1
         submissionsByTarget = [:]
+        // What is on its way stays in the old computer's outbox and goes when the phone is connected to it again (`resumeOutbox`).
+        for task in deliveryTasks.values { task.cancel() }
+        deliveryTasks = [:]
+        outbox = []
+        outboxComputerID = nil
         sendingDraftTargets = [:]
         if !acceptedSubmissions.isEmpty { acceptedSubmissions = [] }
         isSending = false
@@ -1638,7 +1714,7 @@ final class DuduStore: ObservableObject {
 
     private func refreshSessionWatch(
         sessionID: String, generation currentGeneration: Int, selection currentSelection: Int,
-        openTrace: BoardOpenTrace? = nil
+        openTrace: BoardOpenTrace? = nil, retriesOnFailure: Bool = true
     ) async {
         let watchID = UUID().uuidString
         currentWatchID = watchID
@@ -1660,7 +1736,35 @@ final class DuduStore: ObservableObject {
             guard currentGeneration == generation, currentSelection == sessionSelectionGeneration,
                   currentWatchID == watchID, selectedSession?.id == sessionID else { return }
             DuduLog.networkFailure("session.watch.refresh.fail", error: error, requestId: openTrace?.id.uuidString)
-            await handleDisconnect(generation: currentGeneration, failure: safeFailure(for: error))
+            currentWatchID = nil
+            let failure = safeFailure(for: error)
+            if failure.isConnectionInterruption {
+                await handleDisconnect(generation: currentGeneration, failure: failure)
+            } else if retriesOnFailure {
+                scheduleWatchRetry(sessionID: sessionID, generation: currentGeneration, selection: currentSelection)
+            }
+        }
+    }
+
+    /// Opens the conversation on screen again after it did not open: after 1, 2, 4, 8, 16 and then every 30 seconds, as long as the same conversation stays on screen
+    /// on the same connection. Nothing is shown meanwhile; what the phone has of it stays.
+    private func scheduleWatchRetry(sessionID: String, generation retryGeneration: Int, selection: Int) {
+        watchRetryTask?.cancel()
+        watchRetryTask = Task { [weak self] in
+            var delay: UInt64 = 1
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
+                guard let self, !Task.isCancelled else { return }
+                // A conversation left is opened afresh when it is shown again; a reconnect opens it itself.
+                guard retryGeneration == self.generation, selection == self.sessionSelectionGeneration,
+                      self.selectedSession?.id == sessionID, self.currentWatchID == nil, self.conversationIsOpen else { return }
+                if self.status == .connected {
+                    DuduLog.record("session.watch.retry", counts: ["afterMs": Int(delay * 1_000)])
+                    await self.refreshSessionWatch(sessionID: sessionID, generation: retryGeneration, selection: selection, retriesOnFailure: false)
+                    if self.currentWatchID != nil { return }
+                }
+                delay = min(delay * 2, 30)
+            }
         }
     }
 
@@ -2368,6 +2472,7 @@ final class DuduStore: ObservableObject {
         useNativeConfig(nativeConfig)
         supportsConversationSync = conversationSync
         status = .connected
+        resumeOutbox()
         connectionFailure = nil
         error = nil
         showsConnectionGuide = false
@@ -2720,7 +2825,12 @@ final class DuduStore: ObservableObject {
         if topic == "session.watch.failed" {
             let failure = DuduFailure.remoteCode(params["code"]?.stringValue)
             DuduLog.networkFailure("session.watch.fail", error: failure)
-            await handleDisconnect(generation: eventGeneration, failure: failure)
+            // The computer said so on the connection, so the connection works: only this conversation is opened again, quietly (2026-12-14).
+            guard eventGeneration == generation, let sessionID = selectedSession?.id else { return }
+            if case .remote("NOT_FOUND") = failure { unavailableSessionID = sessionID }
+            currentWatchID = nil
+            conversationCursor = nil
+            scheduleWatchRetry(sessionID: sessionID, generation: eventGeneration, selection: sessionSelectionGeneration)
             return
         }
         let currentSelection = sessionSelectionGeneration
@@ -2807,6 +2917,7 @@ final class DuduStore: ObservableObject {
             ))
         }
         if goal != detail.goal { goal = detail.goal }
+        if handoffPending != detail.handoffPending { handoffPending = detail.handoffPending }
         let tasks = detail.todos ?? []
         if todos != tasks { todos = tasks }
         if queuedMessages != detail.queuedMessages {
@@ -2817,7 +2928,6 @@ final class DuduStore: ObservableObject {
         let observed = observedSubmissionIds
         observedSendingSubmissionIDs.formUnion(observed.intersection(sendingSubmissionIDs))
         if !observedSendingSubmissionIDs.isEmpty { resumeSendConnectionWaiters() }
-        submittedDrafts.removeAll { $0.target == selectedDraftTarget && $0.requestID.map(observed.contains) == true }
         if let target = selectedDraftTarget, let submissions = submissionsByTarget[target],
            submissions.contains(where: { observed.contains($0.requestId) }) {
             setSubmissions(submissions.filter { !observed.contains($0.requestId) }, for: target)
@@ -2982,11 +3092,9 @@ final class DuduStore: ObservableObject {
         providers = snapshot.providers ?? []
         permissions = snapshot.permissions.map(PermissionLabels.localized)
         presets = snapshot.presets
-        let pendingDraftTargets = Set(submittedDrafts.map(\.target))
-        messageDrafts = messageDrafts.filter { $0.key.computerID != computer.id || pendingDraftTargets.contains($0.key) }
+        messageDrafts = messageDrafts.filter { $0.key.computerID != computer.id }
         for (sessionID, text) in snapshot.drafts {
-            let target = DraftTarget(computerID: computer.id, sessionID: sessionID)
-            if !pendingDraftTargets.contains(target) { messageDrafts[target] = text }
+            messageDrafts[DraftTarget(computerID: computer.id, sessionID: sessionID)] = text
         }
         isChoosingWorkspace = snapshot.isChoosingWorkspace
         recentConversationDetails = Array((snapshot.recentDetails ?? []).prefix(12)).map { detail in
@@ -3032,13 +3140,10 @@ final class DuduStore: ObservableObject {
               computerID == activeComputer?.id else { return }
         let detail = currentConversationDetail
         rememberCurrentConversation()
-        var drafts = Dictionary(uniqueKeysWithValues: messageDrafts.compactMap { target, text in
+        // Only what is still being written: a message that left the box is in the outbox, never in a draft (owner, 2026-12-15).
+        let drafts = Dictionary(uniqueKeysWithValues: messageDrafts.compactMap { target, text in
             target.computerID == computerID ? (target.sessionID, text) : nil
         })
-        for submitted in submittedDrafts.reversed() where submitted.target.computerID == computerID {
-            let sessionID = submitted.target.sessionID
-            drafts[sessionID] = submitted.recovery.restoring(before: drafts[sessionID])
-        }
         let snapshot = ConversationSnapshot(
             computerID: computerID, sessions: sessions, workspaces: workspaces, detail: detail,
             isChoosingWorkspace: isChoosingWorkspace, drafts: drafts,
@@ -3107,7 +3212,6 @@ final class DuduStore: ObservableObject {
     private func clearConversation() {
         persistConversation()
         assistantRelayRetry = nil
-        assistantRelayPending = nil
         isStoppingSession = false
         planCommandID = nil
         isChangingPlanMode = false
@@ -3133,6 +3237,7 @@ final class DuduStore: ObservableObject {
         conversationMarkdown = .empty
         transcriptRevision &+= 1
         goal = nil
+        handoffPending = nil
         todos = []
         queuedMessages = []
         updatingQueueItemID = nil

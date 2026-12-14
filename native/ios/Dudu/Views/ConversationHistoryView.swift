@@ -6,6 +6,8 @@ enum ConversationHistoryItem: Identifiable, Equatable {
     case message(ChatMessage)
     case approval(Approval, isResponding: Bool)
     case questions(ConversationQuestions)
+    /// 待交接: another agent is chosen and no message has carried it yet, after the last message (the Desktop's row).
+    case handoffPending(TranscriptHandoff)
 
     var id: String {
         switch self {
@@ -14,6 +16,7 @@ enum ConversationHistoryItem: Identifiable, Equatable {
         case let .message(message): return "message:\(message.id)"
         case let .approval(approval, _): return "approval:\(approval.id)"
         case let .questions(questions): return "questions:\(questions.id)"
+        case .handoffPending: return "handoff-pending"
         }
     }
 
@@ -147,7 +150,9 @@ struct ConversationHistoryView<Content: View>: View {
         // In a List a button with the automatic style takes the whole row; in the ScrollView the rows came from it was borderless.
         .buttonStyle(.borderless)
         .background {
-            ChatReadingRowMarker(key: .cell(item.id), owner: scroll.readingPosition)
+            ChatReadingRowMarker(
+                key: .cell(item.id), owner: scroll.readingPosition,
+                paddingTop: item.id == items.first?.id ? topInset : 0, paddingBottom: item.id == items.last?.id ? bottomInset : 0)
         }
         .chatBehaviorProbe(.row(item.id))
     }

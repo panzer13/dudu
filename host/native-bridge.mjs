@@ -1,7 +1,9 @@
+import { modelBadge } from './model-badge.mjs';
 import { codexSpeedOptions } from './providers/codex-speed.mjs';
 import { nativeLabels, nativeText } from './native-locale.mjs';
 import { randomUUID } from 'node:crypto';
 import { Buffer } from 'node:buffer';
+import { isDeepStrictEqual } from 'node:util';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { createNativeBoard, NATIVE_BOARD_METHODS } from './native-board.mjs';
 import { createNativeSettings, NATIVE_SETTINGS_METHODS } from './native-settings.mjs';
@@ -252,13 +254,13 @@ export function createTypertRpcAdapter({ gateway, peer, diagnostics, modelCatalo
           try { yield* source; }
           catch (error) {
             if (!signal?.aborted) diagnostics?.failure({ endpoint, stage: 'next', error });
-            throw safeCallError();
+            throw notFoundOr(error);
           }
         },
       };
     } catch (error) {
       if (!signal?.aborted) diagnostics?.failure({ endpoint, stage: mode === 'stream' ? 'open' : 'invoke', error });
-      throw safeCallError();
+      throw notFoundOr(error);
     }
   };
   return Object.freeze({
@@ -308,6 +310,14 @@ function safeCallError() {
   return new NativeBridgeError('UPSTREAM_UNAVAILABLE');
 }
 
+// DSH says when it does not have a conversation (`session/not-found`, `subagent/not-found`, its RemoteError codes): the phone is told `NOT_FOUND`, without asking DSH's list of
+// conversations (2026-12-14). Anything else stays the safe `UPSTREAM_UNAVAILABLE`.
+const DSH_NOT_FOUND = new Set(['session/not-found', 'subagent/not-found']);
+function notFoundOr(error) {
+  const code = error?.code ?? error?.cause?.code;
+  return DSH_NOT_FOUND.has(code) ? new NativeBridgeError('NOT_FOUND') : safeCallError();
+}
+
 function createRemote(rpc) {
   if (!rpc || typeof rpc.call !== 'function' || typeof rpc.open !== 'function') {
     throw new TypeError('Native bridge requires the authenticated DSH Remote RPC client.');
@@ -317,14 +327,14 @@ function createRemote(rpc) {
       try { return unwrap(await rpc.call('/api', endpoint, ...args)); }
       catch (error) {
         if (error instanceof NativeBridgeError) throw error;
-        throw safeCallError();
+        throw notFoundOr(error);
       }
     },
     async open(endpoint, ...args) {
       try { return unwrap(await rpc.open('/api', endpoint, ...args)); }
       catch (error) {
         if (error instanceof NativeBridgeError) throw error;
-        throw safeCallError();
+        throw notFoundOr(error);
       }
     },
   };
@@ -1271,6 +1281,8 @@ function detailFrom(state, { transcript = false, changeCounts, sessionActivity, 
     ...(transcript ? { transcript: transcriptFrom(state, changeCounts, videoLinks, handoffOf) } : {}),
     ...(goalFrom(values) ? { goal: goalFrom(values) } : {}),
     ...(todosFrom(values) ? { todos: todosFrom(values) } : {}),
+    // Optional, only while another agent is chosen and nothing has carried the switch yet (conversation.handoff.pending): the Desktop's 待交接 row.
+    ...(state.handoffPending ? { handoffPending: state.handoffPending } : {}),
     queuedMessages: queueFrom(values),
     canceledRequestIds: [...state.canceledRequestIds],
     questions: questionsFrom(values, state.summary.id, approvablePlanReview),
@@ -1459,7 +1471,8 @@ function applyProjection(state, key, value, seq) {
   return true;
 }
 
-function applyControlFrame(state, frame, sessionId) {
+/** Exported for its test: DSH's control frames of both shapes (0.2.1 and 0.2.2+). */
+export function applyControlFrame(state, frame, sessionId) {
   if (frame?.type === 'baseline') {
     const baseline = frame.value?.projections?.[sessionId];
     if (!isRecord(baseline?.values) || !Number.isFinite(baseline.asOfSeq)) return false;
@@ -1476,6 +1489,16 @@ function applyControlFrame(state, frame, sessionId) {
     }
     return changed;
   } else if (frame?.type === 'projection' && frame.sessionId === sessionId) {
+    // DSH 0.2.2 and newer send every key an event changed in one frame (`changes: [{ key, val }]`); 0.2.1 sent one key per frame
+    // (`key`, `value`). Reading only the old shape dropped every live change of the task list, the goal and the queue: a phone saw
+    // them only when it opened the conversation again (owner, 2026-12-15).
+    if (Array.isArray(frame.changes)) {
+      let changed = false;
+      for (const change of frame.changes) {
+        if (isRecord(change) && applyProjection(state, change.key, change.val, frame.seq)) changed = true;
+      }
+      return changed;
+    }
     return applyProjection(state, frame.key, frame.value, frame.seq);
   }
   return false;
@@ -1729,6 +1752,7 @@ function mapModelCatalog(result) {
         name: text(model.name, 300) || model.id,
         sourceID: group.id,
         sourceName: text(group.name, 300) || group.id,
+        ...modelBadge(model.badge),
         ...mapEfforts(model),
       });
     }
@@ -1756,7 +1780,7 @@ const phoneSource = (connection, how) => ({
   how,
 });
 
-export function createNativeBridge({ rpc, pages, navigation, conversationReads, fileTransfers, questionBridge, codexSpeed, sessionActivity, acknowledgeRead, sessionSearch, assistantConversation, assistant, board, duduPages, notifications, foreground, submission, handoffs, onBoardUpdate, boardJournalFolder }) {
+export function createNativeBridge({ rpc, pages, navigation, conversationReads, fileTransfers, questionBridge, codexSpeed, sessionActivity, acknowledgeRead, sessionSearch, assistantConversation, assistant, board, duduPages, notifications, foreground, submission, handoffs, pendingHandoff, onBoardUpdate, boardJournalFolder }) {
   // What a phone is told of an agent switch (host/providers/handoff/store.mjs): the agents only, named as the plugin names them.
   const handoffOf = typeof handoffs?.requestHandoff === 'function' ? (requestId) => phoneHandoff(handoffs.requestHandoff(requestId)) : undefined;
   const remote = createRemote(rpc);
@@ -2027,11 +2051,33 @@ export function createNativeBridge({ rpc, pages, navigation, conversationReads, 
     return rows.map((row) => enrichSessionRow(presentedRow(row)));
   }
 
+  // Opening a conversation reads the conversation, not the list of conversations (owner, 2026-12-14: 「打开会话不就进入会话详情了吗？和列表有什么关系」). The list only adds what
+  // the list knows of it (its project, pin, archive, time) from a row the bridge already holds. Before, a conversation that was not in the held list waited for DSH's list,
+  // and a busy DSH that did not answer within SESSION_ROWS_WAIT_MS left an older list without a conversation made 20 minutes before: the phone was told it did not exist.
+  // A conversation that does not exist is told by DSH itself (`notFoundOr`).
   async function sessionSummary(sessionId) {
-    const row = await findSessionRow(sessionId);
-    if (!row) fail('NOT_FOUND');
+    const held = sessionRowsCache?.find((item) => (item.sessionId ?? item.id) === sessionId);
+    if (!sessionRowsFlight && (!held || Date.now() - sessionRowsCacheAt >= SESSION_ROWS_CACHE_MS)) requestSessionRows().catch(() => {});
+    // Without a row, whether it runs is asked of DSH's agent of the session (as a message from the phone is), and its project, pin and archive of DSH's workspace layout.
+    let running = false;
+    if (!held) { try { running = submission?.running?.(sessionId) === true; } catch { running = false; } }
+    const row = enrichSessionRow(held ?? { sessionId, ...(running ? { running: true } : {}) });
     // Keep the workspace path for file-link resolution in the watch state.
-    return { ...summaryFrom(await presentationRow(row)), cwd: row.cwd };
+    return { ...summaryFrom(held ? await presentationRow(row) : presentedRow(row)), cwd: row.cwd };
+  }
+
+  const isSnapshotFrame = (frame) => isRecord(frame) && frame.type === 'snapshot';
+  // The first frame of a conversation's stream. DSH refuses one it does not have (`notFoundOr`): the phone is told NOT_FOUND; a stream that gives nothing is a DSH that did not answer.
+  async function firstFollowFrame(stream) {
+    const first = await stream.next();
+    if (first.done || !isSnapshotFrame(first.value)) throw safeCallError();
+    return first.value;
+  }
+
+  // The folder a watched conversation works in, for the pictures, videos and files it names: what it was opened with, then its own projection; DSH's list only when
+  // neither says (a picture waited for a busy DSH's list before, 2026-12-14).
+  async function watchedFolder(watched) {
+    return watched.state.summary?.cwd ?? watched.state.values.workingDirectory ?? (await findSessionRow(watched.sessionId))?.cwd;
   }
 
   function invalidateListForState(sessionId, state) {
@@ -2056,9 +2102,7 @@ export function createNativeBridge({ rpc, pages, navigation, conversationReads, 
       turnWindow: { minMessages: 50, minTurns: 2 },
     }, AbortSignal.timeout(30_000)));
     try {
-      const first = await stream.next();
-      if (first.done) throw new NativeBridgeError('UPSTREAM_UNAVAILABLE');
-      const snapshot = firstSessionFrame(first.value);
+      const snapshot = await firstFollowFrame(stream);
       const state = emptySessionState(summary, options.compactTools, options.compactToolReferences, options.compactThinking);
       installSnapshot(state, snapshot, sessionId);
       invalidateListForState(sessionId, state);
@@ -2117,6 +2161,8 @@ export function createNativeBridge({ rpc, pages, navigation, conversationReads, 
     }, abort.signal));
     const state = emptySessionState(summary, Boolean(synchronized), options.compactToolReferences, options.compactThinking);
     let publishTimer;
+    let pendingReads = 0;
+    const wantsPending = typeof pendingHandoff === 'function' && understands(connection.client, 'conversation.handoff.pending');
     let controlStream;
     let releaseQuestionWatch;
     let releaseGroupWatch;
@@ -2144,9 +2190,9 @@ export function createNativeBridge({ rpc, pages, navigation, conversationReads, 
     let initial;
     try {
       if (!connection.setWatch(cancel, watchGeneration)) fail('UPSTREAM_UNAVAILABLE');
-      const first = await stream.next();
-      if (first.done || !isActive()) fail('UPSTREAM_UNAVAILABLE');
-      installSnapshot(state, firstSessionFrame(first.value), sessionId);
+      const snapshot = await firstFollowFrame(stream);
+      if (!isActive()) fail('UPSTREAM_UNAVAILABLE');
+      installSnapshot(state, snapshot, sessionId);
       if (synchronized && params.anchor > state.conversation.cursor) fail('UPSTREAM_UNAVAILABLE');
       if (synchronized && params.anchor >= 0 && !state.entries.some((entry) => entry.seq === params.anchor)) {
         // A long tool run can push the board's last message out of the recent
@@ -2201,6 +2247,7 @@ export function createNativeBridge({ rpc, pages, navigation, conversationReads, 
         publishTimer = undefined;
         if (isActive()) {
           try {
+            void refreshPending();
             invalidateListForState(sessionId, state);
             if (sync) {
               sync.changed();
@@ -2220,7 +2267,20 @@ export function createNativeBridge({ rpc, pages, navigation, conversationReads, 
     // The model answered and only background work keeps the turn open, or that work ended: the phone draws the turn again (`backgroundOnly`).
     releaseForegroundWatch = foreground?.onChange?.((id) => { if (id === sessionId) schedulePublish(); });
     // A handoff is recorded a moment after its message arrives: the phone draws the conversation again when it is.
-    releaseHandoffWatch = options.handoffOf ? handoffs?.onChange?.((id) => { if (id === sessionId) schedulePublish(); }) : undefined;
+    releaseHandoffWatch = options.handoffOf || wantsPending ? handoffs?.onChange?.((id) => { if (id === sessionId) schedulePublish(); }) : undefined;
+    // 待交接 (conversation.handoff.pending): read again whenever the conversation is drawn again (a change of agent is one of its changes, a handoff that is delivered another),
+    // and drawn again when it changed. The latest read wins.
+    async function refreshPending() {
+      if (!wantsPending) return;
+      const token = ++pendingReads;
+      let next;
+      try { next = phoneHandoff(await pendingHandoff(sessionId)) ?? null; } catch { return; }
+      if (token !== pendingReads || !isActive()) return;
+      if (isDeepStrictEqual(next, state.handoffPending ?? null)) return;
+      state.handoffPending = next ?? undefined;
+      schedulePublish();
+    }
+    void refreshPending();
     void (async () => {
       try {
         const control = streamHandle(await remote.open('session/control', abort.signal));
@@ -2375,8 +2435,8 @@ export function createNativeBridge({ rpc, pages, navigation, conversationReads, 
       return payload;
     }
     if (params.source !== undefined) {
-      const [event, row] = await Promise.all([eventAt(watched, params.seq), findSessionRow(sessionId)]);
-      const path = markdownImagePath(event, params.source, row?.cwd ?? watched.state.values.workingDirectory, (commandId) => groupOf(commandId));
+      const [event, cwd] = await Promise.all([eventAt(watched, params.seq), watchedFolder(watched)]);
+      const path = markdownImagePath(event, params.source, cwd, (commandId) => groupOf(commandId));
       assertCurrent();
       const file = await readConversation('file', { path });
       assertCurrent();
@@ -2452,8 +2512,8 @@ export function createNativeBridge({ rpc, pages, navigation, conversationReads, 
     if (params.source !== undefined) {
       if (params.attachmentId !== undefined) fail('BAD_REQUEST');
       if (!understands(connection.client, 'conversation.video-links')) fail('UNSUPPORTED');
-      const [event, row] = await Promise.all([eventAt(watched, params.seq), findSessionRow(watched.sessionId)]);
-      const path = markdownVideoPath(event, params.source, row?.cwd ?? watched.state.values.workingDirectory);
+      const [event, cwd] = await Promise.all([eventAt(watched, params.seq), watchedFolder(watched)]);
+      const path = markdownVideoPath(event, params.source, cwd);
       assertCurrent();
       source = await files.videoSource({ id: watched.sessionId, path });
     } else {
@@ -2795,12 +2855,12 @@ export function createNativeBridge({ rpc, pages, navigation, conversationReads, 
         }
         case 'session.file': {
           const watched = watchedSession(connection, params.id);
-          const [event, call, row] = await Promise.all([
+          const [event, call, cwd] = await Promise.all([
             eventAt(watched, params.seq),
             params.kind === 'produced' ? eventAt(watched, params.callSeq) : undefined,
-            findSessionRow(params.id),
+            watchedFolder(watched),
           ]);
-          const path = deliveredPath(event, call, params, row?.cwd ?? watched.state.values.workingDirectory);
+          const path = deliveredPath(event, call, params, cwd);
           stillWatched(connection, watched);
           const result = await readConversation('file', { path });
           stillWatched(connection, watched);

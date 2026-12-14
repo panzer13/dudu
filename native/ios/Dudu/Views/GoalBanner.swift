@@ -19,13 +19,11 @@ struct GoalBanner: View {
     }
 
     var body: some View {
-        Color.clear
-            .frame(height: 44)
-            .overlay(alignment: .bottom) {
-                panel
-                    .fixedSize(horizontal: false, vertical: true)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { panelHeight = $0 }
-            }
+        // Its real height in the bar: drawn upwards from a 44 pt slot it lay outside the bar, where a phone gets no touch, and pushed the task
+        // card there too (owner, 2026-12-15). What it adds when open is reported so that the history's inset leaves it out.
+        panel
+            .fixedSize(horizontal: false, vertical: true)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { panelHeight = $0 }
             .onChange(of: overlayHeight, initial: true) { _, height in
                 onOverlayHeightChange(height)
             }
@@ -35,6 +33,8 @@ struct GoalBanner: View {
     private var overlayHeight: CGFloat {
         expanded ? max(0, panelHeight - 44) : 0
     }
+
+    private static let firstLineInset = max(0, (22 - UIFont.systemFont(ofSize: 14).lineHeight) / 2)
 
     private var panel: some View {
         HStack(alignment: .top, spacing: 0) {
@@ -50,6 +50,8 @@ struct GoalBanner: View {
                         .lineLimit(expanded ? 12 : 1)
                         .truncationMode(.tail)
                         .multilineTextAlignment(.leading)
+                        // The first line is centred on the icon's 22 pt row; top-aligned it sat about 3 pt high (owner, 2026-12-15).
+                        .padding(.top, Self.firstLineInset)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .padding(.leading, 14)
@@ -95,8 +97,8 @@ struct GoalBanner: View {
             .accessibilityLabel(L10n.text("目标操作"))
             .accessibilityIdentifier("goal.menu")
         }
-        .background(DuduStyle.chatPanel, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(DuduStyle.chatBorder, lineWidth: 0.5))
+        // The system's own glass, as the to-do cards and the composer (owner, 2026-12-14).
+        .duduGlass(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 }
 

@@ -235,60 +235,67 @@ final class CoreStoreTests: XCTestCase {
         completion.reset()
     }
 
-    func testComposerHandoffKeepsRecoveryUntilTheSendSucceeds() async throws {
+    func testSentMessageWaitsInTheOutboxAndNeverInTheDraft() async throws {
         let transport = StoreTransportFixture()
         let cache = MemoryConversationStorage()
-        let store = DuduStore(repository: StoreComputerFixture(), client: transport, conversationStorage: cache)
+        let outbox = MemoryOutboxStorage()
+        let store = DuduStore(repository: StoreComputerFixture(), client: transport, conversationStorage: cache, outboxStorage: outbox)
         await store.start()
         let target = DraftTarget(computerID: "local-fixture", sessionID: "a")
         store.messageDrafts[target] = "first request"
         await transport.holdNextRequest("session.send")
-        let sending = Task {
-            try await store.send(text: "first request", draftText: "first request") {
-                store.messageDrafts[target] = nil
-            }
+        try await store.send(text: "first request") {
+            store.messageDrafts[target] = nil
         }
         await transport.waitForRequest("session.send")
         XCTAssertNil(store.messageDrafts[target], "The submitted text no longer belongs to the composer.")
         XCTAssertEqual(store.displayedTranscriptRows.count, 1)
+        XCTAssertFalse(store.isSending, "The box is free while the message is on its way.")
         store.messageDrafts[target] = "new draft"
         await store.flushConversationCache()
+        await store.flushOutbox()
         let pending = await cache.load(for: target.computerID)
-        XCTAssertEqual(pending?.drafts[target.sessionID], "first request\nnew draft")
+        XCTAssertEqual(pending?.drafts[target.sessionID], "new draft", "A sent message is never kept as a draft.")
+        let waiting = await outbox.load(for: target.computerID)
+        XCTAssertEqual(waiting.map(\.text), ["first request"])
         await transport.finishRequest("session.send")
-        try await sending.value
+        await store.waitForDeliveries()
+        await store.flushOutbox()
+        let delivered = await outbox.load(for: target.computerID)
+        XCTAssertTrue(delivered.isEmpty)
         XCTAssertEqual(store.messageDrafts[target], "new draft")
-        await store.flushConversationCache()
-        let delivered = await cache.load(for: target.computerID)
-        XCTAssertEqual(delivered?.drafts[target.sessionID], "new draft")
     }
 
-    func testFailedSendRestoresItsOwnDraftWithoutOverwritingTheSelectedConversation() async throws {
+    func testRefusedSendStaysPendingAndGoesAgainWithItsIdentity() async throws {
         let transport = StoreTransportFixture()
         let store = DuduStore(repository: StoreComputerFixture(), client: transport)
+        store.refusedResendSeconds = 0.01
         await store.start()
         let target = DraftTarget(computerID: "local-fixture", sessionID: "a")
         store.messageDrafts[target] = "first request"
         await transport.failNextRequest("session.send", with: .remote("UPSTREAM_ERROR"))
         await transport.holdNextRequest("session.send")
-        let sending = Task {
-            try await store.send(text: "first request", draftText: "first request") {
-                store.messageDrafts[target] = nil
-            }
+        try await store.send(text: "first request") {
+            store.messageDrafts[target] = nil
         }
         await transport.waitForRequest("session.send")
         store.messageDrafts[target] = "next request"
         await store.selectSession(session("b"))
         let other = DraftTarget(computerID: target.computerID, sessionID: "b")
         store.messageDrafts[other] = "another conversation"
+        await transport.holdNextRequest("session.send")
         await transport.finishRequest("session.send")
-        do {
-            try await sending.value
-            XCTFail("Expected a failed send")
-        } catch {}
-        XCTAssertEqual(store.messageDrafts[target], "first request\nnext request")
+        await transport.waitForRequest("session.send")
+        let attempts = await transport.sendParams()
+        XCTAssertEqual(attempts.count, 2)
+        XCTAssertEqual(attempts.first, attempts.last, "The refused message goes again as it was, with the same id.")
+        XCTAssertEqual(store.messageDrafts[target], "next request", "Nothing goes back into the box.")
         XCTAssertEqual(store.messageDrafts[other], "another conversation")
         XCTAssertEqual(store.selectedSession?.id, "b")
+        XCTAssertNil(store.error, "A refused message says nothing.")
+        await transport.finishRequest("session.send")
+        await store.waitForDeliveries()
+        store.suspend()
     }
 
     func testAnObservedQueueItemIsNotRestoredWhenItsSendReceiptIsLost() async throws {
@@ -302,7 +309,7 @@ final class CoreStoreTests: XCTestCase {
         await transport.failNextRequest("session.send", with: .resultUnknown)
         await transport.holdNextRequest("session.send")
         let sending = Task {
-            try await store.send(text: "next", draftText: "next") {
+            try await store.send(text: "next") {
                 store.messageDrafts[target] = nil
             }
         }
@@ -329,7 +336,7 @@ final class CoreStoreTests: XCTestCase {
         await transport.holdNextRequest("session.send")
         let sending = Task { try await store.send(text: "continue") }
         await transport.waitForRequest("session.send")
-        XCTAssertTrue(store.isSending)
+        XCTAssertFalse(store.isSending, "The box is free while the message is on its way.")
         // The computer may take seconds to answer: its pending message is visible immediately, before admission.
         guard case let .user(pendingRow) = try XCTUnwrap(store.displayedTranscriptRows.last) else { return XCTFail("Missing the pending message") }
         XCTAssertEqual(pendingRow.text, "continue")
@@ -340,7 +347,7 @@ final class CoreStoreTests: XCTestCase {
         let shown = try XCTUnwrap(store.displayedTranscriptRows.last)
         await transport.finishRequest("session.send")
         try await sending.value
-        XCTAssertFalse(store.isSending)
+        await store.waitForDeliveries()
         let echo = try XCTUnwrap(store.displayedTranscriptRows.last)
         XCTAssertEqual(echo.id, shown.id, "The receipt changes nothing about what is shown.")
         XCTAssertEqual(store.displayedTranscriptRows.count, 1, "and does not show it twice.")
@@ -992,19 +999,19 @@ final class CoreStoreTests: XCTestCase {
         let observation = store.$acceptedSubmissions.filter { !$0.isEmpty }.prefix(1)
             .sink { _ in visible.fulfill() }
         let sending = Task {
-            try await store.send(text: "send when connected", draftText: "send when connected") {
+            try await store.send(text: "send when connected") {
                 store.messageDrafts[target] = nil
             }
         }
         await fulfillment(of: [visible], timeout: 2)
         let submission = try XCTUnwrap(store.acceptedSubmissions.first)
-        XCTAssertTrue(store.isSending)
+        XCTAssertFalse(store.isSending, "The box is free while the message waits.")
         XCTAssertNil(store.error)
         let offlineSends = await transport.requestCount("session.send")
         XCTAssertEqual(offlineSends, 0, "A disconnected route must not receive a request.")
         await store.flushConversationCache()
         let recovery = await cache.load(for: target.computerID)
-        XCTAssertEqual(recovery?.drafts[target.sessionID], "send when connected")
+        XCTAssertNil(recovery?.drafts[target.sessionID], "A message on its way is never a draft.")
 
         store.suspend()
         XCTAssertEqual(store.acceptedSubmissions.first?.requestId, submission.requestId)
@@ -1040,7 +1047,7 @@ final class CoreStoreTests: XCTestCase {
         let observation = store.$acceptedSubmissions.filter { !$0.isEmpty }.prefix(1)
             .sink { _ in visible.fulfill() }
         let sending = Task {
-            try await store.send(text: "keep sending", attachments: images, files: files, draftText: "keep sending") {
+            try await store.send(text: "keep sending", attachments: images, files: files) {
                 store.messageDrafts[target] = nil
             }
         }
@@ -1051,9 +1058,8 @@ final class CoreStoreTests: XCTestCase {
         XCTAssertFalse(store.isSending)
         await store.selectSession(session("a"))
         XCTAssertEqual(store.acceptedSubmissions, [original], "Navigation must retain the message and attachments.")
-        XCTAssertTrue(store.isSending)
         XCTAssertNil(store.messageDrafts[target], "An in-flight message cannot reappear in the composer.")
-        guard store.isSending, store.acceptedSubmissions.first?.requestId == original.requestId else {
+        guard store.acceptedSubmissions.first?.requestId == original.requestId else {
             _ = try? await sending.value
             observation.cancel()
             store.suspend()
@@ -1062,7 +1068,7 @@ final class CoreStoreTests: XCTestCase {
         await store.selectSession(session("b"))
         await store.flushConversationCache()
         let recovery = await cache.load(for: target.computerID)
-        XCTAssertEqual(recovery?.drafts[target.sessionID], "keep sending", "Crash recovery still retains the original text.")
+        XCTAssertNil(recovery?.drafts[target.sessionID], "The message waits in the outbox, never in the draft.")
 
         await transport.holdNextRequest("session.send")
         let reconnect = Task { await store.reconnect() }
@@ -1131,7 +1137,7 @@ final class CoreStoreTests: XCTestCase {
             await transport.holdNextRequest("session.send")
             let sending = Task { () -> DuduFailure? in
                 do {
-                    try await store.send(text: "keep this draft", draftText: "keep this draft") {
+                    try await store.send(text: "keep this draft") {
                         store.messageDrafts[target] = nil
                     }
                     return nil
@@ -1145,9 +1151,9 @@ final class CoreStoreTests: XCTestCase {
             await transport.finishRequest("session.send")
             if switchComputer {
                 let failure = await sending.value
-                XCTAssertEqual(failure, .resultUnknown)
-                XCTAssertTrue(store.acceptedSubmissions.isEmpty)
-                XCTAssertEqual(store.messageDrafts[target], "keep this draft")
+                XCTAssertNil(failure)
+                XCTAssertTrue(store.acceptedSubmissions.isEmpty, "Another computer does not show it.")
+                XCTAssertNil(store.messageDrafts[target], "It waits in its own computer's outbox, never in the box.")
                 XCTAssertNil(store.error, "An earlier computer's failure must not appear here.")
                 let sends = await transport.requestCount("session.send")
                 XCTAssertEqual(sends, 1)
@@ -1159,7 +1165,6 @@ final class CoreStoreTests: XCTestCase {
                 XCTAssertEqual(retriedParams.count, 2)
                 XCTAssertEqual(retriedParams.first, retriedParams.last, "Retry the same identified input, including attachments.")
                 XCTAssertEqual(store.acceptedSubmissions.count, 1)
-                XCTAssertTrue(store.isSending)
                 XCTAssertNil(store.error)
                 await transport.finishRequest("session.send")
                 let failure = await sending.value
@@ -1175,7 +1180,7 @@ final class CoreStoreTests: XCTestCase {
         }
     }
 
-    func testOfflineSendRestoresTheDraftWhenPairingIsRejected() async throws {
+    func testOfflineSendStaysPendingWhenPairingIsRejected() async throws {
         let transport = StoreTransportFixture()
         let store = DuduStore(repository: StoreComputerFixture(), client: transport)
         await store.start()
@@ -1184,20 +1189,14 @@ final class CoreStoreTests: XCTestCase {
         let visible = expectation(description: "The offline input is visible.")
         let observation = store.$acceptedSubmissions.filter { !$0.isEmpty }.prefix(1)
             .sink { _ in visible.fulfill() }
-        let sending = Task { () -> DuduFailure? in
-            do {
-                try await store.send(text: "keep this", draftText: "keep this")
-                return nil
-            } catch { return error as? DuduFailure }
-        }
+        try await store.send(text: "keep this")
         await fulfillment(of: [visible], timeout: 2)
         await transport.failConnections(with: .remote("AUTH_FAILED"))
         await store.reconnect()
-        let failure = await sending.value
-        XCTAssertEqual(failure, .remote("AUTH_FAILED"))
-        XCTAssertTrue(store.acceptedSubmissions.isEmpty)
+        await store.waitForDeliveries()
+        XCTAssertEqual(store.acceptedSubmissions.map(\.text), ["keep this"], "It stays in the conversation until it can be sent.")
         XCTAssertFalse(store.isSending)
-        XCTAssertEqual(store.messageDrafts[target], "keep this")
+        XCTAssertNil(store.messageDrafts[target], "Nothing goes back into the box.")
         let sends = await transport.requestCount("session.send")
         XCTAssertEqual(sends, 0)
         observation.cancel()

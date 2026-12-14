@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Check, LoaderCircle, Search } from 'lucide-react';
-import { Command, CommandEmpty, CommandInput, CommandItem, CommandList, CommandSeparator } from '../components/command.jsx';
+import { Command, CommandEmpty, CommandInput, CommandList, CommandSeparator } from '../components/command.jsx';
+import { ModelRows } from './ModelChoiceList.jsx';
 import { cn } from '../lib/cn.js';
 import { T } from '../strings.js';
 import { AgentAvatar } from './icons.jsx';
@@ -41,15 +42,11 @@ export function AgentModelChoices({ issue, request, onSelect }) {
         {loading
           ? <div className="flex h-16 items-center justify-center"><LoaderCircle className="size-4 animate-spin text-muted-foreground" /></div>
           : <CommandEmpty>{T.searchPage.noResults}</CommandEmpty>}
-        {models.map((item) => <CommandItem key={item.id} value={`${item.name} ${item.id}`}
-          onSelect={() => {
-            const next = { provider: item.provider, model: item.model, ...(item.defaultEffort ? { reasoningEffort: item.defaultEffort } : {}) };
-            select(next);
-            if (!item.efforts.length) onSelect(agent, project, next, item.name);
-          }}>
-          <span className="min-w-0 flex-1 truncate">{item.name}</span>
-          {model?.id === item.id && <Check className="ml-auto" aria-hidden="true" />}
-        </CommandItem>)}
+        <ModelRows models={models} selectedId={model?.id} onSelect={(item) => {
+          const next = { provider: item.provider, model: item.model, ...(item.defaultEffort ? { reasoningEffort: item.defaultEffort } : {}) };
+          select(next);
+          if (!item.efforts.length) onSelect(agent, project, next, item.name);
+        }} />
       </CommandList>
     </Command>
     {efforts.length > 0 && <div className="w-[168px] shrink-0 border-l p-1.5">

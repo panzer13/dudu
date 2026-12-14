@@ -21,7 +21,12 @@ export function installIssueHeader(ctx, h) {
         [PANEL_BODY]: { kind: 'single', scope: 'session' },
       },
     }, SessionPanelPopover);
-    const toggle = mirrorNativeSlot(ctx, h, 'conversation.session.header.utilities', PANEL_TOGGLE, undefined,
+    const toggle = mirrorNativeSlot(ctx, h, 'conversation.session.header.utilities', PANEL_TOGGLE,
+      (NativeToggle, { triggerRef, ...props }) => (
+        <div ref={triggerRef} className="dudu-host-conversation shrink-0" data-dudu-session-header-action="session-panel">
+          <NativeToggle {...props} />
+        </div>
+      ),
       entry => entry.options.id === 'session-panel');
     const body = mirrorNativeSlot(ctx, h, 'conversation.chat.aside', PANEL_BODY, undefined,
       entry => Boolean(entry.children?.['conversation.session.panel.section']));
@@ -63,6 +68,13 @@ function SessionPanelPopover({ sessionId, renderSlot, onNavigate }) {
   const surface = useRef(null);
   const close = useCallback(() => setOpen(false), []);
   useEffect(() => { setOpen(false); }, [sessionId]);
+
+  const bindTrigger = useCallback((element) => {
+    trigger.current = element;
+    const glyph = element?.querySelector('[data-session-panel-toggle] use[href="#dsw-icon-flat-list-outline-regular"]');
+    const medium = glyph?.ownerDocument.getElementById('dsw-icon-flat-list-outline-medium');
+    if (medium) glyph.setAttribute('href', `#${medium.id}`);
+  }, []);
 
   // 5 px under the toggle button, aligned to its right edge and clamped inside the viewport.
   useLayoutEffect(() => {
@@ -111,9 +123,7 @@ function SessionPanelPopover({ sessionId, renderSlot, onNavigate }) {
   // but never register a second dock probe or toggle the main conversation's persistent docking preference.
   const useVisibility = (select) => select({ pinned: open, overlay: null });
   return <>
-    <div ref={trigger} className="shrink-0" data-dudu-session-header-action="session-panel">
-      {renderSlot(PANEL_TOGGLE, { useVisibility, useDockable: () => true, toggle: () => setOpen((value) => !value) })}
-    </div>
+    {renderSlot(PANEL_TOGGLE, { triggerRef: bindTrigger, useVisibility, useDockable: () => true, toggle: () => setOpen((value) => !value) })}
     {open && createPortal(
       <Scope floating>
         <div ref={surface} data-dudu-session-panel="" data-window-drag-exclude="" className="dudu-host-conversation dudu-session-panel-popover">

@@ -13,11 +13,11 @@ import { createWebPageHttp } from '../../../host/web-page-http.mjs';
 import { randomUUID, createHash, createHmac } from 'node:crypto';
 
 export const FIXTURE_TOKEN = 'f'.repeat(43);
-const COMPUTER = { id: 'android-e2e', name: 'Fixture Mac' };
+const DEFAULT_COMPUTER = { id: 'android-e2e', name: 'Fixture Mac' };
 const PROJECT = { name: 'dudu', path: '/fixture/dudu' };
 const fail = (code) => { throw Object.assign(new Error(code), { code }); };
 
-export async function startAndroidFixture({ port = 0, reviewResponses = {} } = {}) {
+export async function startAndroidFixture({ port = 0, reviewResponses = {}, computer: COMPUTER = DEFAULT_COMPUTER } = {}) {
   let issues, api, home, board, tasks, inbox, settings;
   let requests = [];
   let sendAttempts = [];
@@ -26,6 +26,7 @@ export async function startAndroidFixture({ port = 0, reviewResponses = {} } = {
   let activity = new Map();
   let watches = new Map();
   let failNextSend = false;
+  let failSends = 0, failWatches = 0, missingWatch = false, slowSend = 0;
   let loseNextSendReply = false;
   let failHome = false;
   let rejectCreate = false;
@@ -37,7 +38,7 @@ export async function startAndroidFixture({ port = 0, reviewResponses = {} } = {
     await tasks?.close();
     home?.close(); issues?.close();
     requests = []; sendAttempts = []; cleanedIssues = []; messages = new Map(); watches = new Map(); activity = new Map();
-    failNextSend = false; loseNextSendReply = false; failHome = false; rejectCreate = false;
+    failNextSend = false; failSends = 0; failWatches = 0; missingWatch = false; slowSend = 0; loseNextSendReply = false; failHome = false; rejectCreate = false;
     rich = false; conflict = false; rejectSettings = false; richQuestions = true; richQueue = true;
     rules = { 'ASSIGN.md': 'Keep project assignment explicit.', 'TRIAGE.md': 'Existing rule.' };
     configurations = new Map();
@@ -232,6 +233,8 @@ export async function startAndroidFixture({ port = 0, reviewResponses = {} } = {
       if (method === 'session.command') return { kind: 'error' };
       if (method === 'assistant.open') return { id: 'fixture-assistant' };
       if (method === 'session.watch') {
+        if (missingWatch) fail('NOT_FOUND');
+        if (failWatches > 0) { failWatches--; fail('UPSTREAM_UNAVAILABLE'); }
         watches.set(connection.id, { id: params.id, watchId: params.watchId, connection });
         return detail(params.id, params.watchId);
       }
@@ -246,6 +249,8 @@ export async function startAndroidFixture({ port = 0, reviewResponses = {} } = {
       if (method === 'session.send') {
         sendAttempts.push(structuredClone(params));
         if (failNextSend) { failNextSend = false; fail('UPSTREAM_UNAVAILABLE'); }
+        if (failSends > 0) { failSends--; fail('UPSTREAM_UNAVAILABLE'); }
+        if (slowSend > 0) { const wait = slowSend; slowSend = 0; await new Promise(resolve => setTimeout(resolve, wait)); }
         const previous = messages.get(params.id) ?? [];
         if (!previous.some(message => message.requestId === params.requestId)) previous.push({
           id: params.requestId, requestId: params.requestId, role: 'user', text: params.text,
@@ -274,6 +279,15 @@ export async function startAndroidFixture({ port = 0, reviewResponses = {} } = {
       const flag = new URL(request.url, 'http://fixture.invalid').searchParams.get('flag');
       if (request.url.startsWith('/fixture/configure?') && request.method === 'POST') {
         if (flag === 'fail-send') failNextSend = true;
+        // Manual checks of a busy computer (2026-12-14): refuse the next n sends or opens, say a conversation does not exist, or end the open watches as DSH does.
+        const count = Number(new URL(request.url, 'http://fixture.invalid').searchParams.get('n') ?? 1);
+        if (flag === 'fail-sends') failSends = count;
+        if (flag === 'fail-watches') failWatches = count;
+        if (flag === 'slow-send') slowSend = count;
+        if (flag === 'missing-watch') missingWatch = true;
+        if (flag === 'recover-watch') { missingWatch = false; failWatches = 0; failSends = 0; }
+        if (flag === 'watch-failed') for (const watch of watches.values())
+          watch.connection.sendEvent('session.watch.failed', { watchId: watch.watchId, code: 'UPSTREAM_UNAVAILABLE' });
         if (flag === 'lose-send-reply') loseNextSendReply = true;
         if (flag === 'fail-home') failHome = true;
         if (flag === 'recover-home') failHome = false;

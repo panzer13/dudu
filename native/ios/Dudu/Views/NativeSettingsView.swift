@@ -773,13 +773,20 @@ private struct SettingsPageView: View {
     private func optionButton(_ option: SettingsOption, row: SettingsItem, selected: String) -> some View {
         Button { choose(row, option) } label: {
             if option.id == selected {
-                Label { Text(option.title) } icon: { Image(systemName: "checkmark") }
+                Label { optionTitle(option) } icon: { Image(systemName: "checkmark") }
             } else if let color = option.color.flatMap(Color.init(settingsHex:)) {
-                Label { Text(option.title) } icon: { Image(uiImage: Self.swatch(UIColor(color))).renderingMode(.original) }
+                Label { optionTitle(option) } icon: { Image(uiImage: Self.swatch(UIColor(color))).renderingMode(.original) }
             } else {
-                Text(option.title)
+                optionTitle(option)
             }
         }
+    }
+
+    /// The name and, as the line under it, the catalog's label of a model.
+    @ViewBuilder
+    private func optionTitle(_ option: SettingsOption) -> some View {
+        Text(option.title)
+        if let badge = option.badge { Text(badge.label) }
     }
 
     private static func swatch(_ color: UIColor) -> UIImage {

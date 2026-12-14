@@ -70,6 +70,23 @@ test('creation defaults come from the selected provider configuration, read in t
   assert.equal(requested.length, 1, 'what is kept is not read again');
 });
 
+test('each model carries its catalog group, and its badge as plain text with the Chinese entry and a known tone', async () => {
+  const badge = { text: { en: 'Promo', 'zh-CN': '限时' }, tone: 'info' };
+  const issueModels = createIssueModels({
+    models: async () => ({ groups: [
+      { id: 'deepseek-account', name: 'DeepSeek account', models: [{ id: 'a', name: 'A', badge }, { id: 'b', name: 'B', badge: { text: '1214', tone: 'odd' } }] },
+      { id: 'deepseek-api', models: [{ id: 'a', name: 'A', badge: { text: ' ' } }] },
+    ] }),
+    defaults: async () => null,
+  });
+  const { models } = await issueModels({ agent: 'deepseek', project });
+  assert.deepEqual(models.map((model: any) => [model.group, model.badge]), [
+    ['DeepSeek account', { text: 'Promo', zh: '限时', tone: 'info' }],
+    ['DeepSeek account', { text: '1214', tone: 'neutral' }],
+    ['deepseek-api', undefined],
+  ]);
+});
+
 test('a kept default is read again in the background only after three hours, and a failed read is not repeated for fifteen minutes', async () => {
   let clock = 1_000;
   let reads = 0;

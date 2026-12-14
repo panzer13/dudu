@@ -43,6 +43,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
+import android.view.inputmethod.InputMethodManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
@@ -171,6 +173,7 @@ fun ConversationPage(state: UiState, model: DuduViewModel) {
     }
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
+    val hostView = LocalView.current
     val inputFocus = remember { FocusRequester() }
     DisposableEffect(capture, lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
@@ -447,15 +450,15 @@ fun ConversationPage(state: UiState, model: DuduViewModel) {
         goalIntent = true
         focusBox()
     }
-    // The box's words as the goal (the iPhone's `sendGoal`): once set, the box is a message's again, empty if nothing was written meanwhile.
+    // The box's words as the goal (the iPhone's `sendGoal`): the box empties as it is sent and never takes the words back, whatever the answer (owner, 2026-12-15); once set, the box is a message's again.
     fun sendGoal() {
         val submitted = state.message
         val text = submitted.trim()
         if (text.isEmpty() || goalWorking) return
+        model.editMessage("")
         runCommand("goal", text) { outcome ->
             report("goal", outcome)
             if (!outcome.isError) {
-                if (model.state.value.message == submitted) model.editMessage("")
                 goalIntent = false
                 focus.clearFocus()
             }
@@ -486,8 +489,9 @@ fun ConversationPage(state: UiState, model: DuduViewModel) {
             report("compact", outcome)
         }
     }
-    // /compact, /plan or /goal … written in the box runs as from the + sheet; the box empties when it worked and still holds what was written.
+    // /compact, /plan or /goal … written in the box runs as from the + sheet; the box empties as it runs and never takes the words back (owner, 2026-12-15), the toast says how it went.
     fun typedCommand(name: String, argument: String, submitted: String) {
+        if (model.state.value.message == submitted) model.editMessage("")
         if (name == "plan" && !supportsPlanMode) {
             failure = "UNSUPPORTED"
             return
@@ -498,7 +502,6 @@ fun ConversationPage(state: UiState, model: DuduViewModel) {
                 "compact" -> if (outcome.isError || !outcome.text.startsWith("Compacted ") || model.state.value.session?.transcript == null) report(name, outcome)
                 else -> report(name, outcome)
             }
-            if (!outcome.isError && model.state.value.message == submitted) model.editMessage("")
         }
     }
     fun submit() {
@@ -506,6 +509,12 @@ fun ConversationPage(state: UiState, model: DuduViewModel) {
         val match = Regex("^/(compact|plan|goal)(?:\\s+([\\s\\S]+))?$").matchEntire(state.message.trim())
         if (match != null && state.attachments.isEmpty()) typedCommand(match.groupValues[1], match.groupValues[2], state.message)
         else model.send()
+        // The box empties in this frame and the keyboard drops the word it was composing: the box stays usable while the message is on its way, so a word the keyboard commits
+        // as Send is pressed must not write the sent text back (owner, 2026-12-15).
+        if (model.state.value.message.isEmpty() && field.text.isNotEmpty()) {
+            field = TextFieldValue("")
+            hostView.context.getSystemService(InputMethodManager::class.java)?.restartInput(hostView)
+        }
     }
     fun stop() {
         val id = session?.id ?: return
@@ -787,6 +796,10 @@ fun ConversationPage(state: UiState, model: DuduViewModel) {
                     items(session.raw.rows("approvals"), key = { "approval:${it.getString("id")}" }) { approval ->
                         Approval(approval, session.id, model, openFull = { planPreview = approval },
                             revise = { goalIntent = false; if (!isVoiceMode) focusBox() })
+                    }
+                    // 待交接: another agent is chosen and no message has carried it yet (`conversation.handoff.pending`), after the last message as on the Desktop.
+                    Handoff.parse(session.raw.optJSONObject("handoffPending"))?.let { pending ->
+                        item(key = "handoff-pending", contentType = "handoff") { HandoffStrip(pending, pending = true) }
                     }
                 }
                 if (showsRunning) item(key = "running", contentType = "running") {

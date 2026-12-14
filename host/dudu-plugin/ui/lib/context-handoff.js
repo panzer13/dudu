@@ -87,12 +87,20 @@ function HandoffLine({ createElement: h, useState, useEffect, rpcId }) {
   return record?.to ? h(Line, { createElement: h, word: T.handoff.done, record }) : null;
 }
 
+// The handoffs of one conversation that the page has read.
+const recordsOf = (sessionId) => new Set([...cache.byRpcId.values()].filter((record) => record.sessionId === sessionId).map((record) => record.id));
+
 function PendingLine({ createElement: h, useState, useEffect, useRef, sessionId }) {
   const [pending, setPending] = useState(null);
   const [host, setHost] = useState(null);
   const anchor = useRef(null);
+  // The handoffs the page knew when the row was drawn, and whether a new one has already taken its place.
+  const known = useRef(null);
+  const replaced = useRef(false);
   useEffect(() => {
     setPending(null);
+    known.current = null;
+    replaced.current = false;
     if (typeof sessionId !== 'string' || !sessionId) return undefined;
     let alive = true;
     let hadPending = false;
@@ -104,16 +112,32 @@ function PendingLine({ createElement: h, useState, useEffect, useRef, sessionId 
           const data = await response.json();
           const next = data?.pending ?? null;
           if (!next && hadPending) await refresh();
+          // A row that is about to be drawn first notes which handoffs exist, so that the one it waits for can be told from them.
+          if (next && !hadPending) {
+            known.current = null; // not told while the page reads, the handoffs it reads then are the ones to tell the new one from
+            replaced.current = false;
+            await refresh();
+            known.current = recordsOf(sessionId);
+          }
+          if (!next) { known.current = null; replaced.current = false; }
           if (alive) {
             hadPending = Boolean(next);
-            setPending(next);
+            setPending(next && !replaced.current ? next : null);
           }
         } catch { /* the row stays as it was */ }
       }
       if (alive) timer = setTimeout(look, PENDING_MS);
     };
     void look();
-    return () => { alive = false; clearTimeout(timer); };
+    // T3 never shows its footer beside the handoff row it turned into (its pending handoff is read from the same state that holds the row). Here the two are read apart, and this
+    // row is asked again only every PENDING_MS: the moment the page learns of the handoff that the message carried, this row goes too.
+    const listener = () => {
+      if (replaced.current || !known.current || ![...recordsOf(sessionId)].some((id) => !known.current.has(id))) return;
+      replaced.current = true;
+      setPending(null);
+    };
+    cache.listeners.add(listener);
+    return () => { alive = false; clearTimeout(timer); cache.listeners.delete(listener); };
   }, [sessionId]);
   const shown = Boolean(pending?.to);
   useEffect(() => {

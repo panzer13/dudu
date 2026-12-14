@@ -116,7 +116,7 @@ class HomeFlowTest {
         assertEquals(1, control("/fixture/state").getJSONArray("cleanedIssues").getInt(0))
     }
 
-    @Test fun failedSendKeepsDraftAndRetryUsesSameInputId() {
+    @Test fun refusedSendStaysAndRetriesWithSameInputId() {
         // The conversation checks its scroll position each frame, including while the fixture is idle.
         compose.mainClock.autoAdvance = false
         compose.onNodeWithTag("row-issue:2").performClick()
@@ -124,11 +124,9 @@ class HomeFlowTest {
         control("/fixture/configure?flag=fail-send", "POST")
         compose.onNodeWithTag("message-input").performTextInput("Continue the Android fixture task")
         submitDraft()
-        // A failure is a toast at the top now, as on the iPhone, and the draft comes back to the box.
-        awaitTag("feedback-toast")
-        compose.onNodeWithTag("message-input").assertTextContains("Continue the Android fixture task")
-        submitDraft()
-        waitForState(5000) { control("/fixture/state").getJSONArray("sendAttempts").length() == 2 }
+        // A refused message stays in the conversation and goes again by itself a second later, as on the iPhone: no toast, nothing back in the box (owner, 2026-12-14).
+        waitForState(8000) { control("/fixture/state").getJSONArray("sendAttempts").length() == 2 }
+        compose.onAllNodesWithTag("feedback-toast").assertCountEquals(0)
         val result = control("/fixture/state")
         val attempts = result.getJSONArray("sendAttempts")
         assertEquals(attempts.getJSONObject(0).getString("requestId"), attempts.getJSONObject(1).getString("requestId"))
@@ -146,8 +144,9 @@ class HomeFlowTest {
         screenshot("conversation")
         compose.onNodeWithTag("message-input").performTextInput("/compact")
         submitDraft()
+        // A command empties the box as it runs and never puts the words back; the toast says it failed (owner, 2026-12-15).
         awaitTag("feedback-toast")
-        compose.onNodeWithTag("message-input").assertTextContains("/compact")
+        waitForState(5000) { draftIsEmpty() }
     }
 
     @Test fun richHistoryQuestionQueueAndModelUseTheNativeContracts() {

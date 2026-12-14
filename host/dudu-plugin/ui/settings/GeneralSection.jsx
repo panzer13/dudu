@@ -122,7 +122,10 @@ function ConversationGroup({ request, actions, onChanged }) {
   return (
     <Loading state={value} rows={3}>{(data) => {
       const selected = data.model;
-      const models = data.groups.flatMap((group) => group.models.map((model) => ({ ...model, provider: group.id, group: group.name })));
+      // Two routes with one display name are told apart by their id, as on the phone.
+      const models = data.groups.flatMap((group) => group.models.map((model) => ({
+        ...model, provider: group.id, group: data.groups.filter((other) => other.name === group.name).length > 1 ? `${group.name} · ${group.id}` : group.name,
+      })));
       const current = models.find((model) => model.provider === selected?.provider && model.id === selected?.model);
       const efforts = current?.reasoning?.efforts ?? [];
       const field = (label, choice, options, select) => <Row title={label} aria-busy={saving}>
@@ -133,7 +136,7 @@ function ConversationGroup({ request, actions, onChanged }) {
       </Row>;
       return <Group title={`${T.brand} · ${G.isDefault}`}>
         {field(G.model, current ? JSON.stringify([current.provider, current.id]) : '', models.map((model) => ({
-          value: JSON.stringify([model.provider, model.id]), label: model.name, ...(data.groups.length > 1 ? { hint: model.group } : {}),
+          value: JSON.stringify([model.provider, model.id]), label: model.name, group: model.group, badge: model.badge,
         })), (key) => {
           const [provider, model] = JSON.parse(key);
           const target = models.find((item) => item.provider === provider && item.id === model);

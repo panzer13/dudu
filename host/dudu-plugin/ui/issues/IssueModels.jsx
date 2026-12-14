@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Bot, Check, LoaderCircle, Search } from 'lucide-react';
-import { Command, CommandEmpty, CommandInput, CommandItem, CommandList, CommandSeparator } from '../components/command.jsx';
+import { Command, CommandEmpty, CommandInput, CommandList, CommandSeparator } from '../components/command.jsx';
+import { ModelRows } from './ModelChoiceList.jsx';
 import { Popover, PopoverContent, PopoverTrigger } from '../components/popover.jsx';
 import { T } from '../strings.js';
 import { cachedModels, loadModels, modelsKey } from './model-cache.js';
@@ -69,14 +70,10 @@ export function IssueModels({ models, selection, loading, onSelect, className })
         <CommandSeparator />
         <CommandList>
           <CommandEmpty>{T.searchPage.noResults}</CommandEmpty>
-          {models.map((item) => <CommandItem key={item.id} value={`${item.name} ${item.id}`}
-            onSelect={() => {
-              if (selected?.id !== item.id) onSelect({ provider: item.provider, model: item.model, ...(item.defaultEffort ? { reasoningEffort: item.defaultEffort } : {}) });
-              if (!item.efforts.length) setOpen(false);
-            }}>
-            <span className="min-w-0 flex-1 truncate">{item.name}</span>
-            {selected?.id === item.id && <Check className="ml-auto" aria-hidden="true" />}
-          </CommandItem>)}
+          <ModelRows models={models} selectedId={selected?.id} onSelect={(item) => {
+            if (selected?.id !== item.id) onSelect({ provider: item.provider, model: item.model, ...(item.defaultEffort ? { reasoningEffort: item.defaultEffort } : {}) });
+            if (!item.efforts.length) setOpen(false);
+          }} />
         </CommandList>
       </Command>
       {efforts.length > 0 && <div className="w-[168px] shrink-0 border-l p-1.5">

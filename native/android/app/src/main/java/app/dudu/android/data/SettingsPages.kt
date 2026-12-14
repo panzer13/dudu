@@ -105,7 +105,7 @@ private val RULE_FILES = listOf("TRIAGE.md", "ASSIGN.md")
 private val GROUP_ORDER = listOf("here", "work", "projects", "dev", "web")
 private const val CONNECTOR_POLL_SECONDS = 1.5
 
-private class Model(val provider: String, val id: String, val name: String?, val group: String, val reasoning: JSONObject?)
+private class Model(val provider: String, val id: String, val name: String?, val group: String, val reasoning: JSONObject?, val badge: JSONObject? = null)
 
 // --- the layouts -------------------------------------------------------------------------------------------------------------------------------
 
@@ -226,7 +226,7 @@ internal class SettingsLayout(private val words: SettingsWords, private val data
         return groups.flatMap { group ->
             val name = label(group)
             val shown = if (groups.count { label(it) == name } > 1) "$name · ${group.str("id").orEmpty()}" else name
-            group.rows("models").map { Model(group.str("id").orEmpty(), it.str("id").orEmpty(), it.str("name"), shown, it.optJSONObject("reasoning")) }
+            group.rows("models").map { Model(group.str("id").orEmpty(), it.str("id").orEmpty(), it.str("name"), shown, it.optJSONObject("reasoning"), it.optJSONObject("badge")) }
         }
     }
 
@@ -251,7 +251,7 @@ internal class SettingsLayout(private val words: SettingsWords, private val data
             obj("header" to w("嘟嘟 · 默认"), "rows" to arr(listOf(
                 obj("id" to "model", "kind" to "choice", "title" to w("模型"), "selected" to (current?.let { pair(it.provider, it.id) } ?: ""),
                     "act" to act("conversation", obj("field" to "model")),
-                    "options" to arr(models.map { model -> obj("id" to pair(model.provider, model.id), "title" to model.name, "subtitle" to if (several) model.group else null) })),
+                    "options" to arr(models.map { model -> obj("id" to pair(model.provider, model.id), "title" to model.name, "subtitle" to if (several) model.group else null, "badge" to model.badge) })),
                 if (efforts.isEmpty() || reasoning == null) null else {
                     val default = reasoning.str("defaultEffort")?.takeIf { it.isNotEmpty() }
                     obj("id" to "effort", "kind" to "choice", "title" to w("推理等级"), "selected" to (effort ?: default ?: ""),

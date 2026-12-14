@@ -27,7 +27,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import app.dudu.android.data.IssueModelBadge
 import app.dudu.android.data.rows
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -381,9 +383,17 @@ internal fun SettingsChoiceRow(row: JSONObject, selected: String, enabled: Boole
             @Composable
             fun Option(option: Triple<JSONObject, String, String>) {
                 val color = settingsHex(option.first.nullableString("color"))
-                DropdownMenuItem(text = { Text(option.third) }, modifier = Modifier.testTag("settings-row-$id-option-${option.second}"),
+                val badge = IssueModelBadge.parse(option.first.optJSONObject("badge"))
+                DropdownMenuItem(text = {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(option.third, Modifier.weight(1f, fill = false))
+                        badge?.let { IssueModelBadgeLabel(it, LocalConfiguration.current.locales[0].language == "zh") }
+                    }
+                }, modifier = Modifier.testTag("settings-row-$id-option-${option.second}"),
                     leadingIcon = if (option.second == selected) ({ Glyph(DuduGlyphs.check, size = 18) })
-                    else color?.let { { Box(Modifier.size(14.dp).background(it, CircleShape)) } },
+                    else color?.let { { Box(Modifier.size(14.dp).background(it, CircleShape)) } }
+                        // The models: every row keeps the place of the check, so that the chosen one does not push its name and badge out of line with the rest.
+                        ?: if (id == "model") ({ Spacer(Modifier.size(18.dp)) }) else null,
                     onClick = { expanded = false; choose(option.second) })
             }
             val sources = options.mapNotNull { it.first.nullableString("subtitle") }.distinct()

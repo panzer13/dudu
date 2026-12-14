@@ -126,13 +126,13 @@ export function Conversations({ request, home, scope, listKey, header, controls,
   const listed = selected != null && byId.has(selected);
   useEffect(() => { if (listed) rememberConversation(scope, selected); }, [scope, selected, listed]);
   useEffect(() => () => { childRequest.current++; }, [scope]);
+  const openWithoutSession = (issue) => {
+    if (issue.agent) onOpen(issue.id);
+    else toast({ message: T.toast.assignAgent });
+  };
   const open = (entry) => {
     childRequest.current++;
-    if (entry.issue && !entry.issue.session) {
-      // An issue nobody was given has no conversation to show; say so in the toast every other result uses, as the phones do (owner, 2026-11-22). One that has an agent but no session yet keeps its quiet return.
-      if (!entry.issue.agent) toast({ message: T.toast.assignAgent });
-      return;
-    }
+    if (entry.issue && !entry.issue.session) return openWithoutSession(entry.issue);
     noteOpened(entry.id); // 常用 of the search page: the conversation opened last first
     setSelection({ scope, id: entry.id, entry, outsideIssue: null });
   };
@@ -144,11 +144,10 @@ export function Conversations({ request, home, scope, listKey, header, controls,
     try {
       const answer = await request('issues/get', { id, logLimit: 1 });
       if (token !== childRequest.current) return;
-      if (answer.outcome !== 'success') throw new Error();
-      if (answer.issue?.session) {
-        noteOpened(`issue:${id}`);
-        setSelection(current => current.scope === scope ? { scope, id: `issue:${id}`, entry: null, outsideIssue: answer.issue } : current);
-      }
+      if (answer.outcome !== 'success' || !answer.issue) throw new Error();
+      if (!answer.issue.session) return openWithoutSession(answer.issue);
+      noteOpened(`issue:${id}`);
+      setSelection(current => current.scope === scope ? { scope, id: `issue:${id}`, entry: null, outsideIssue: answer.issue } : current);
     } catch { if (token === childRequest.current) toast({ message: T.toast.failed }); }
   };
   const menu = (entry, child) => {
