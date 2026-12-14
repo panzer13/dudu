@@ -69,6 +69,8 @@ window.__ModuleLoader__.load({
 .dudu-session-return{flex:none;width:28px;padding:0;color:var(--dsw-alias-label-secondary)}
 .dudu-session-return svg{width:15px;height:15px}
 [data-dudu-session-overlay]{z-index:1100!important}
+/* DSH portals a task's hover card and its pointer bridge to body, outside the panel dialog. */
+body:has([data-dudu-session-panel])>span:has([data-session-panel-details])>*{z-index:1100}
 /* Match DSH's hidden holding row while its native root waits for background work. Keep its height stable. */
 [data-conversation-session]:has([data-dudu-harness-background]) [data-chat-running]{visibility:hidden;opacity:0}
 /* Only cells with Dudu's portal use the shared logo + lifecycle mark. */
@@ -1486,12 +1488,15 @@ window.__ModuleLoader__.load({
           },
         } : null;
         const sessionHeaderSlot = ui?.ISSUE_HEADER_SLOT ?? 'dudu.issue.header.actions';
+        const sessionUtilitiesSlot = ui?.ISSUE_UTILITIES_SLOT ?? 'dudu.issue.header.utilities';
         const IssuesPage = (props = {}) => h(ui.SlotPage ?? ui.Page, {
           request, logo: LOGO, actions, petInShell, widgetSource, pluginUpdateHost, renderSlot: props.renderSlot,
           ...(!petInShell ? { renderPermission: renderPermission(props) } : {}),
           renderConversation: (reference) => h(props.SessionProvider, { session: reference }, props.renderSlot('dudu.issue.conversation', {})),
           renderSessionHeader: (reference, owner) => h(props.SessionProvider, { session: reference },
             h('div', { className: 'dudu-host-conversation dudu-session-header-actions' }, props.renderSlot(sessionHeaderSlot, owner))),
+          renderSessionUtilities: (reference, owner) => h(props.SessionProvider, { session: reference },
+            h('div', { className: 'dudu-host-conversation dudu-session-header-actions' }, props.renderSlot(sessionUtilitiesSlot, owner))),
         });
         ctx.slots.inject('main', () => {
           const dispose = ctx.slots.register({
@@ -1500,6 +1505,7 @@ window.__ModuleLoader__.load({
               ...(widgetSource ? { 'dudu.widget': { kind: 'list', scope: 'root' } } : {}),
               'dudu.issue.conversation': { kind: 'single', scope: 'session' },
               [sessionHeaderSlot]: { kind: 'list', scope: 'session' },
+              [sessionUtilitiesSlot]: { kind: 'list', scope: 'session' },
               ...(!petInShell ? permissionChild : {}),
             },
           }, ui ? IssuesPage : Page);

@@ -34,6 +34,7 @@ export function IssueConversation({ issue, request, services }) {
         <h3 className="min-w-0 truncate text-sm font-medium" title={issue.title}>{issue.ref ? `${issue.ref} ` : ''}{issue.title}</h3>
         {reference && services.renderSessionHeader?.(reference, { sessionId: reference.sessionId })}
       </div>
+      {reference && services.renderSessionUtilities?.(reference, { sessionId: reference.sessionId })}
       {find.button}
       {native?.command && <CopyResume key={native.command} command={native.command} />}
       <Button variant="ghost" size="icon-sm" className="text-muted-foreground" aria-label={T.detail.openSession} title={T.detail.openSession}

@@ -174,6 +174,29 @@ button:disabled:not(:where(.dudu-host-conversation *)) { cursor: default; }
 a:not(:where(.dudu-host-conversation *)) { color: inherit; text-decoration: inherit; }
 svg:not(:where(.dudu-host-conversation *)) { display: block; }
 
+/* Dudu gives the native session panel an anchored popover under its header button, matching DSH's job-list popover. */
+.dudu-embedded-session-surface [data-chat-aside] { --dsh-chat-aside-gutter: 0px; }
+.dudu-embedded-session-surface [data-chat-aside] [data-session-panel] { display: none; }
+.dudu-session-panel-popover {
+  position: fixed;
+  z-index: 1050;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 0.5px solid var(--dsw-alias-border-l1, var(--border));
+  border-radius: var(--dsw-radius-lg, 12px);
+  background: var(--dsw-alias-bg-layer-1, var(--popover));
+  box-shadow: var(--dsw-elevation-prominent, 0 10px 28px rgba(0, 0, 0, .14));
+}
+.dudu-session-panel-popover [data-session-panel] {
+  position: static;
+  width: 100%;
+  max-height: var(--dudu-panel-max-height, 480px);
+  border-radius: 0;
+  box-shadow: none;
+}
+
 /* BoardNeedsYouMark on the phone: a 7px centre, a 13px wash, and one ring expanding from 7px to 20px in 2.6s. */
 .dudu-needs-you-ripple { transform-box: view-box; transform-origin: center; animation: dudu-needs-you-ripple 2.6s ease-out infinite; }
 @keyframes dudu-needs-you-ripple {

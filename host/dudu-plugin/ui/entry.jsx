@@ -48,7 +48,7 @@ export { installCodexSpeed } from './lib/codex-speed.jsx';
 export { installContextUsage } from './lib/context-usage.jsx';
 export { installContextHandoff } from './lib/context-handoff.js';
 export { installCollectorNotifications } from './collector/notifications.js';
-export { installIssueHeader, ISSUE_HEADER_SLOT } from './lib/session-header.jsx';
+export { installIssueHeader, ISSUE_HEADER_SLOT, ISSUE_UTILITIES_SLOT } from './lib/session-header.jsx';
 export { SessionTasksAction } from './tasks/SessionTasks.jsx';
 export { createSessionTasks } from './tasks/session-tasks-store.js';
 export { navigationLabelTranslations } from './lib/navigation-labels.mjs';
@@ -68,7 +68,7 @@ export function Page(props) {
   return <SessionReturnProvider expansion={props.actions?.sessionExpansion}><PanelPage {...props} /></SessionReturnProvider>;
 }
 
-function PanelPage({ request, logo, actions = {}, renderConversation, renderSessionHeader, renderPermission, petInShell = false, registry = DIRECT_REGISTRY, pluginUpdateHost }) {
+function PanelPage({ request, logo, actions = {}, renderConversation, renderSessionHeader, renderSessionUtilities, renderPermission, petInShell = false, registry = DIRECT_REGISTRY, pluginUpdateHost }) {
   useSyncExternalStore(subscribeLocale, getLocale);
   useSyncExternalStore(subscribeWorkflow, workflowRevision);
   useEffect(() => {
@@ -120,8 +120,8 @@ function PanelPage({ request, logo, actions = {}, renderConversation, renderSess
   const addSession = useCallback(async (target) => { await actions.addSession?.(target); }, [actions]);
   const services = useMemo(() => ({
     request, openIssue, openNativeSession, openIssueSession, previewIssueSession: setPreviewIssue, addSession, pickProjectDirectory: actions.pickProjectDirectory,
-    conversation: { actions, resolveIssueSession, renderConversation, renderSessionHeader },
-  }), [request, openIssue, openNativeSession, openIssueSession, addSession, actions, resolveIssueSession, renderConversation, renderSessionHeader]);
+    conversation: { actions, resolveIssueSession, renderConversation, renderSessionHeader, renderSessionUtilities },
+  }), [request, openIssue, openNativeSession, openIssueSession, addSession, actions, resolveIssueSession, renderConversation, renderSessionHeader, renderSessionUtilities]);
   return (
     <Scope>
       <ToastProvider>
@@ -139,7 +139,7 @@ function PanelPage({ request, logo, actions = {}, renderConversation, renderSess
             await actions.openSession?.({ sessionId: conversation.sessionId });
           }} />
           {previewIssue && <IssueSessionDialog key={previewIssue.id} issue={previewIssue} resolveSession={resolveIssueSession}
-            actions={actions} renderConversation={renderConversation} renderSessionHeader={renderSessionHeader} onClose={() => setPreviewIssue(null)} />}
+            actions={actions} renderConversation={renderConversation} renderSessionHeader={renderSessionHeader} renderSessionUtilities={renderSessionUtilities} onClose={() => setPreviewIssue(null)} />}
         </ServicesProvider></NeedsYouColorProvider>
         <SettingsDialog open={settings} onOpenChange={setSettings} request={request} actions={actions} onChanged={notifySettingsChanged} />
         {!petInShell && <Pet request={request} actions={actions} renderPermission={renderPermission} version={version} suppressed={settings || sessions || tasks || Boolean(previewIssue)} onSettings={() => setSettings(true)} />}

@@ -110,6 +110,24 @@ test('the built client gives the 嘟嘟 panel the interface and needs only what 
     store: { getSnapshot: () => ({}), subscribe: () => () => {} },
     inject: () => ({}), component: () => null,
   };
+  const panelIconSlot = 'conversation.session.panel.activity.icon';
+  const panelSectionSlot = 'conversation.session.panel.section';
+  const nativePanelToggle = {
+    options: { id: 'session-panel', order: -10 },
+    children: { [panelIconSlot]: { kind: 'keyed', scope: 'session', inline: true } },
+    locale: 'sessionPanel', registrant: 'dsh-session-panel',
+    inject: () => ({}), component: () => null,
+  };
+  const nativePanelBody = {
+    options: {},
+    children: { [panelSectionSlot]: { kind: 'list', scope: 'session' } },
+    locale: 'sessionPanel', registrant: 'dsh-session-panel',
+    inject: () => ({}), component: () => null,
+  };
+  const nativePanelSection = {
+    options: { id: 'environment', order: 0 }, locale: 'sessionPanel',
+    inject: () => ({}), component: () => null,
+  };
   let teamEntries = [nativeTeam];
   const slotListeners = new Map<string, Set<() => void>>();
   const registrations: { options: Record<string, any>; component: any }[] = [];
@@ -138,7 +156,10 @@ test('the built client gives the 嘟嘟 panel the interface and needs only what 
       },
       entries: (name: string) => name === 'shell.leading' ? [nativeLeading]
         : name === 'conversation.session.header.actions' ? [nativeCatalog]
-          : name === footerSlot ? teamEntries : [],
+          : name === 'conversation.session.header.utilities' ? [nativePanelToggle]
+            : name === 'conversation.chat.aside' ? [nativePanelBody]
+              : name === panelSectionSlot ? [nativePanelSection]
+                : name === footerSlot ? teamEntries : [],
       entriesOfSlot: () => [],
       subscribe: (name: string, listener: () => void) => {
         if (!slotListeners.has(name)) slotListeners.set(name, new Set());
@@ -286,8 +307,29 @@ test('the built client gives the 嘟嘟 panel the interface and needs only what 
     teamEntries = [nativeTeam];
     for (const listener of slotListeners.get(footerSlot) ?? []) listener();
     assert.equal(registrations.filter(({ options }) => options.name === privateFooter).length, 1, 'reloading the footer creates exactly one copy');
+    // Hosts with the native session panel (DSH 0.3+) get the mirrored toggle + popover body in the right utilities slot without touching host-owned child slots.
+    const panelEntry = registrations.find(({ options }) => options.name === 'dudu.issue.header.utilities' && options.id === 'dudu:session-panel');
+    assert.ok(panelEntry, 'the session panel entry joins the issue header on hosts that declare the panel section slot');
+    assert.equal(panelEntry.options.order, -10);
+    assert.equal(panelEntry.options.locale, 'sessionPanel');
+    const mirroredToggle = registrations.find(({ options }) => options.name === 'dudu.issue.panel.toggle' && options.id === 'session-panel');
+    assert.ok(mirroredToggle);
+    assert.equal(mirroredToggle.options.inject, nativePanelToggle.inject);
+    assert.equal(mirroredToggle.options.locale, nativePanelToggle.locale);
+    const privatePanelIcon = Object.keys(mirroredToggle.options.children)[0];
+    assert.notEqual(privatePanelIcon, panelIconSlot);
+    const mirroredBody = registrations.find(({ options }) => options.name === 'dudu.issue.panel.body');
+    assert.ok(mirroredBody);
+    assert.equal(mirroredBody.options.inject, nativePanelBody.inject);
+    assert.equal(mirroredBody.options.locale, nativePanelBody.locale);
+    const privatePanelSection = Object.keys(mirroredBody.options.children)[0];
+    assert.notEqual(privatePanelSection, panelSectionSlot);
+    assert.ok(registrations.some(({ options }) => options.name === privatePanelSection && options.id === 'environment'));
   } finally {
     for (const dispose of disposers) dispose();
   }
   assert.equal(slotListeners.get(footerSlot)?.size, 0, 'disposing the panel releases the child-slot subscription');
+  assert.equal(slotListeners.get('conversation.session.header.utilities')?.size, 0, 'disposing releases the session-panel toggle subscription');
+  assert.equal(slotListeners.get('conversation.chat.aside')?.size, 0, 'disposing releases the session-panel body subscription');
+  assert.equal(slotListeners.get(panelSectionSlot)?.size, 0, 'disposing releases the session-panel section subscription');
 });
