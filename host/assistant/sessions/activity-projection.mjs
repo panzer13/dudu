@@ -1,7 +1,6 @@
 import { z } from 'zod';
 import { attentionForEvent, EMPTY_ATTENTION } from './session-state.mjs';
 
-// A durable assistant message may be commentary before more tools. Publish it only at turn completion.
 const attentionSchema = z.object({
   seq: z.number().int().min(-1), at: z.number().nonnegative(),
   kind: z.enum(['none', 'message', 'question', 'error']),
@@ -15,6 +14,15 @@ const schema = attentionSchema.extend({
   readableSeq: z.number().int().min(-1).default(-1),
   pending: attentionSchema.extend({ preview: z.string() }).nullable().default(null),
 });
+
+function publishReply(state, reply, time) {
+  const { preview, ...attention } = reply;
+  const completedAt = Math.max(reply.at, Number.isFinite(time) ? time : 0);
+  return {
+    ...state, ...(reply.seq >= state.seq ? { ...attention, at: completedAt } : {}),
+    preview, messageAt: completedAt, messageSeq: reply.seq, pending: null,
+  };
+}
 
 export const sessionActivityProjection = {
   key: 'duduSessionActivity',
@@ -39,9 +47,7 @@ export const sessionActivityProjection = {
       const failure = attentionForEvent(event);
       if (failure) return { ...ended, ...failure, readableSeq: failure.seq };
       if (!matches || !['completed', 'max-tokens'].includes(event.data?.reason?.kind)) return ended;
-      const completedAt = Math.max(pending.at, Number.isFinite(event.time) ? event.time : 0);
-      const { preview, ...attention } = pending;
-      return { ...ended, ...(pending.seq >= state.seq ? { ...attention, at: completedAt } : {}), preview, messageAt: completedAt, messageSeq: pending.seq };
+      return publishReply(ended, pending, event.time);
     }
     const next = attentionForEvent(event);
     if (!next) return state;
@@ -49,8 +55,12 @@ export const sessionActivityProjection = {
     if (next.kind !== 'message') return { ...state, ...next, through: event.seq, readableSeq: next.seq };
     const text = (event.data?.message?.content ?? []).filter((part) => part.type === 'text').map((part) => part.text).join('\n');
     const paragraph = text.trim().split(/\n\s*\n/).at(-1) ?? '';
-    return { ...state, through: event.seq, readableSeq: next.seq,
-      pending: { ...next, preview: paragraph.replace(/\s+/g, ' ').slice(0, 300) } };
+    const reply = { ...next, preview: paragraph.replace(/\s+/g, ' ').slice(0, 300) };
+    const readable = { ...state, through: event.seq, readableSeq: next.seq };
+    if (!event.data.interrupted && event.data.message.source?.replayState?.foregroundComplete === true) {
+      return publishReply(readable, reply, event.time);
+    }
+    return { ...readable, pending: reply };
   },
   wire: { viewSchema: schema, view: (state) => state },
 };

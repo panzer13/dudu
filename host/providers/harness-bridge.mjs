@@ -643,6 +643,7 @@ export function createHarnessAdapter(bridge) {
             reason: { kind: calls > 0 ? 'tool-calls' : 'stop' },
             replayState: {
               harness: driver.id, nativeSessionId: run.nativeSessionId,
+              ...(event.continuation && calls === 0 && hasText ? { foregroundComplete: true } : {}),
               ...(nativeSubagents?.length ? { nativeSubagents } : {}),
             },
           };
