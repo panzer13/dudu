@@ -8,7 +8,7 @@
 import { randomUUID } from 'node:crypto';
 import { createDshContentSearch } from './session-search.mjs';
 import { withAbort } from '../../providers/async.mjs';
-import { readSessionHistory } from '../../dsh-session-history.mjs';
+import { readSessionHistory, scanSessionHistory } from '../../dsh-session-history.mjs';
 import { isHarness } from '../../providers/catalog.mjs';
 import { createReplyStream } from './reply-stream.mjs';
 import { createSessionFacts } from './session-facts.mjs';
@@ -114,6 +114,7 @@ export function createDshSessions(ctx, { hidden = () => false, nativeDefaults, c
   let cachedCatalog;
   let restoredCatalog = false;
   let readingCatalog;
+  const settledDefaults = new Map(); // sessionId -> { access?: boolean, model?: boolean } permanently ineligible once firstInput exists
   const catalogLifetime = new AbortController();
   async function catalogItems(refresh, signal) {
     await contentSearch.ready;
@@ -145,34 +146,75 @@ export function createDshSessions(ctx, { hidden = () => false, nativeDefaults, c
     async close() {
       catalogLifetime.abort();
       await readingCatalog?.catch(() => {});
+      settledDefaults.clear();
       if (!historyFacts) await facts.close();
       await contentSearch.close();
     },
     /** Repair only defaults Dudu originally wrote, before any user input or later owner selection. */
     async repairDefaults(sessionId, initial, { access = false, model = false } = {}) {
-      if (!nativeDefaults || initial?.provider !== 'claude' || optional('agents')?.get(sessionId)?.status === 'running') return;
-      const inspect = () => inspectSession(sessionId);
-      const eligible = ({ events }) => {
-        const firstInput = events.find((event) => event.type === 'user/message' && (event.data?.message?.source ?? event.data?.source)?.kind === 'user');
+      const done = settledDefaults.get(sessionId);
+      const wantAccess = access && initial?.access === 'read-only' && !done?.access;
+      const wantModel = model && initial?.model === 'default' && !done?.model;
+      if (!nativeDefaults || initial?.provider !== 'claude' || (!wantAccess && !wantModel)
+        || optional('agents')?.get(sessionId)?.status === 'running') return;
+      const markSettled = (field) => {
+        const entry = settledDefaults.get(sessionId) ?? {};
+        entry[field] = true;
+        settledDefaults.delete(sessionId);
+        settledDefaults.set(sessionId, entry);
+        if (settledDefaults.size > 512) settledDefaults.delete(settledDefaults.keys().next().value);
+      };
+      const eligibleOf = ({ firstInput, permission, selection }) => {
         if (!firstInput) return null;
-        const permission = events.findLast((event) => event.type === 'permission/preset');
-        const selection = events.findLast((event) => event.type === 'model/selection');
         return {
           permission, selection,
-          access: access && initial.access === 'read-only' && permission?.seq < firstInput.seq && permission.data.preset === 'read-only',
-          model: model && initial.model === 'default' && selection?.seq < firstInput.seq && selection.data.provider === 'claude' && selection.data.model === 'default',
+          access: wantAccess && permission?.seq < firstInput.seq && permission.data.preset === 'read-only',
+          model: wantModel && selection?.seq < firstInput.seq && selection.data.provider === 'claude' && selection.data.model === 'default',
         };
       };
-      const before = eligible(await inspect());
-      if (!before?.access && !before?.model) return;
+      const inspect = async () => {
+        let firstInput;
+        let permission;
+        let selection;
+        const consume = (events) => {
+          for (const event of events) {
+            if (!firstInput && event.type === 'user/message' && (event.data?.message?.source ?? event.data?.source)?.kind === 'user') firstInput = event;
+            if (event.type === 'permission/preset') permission = event;
+            if (event.type === 'model/selection') selection = event;
+            if (firstInput) {
+              const maybe = eligibleOf({ firstInput, permission, selection });
+              if (!maybe.access && !maybe.model) return true;
+            }
+          }
+          return false;
+        };
+        const scanned = await scanSessionHistory({
+          id: sessionId, persistence: () => optional('sessionPersistence'), live: (id) => optional('sessions')?.get(id),
+          direction: 'forward', visit: consume,
+        });
+        if (!scanned) consume((await inspectSession(sessionId)).events);
+        return eligibleOf({ firstInput, permission, selection });
+      };
+      const before = await inspect();
+      if (!before) return;
+      if (wantAccess && !before.access) markSettled('access');
+      if (wantModel && !before.model) markSettled('model');
+      if (!before.access && !before.model) return;
       const agent = optional('agents')?.get(sessionId);
       const defaults = await nativeDefaults('claude', { cwd: initial.cwd ?? agent?.session?.header?.cwd });
       if (!defaults || optional('agents')?.get(sessionId)?.status === 'running') return;
-      const current = eligible(await inspect());
-      if (before.access && current?.access && current.permission.seq === before.permission.seq && defaults.access) await this.setAccess(sessionId, defaults.access);
-      if (before.model && current?.model && current.selection.seq === before.selection.seq && defaults.model) await this.selectModel(sessionId, {
-        provider: 'claude', model: defaults.model, ...(defaults.effort ? { reasoningEffort: defaults.effort } : {}),
-      });
+      const current = await inspect();
+      if (!current) return;
+      if (before.access && current.access && current.permission.seq === before.permission.seq && defaults.access) {
+        await this.setAccess(sessionId, defaults.access);
+        markSettled('access');
+      }
+      if (before.model && current.model && current.selection.seq === before.selection.seq && defaults.model) {
+        await this.selectModel(sessionId, {
+          provider: 'claude', model: defaults.model, ...(defaults.effort ? { reasoningEffort: defaults.effort } : {}),
+        });
+        markSettled('model');
+      }
     },
     isRunning: (sessionId) => optional('agents')?.get(sessionId)?.status === 'running',
     projects: () => (optional('workspaceRegistry')?.list() ?? []).map((item) => ({ name: item.title, path: item.path, id: item.id })),

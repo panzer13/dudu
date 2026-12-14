@@ -310,3 +310,47 @@ test('Properties propagates history read failure instead of pretending the nativ
   await assert.rejects(sessionInfo({ key: 'dsh:missing', query: { readSession: async () => { throw failure; } } }), (error) => error === failure);
   await assert.rejects(sessionInfo({ key: 'dsh:unsupported' }), { code: 'UNSUPPORTED' });
 });
+
+test('live synchronization scans Session.eventAt without calling observeSession or cloning tool results', async () => {
+  const base = initial([turn('question', 'answer')]);
+  const events = [
+    ...base,
+    { seq: base.length, type: 'tool/result', time: 9999, surfaceOp: 'append', data: { message: { content: [{ type: 'text', text: 'huge' }] } } },
+  ];
+  const appended: any[] = [];
+  const live = {
+    status: 'idle',
+    phase: { kind: 'idle', lastTurn: 1 },
+    session: {
+      header: { id: 'dsh-live' },
+      get seq() { return events.length; },
+      eventAt: (index: number) => events[index],
+      append: (type: string, data: any, opts?: any) => {
+        const next = { seq: events.length, type, data, time: 10_000, ...(opts ?? {}) };
+        events.push(next);
+        appended.push(next);
+      },
+    },
+    runMaintenance: async (job: (signal: AbortSignal) => unknown) => {
+      const reservation = { ...live.phase, kind: 'maintenance' };
+      live.phase = reservation;
+      try { return await job(new AbortController().signal); }
+      finally { live.phase = { kind: 'idle', lastTurn: reservation.lastTurn }; }
+    },
+  };
+  const sync = createNativeSync({
+    persistence: () => ({ flush: async () => {} }),
+    agents: () => ({ get: () => live }),
+    query: () => ({
+      observeSession() { assert.fail('live sync with eventAt must not call observeSession'); },
+      readSession() { assert.fail('live sync with eventAt must not call readSession'); },
+    }),
+  });
+  const result = await sync({
+    sessionId: 'dsh-live', route: 'claude',
+    history: history([turn('question', 'answer'), turn('next', 'new answer')]),
+  });
+  assert.equal(result.updated, true);
+  assert.equal(appended[0]?.seq, base.length + 1);
+  assert.ok(appended.some((event) => event.type === 'assistant/message'));
+});

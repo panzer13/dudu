@@ -3,7 +3,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { readSessionHistory } from '../../dsh-session-history.mjs';
+import { readSessionHistory, scanSessionHistory } from '../../dsh-session-history.mjs';
 import { executeNativeTool, mountNativeTools } from '../../dsh-tools.mjs';
 import { availableModel, duduCatalog, pickModel } from '../dispatch/dsh-llm.mjs';
 import { PERSONAL_IDENTITY } from '../identity.mjs';
@@ -318,12 +318,23 @@ export function createConversation({ ctx, assistant, issues, assignment, dashboa
         }
       }
       if (record.created) {
-        const stored = await readSessionHistory({ controller: ctx.sessionController, query: ctx.sessionQuery }, record.sessionId);
-        const storedModel = conversationModel(stored.events, null);
+        let storedModel = null;
+        const replay = (events) => {
+          storedModel = conversationModel(events, storedModel);
+          for (const event of events) capture(event);
+          return false;
+        };
+        const scanned = await scanSessionHistory({
+          id: record.sessionId, persistence: () => ctx.sessionPersistence, live: (id) => ctx.sessions?.get(id),
+          direction: 'forward', visit: replay,
+        });
+        if (!scanned) {
+          const stored = await readSessionHistory({ controller: ctx.sessionController, query: ctx.sessionQuery }, record.sessionId);
+          replay(stored.events);
+        }
         const defaultsChanged = record.defaults && JSON.stringify(record.defaults.model) !== JSON.stringify(defaults.model);
         if (!defaultsChanged) agentOptions = availableModel(catalog, storedModel) ?? agentOptions;
         startingModel = agentOptions;
-        for (const event of stored.events) capture(event);
         handle = await ctx.agents.resume({ resumeSessionId: record.sessionId, agentOptions, setup });
       } else {
         save();

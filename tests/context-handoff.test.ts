@@ -5,7 +5,7 @@ import { contextUsageTracker } from '../host/providers/context-usage.mjs';
 import { createSessionTools } from '../host/providers/cron-tools.mjs';
 import { HarnessBridge } from '../host/providers/harness-bridge.mjs';
 import { planProviderSwitch } from '../host/providers/handoff/history.mjs';
-import { createNativeHandoffs } from '../host/providers/handoff/native-handoff.mjs';
+import { createNativeHandoffs, findLatestOwner } from '../host/providers/handoff/native-handoff.mjs';
 import { nativeUpdates } from '../host/providers/native/sync.mjs';
 import { contextHandoffs, createContextHandoffStore } from '../host/providers/handoff/store.mjs';
 import { readThreadPage } from '../host/providers/handoff/thread-read.mjs';
@@ -230,4 +230,31 @@ test('thread_read reads back an item the handoff names, in pieces', () => {
   assert.deepEqual([first.items[0].text.length, first.items[0].nextTextOffset], [20, 20]);
   const last = readThreadPage(events, 'dsh:s', { itemId: id, textOffset: 40, maxCharsPerItem: 20 });
   assert.deepEqual([last.items[0].text, last.items[0].nextTextOffset], ['x'.repeat(10), null]);
+});
+
+test('findLatestOwner resolves the newest delivered turn from live eventAt without touching older pages or eventsOf', async () => {
+  const events = [
+    selection('claude', 'sonnet'),
+    ...turn(1, 'claude', 'old', 'old answer', 'c1'),
+    ...Array.from({ length: 300 }, (_, i) => ({ seq: 100 + i, type: 'tool/result', time: 100 + i, data: {} })),
+    selection('codex', 'gpt-5'),
+    ...turn(2, 'codex', 'recent', 'recent answer', 'x1'),
+  ].map((event, seq) => ({ ...event, seq }));
+  let touched = 0;
+  const session = {
+    header: { id: 's-live' },
+    seq: events.length,
+    eventAt: (index: number) => { touched++; return events[index]; },
+  };
+  const watcher = createNativeHandoffs({
+    store: createContextHandoffStore(),
+    latestOwner: (id: string) => findLatestOwner({ id, live: () => session }),
+    eventsOf: async () => { assert.fail('latestOwner scan must avoid full eventsOf reads'); },
+    selectionOf: () => ({ provider: 'claude', model: 'sonnet' }),
+    isIssueSession: () => true,
+  });
+  const pending = await watcher.pendingOf('s-live');
+  assert.equal(pending?.from.route, 'codex');
+  assert.equal(pending?.to.route, 'claude');
+  assert.ok(touched <= 128, `expected tail scan only, touched ${touched} events`);
 });

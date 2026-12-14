@@ -2,11 +2,11 @@
 // replaced after MAX_RUNS or after one that went wrong, the old ones folded away, and the skills of the owner's machine in reach (the agent preset).
 // DSH's services are scripted here; the same flow against a real DSH is in tests/e2e/intake.e2e.test.ts.
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { createSourceCollector, INTAKE_PREFIX, MAX_RUNS, PROMPT_VERSION, readsOnly } from '../host/assistant/home/source-collector.mjs';
+import { createSourceCollector, INTAKE_PREFIX, intakeSlotId, MAX_RUNS, PROMPT_VERSION, readsOnly } from '../host/assistant/home/source-collector.mjs';
 import { COLLECTOR_SUBMIT } from '../host/assistant/inbox/submission.mjs';
 
 const SOURCE: any = { id: 'lark', name: 'lark', prompt: '收集 lark 中与我相关的消息' };
@@ -440,4 +440,157 @@ test('submission errors reach the model for correction, success is a committed r
   assert.equal(result.records[0].id, 'a');
   const tool = dsh.log.setups[0].registered.find((item: any) => item.name === COLLECTOR_SUBMIT);
   assert.equal(JSON.parse(await tool.execute(JSON.parse(records('late')))).code, 'collection_stopped', 'released scopes cannot write later');
+});
+
+test('on hosts with createFromData, collections run in memory under a fixed per-collector slot and rotate in place without disk sessions', async (t) => {
+  const dir = folder(t);
+  let clock = 1_797_000_000_000;
+  const dsh = world([records('a'), records('b'), records('c'), { error: 'boom' }, records('d')]);
+  const modes: { id: string; mode: string; startLen: number; createdAt: number }[] = [];
+  const projRows = new Map<string, any>();
+  const deletedProj: string[] = [];
+  dsh.ctx.sessionData = { getState: () => undefined, getStates: () => ({ states: {}, meta: {} }) };
+  dsh.ctx.storageDomain = {
+    get: (name: string) => (name === 'session_projcache' ? {
+      table: (tbl: string) => (tbl === 'sessions' ? {
+        get: (id: string) => projRows.get(id),
+        keys: () => projRows.keys(),
+        delete: async (id: string) => { deletedProj.push(id); projRows.delete(id); },
+      } : undefined),
+    } : undefined),
+  };
+  dsh.ctx.agents.createFromData = async (data: any, { mode, setup }: any) => {
+    const id = data.header.id;
+    modes.push({ id, mode, startLen: data.seq, createdAt: data.header.createdAt });
+    dsh.stored.set(id, data.events);
+    projRows.set(id, { identity: { createdAt: data.header.createdAt }, rows: {} });
+    const handle = await dsh.ctx.agents.resume({ resumeSessionId: id, setup });
+    return {
+      agent: handle.agent,
+      dispose: async () => { await handle.dispose(); await data.close(); },
+    };
+  };
+  // Pre-seed a legacy random-UUID session in collect-sessions.json + disk + projcache to confirm automatic migration cleanup.
+  const legacyId = `${INTAKE_PREFIX}legacy-uuid-1`;
+  const legacyDir = join(dir, 'sessions', legacyId);
+  const legacyFile = join(legacyDir, 'session.v4.jsonl.zstd');
+  mkdirSync(legacyDir, { recursive: true });
+  writeFileSync(legacyFile, 'old');
+  projRows.set(legacyId, { rows: {} });
+  dsh.ctx.sessionPersistence.stat = async (id: string) => (id === legacyId ? { location: { kind: 'jsonl', path: legacyFile } } : undefined);
+  writeFileSync(join(dir, 'collect-sessions.json'), JSON.stringify({ sessions: { lark: { sessionId: legacyId, runs: 5, created: true, v: PROMPT_VERSION } } }));
+
+  const service = createSourceCollector(dsh.ctx, {
+    folder: () => dir, file: join(dir, 'collect-sessions.json'), maxRuns: 2, warn: () => {}, now: () => (clock += 1000),
+  });
+  const submit = async (raw: any[]) => ({ ok: true, added: raw.length });
+  const run = () => service(SOURCE, { submit });
+
+  const slot = intakeSlotId(SOURCE.id);
+  assert.equal(slot, `${INTAKE_PREFIX}lark`);
+
+  await run(); // run 1: create
+  await run(); // run 2: restore (reuses run 1 events & header)
+  await run(); // run 3: maxRuns reached -> fresh create on SAME fixed slot
+  await assert.rejects(run(), /boom/); // run 4: failed -> drops memory slot
+  await run(); // run 5: fresh create after failure
+
+  assert.equal(dsh.log.created.length, 0, 'never creates persistent sessions via agents.create');
+  assert.equal(dsh.log.archived.length, 0, 'never archives sessions');
+  assert.deepEqual(modes.map((m) => m.id), [slot, slot, slot, slot, slot]);
+  assert.deepEqual(modes.map((m) => m.mode), ['create', 'restore', 'create', 'restore', 'create']);
+  assert.equal(modes[0].startLen, 0);
+  assert.ok(modes[1].startLen > 0, 'second run restores first run events in memory');
+  assert.equal(modes[1].createdAt, modes[0].createdAt, 'restore keeps the same header identity');
+  assert.equal(modes[2].startLen, 0, 'rotation after maxRuns resets events');
+  assert.notEqual(modes[2].createdAt, modes[0].createdAt, 'rotation creates a fresh header');
+  assert.equal(modes[4].startLen, 0, 'failure resets events on next run');
+  // Wait a microtask for async legacy purge triggered during migration.
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(existsSync(legacyDir), false, 'legacy disk intake directory was purged on migration');
+  assert.ok(deletedProj.includes(legacyId), 'legacy projection cache entry was purged on migration');
+
+  service.forget(SOURCE.id);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(projRows.has(slot), false, 'forget removes the retired collector slot from projection cache');
+});
+
+test('tidy purges only stale retired intake sessions from projection cache and disk while preserving active, live, recent, and non-intake sessions', async (t) => {
+  const dir = folder(t);
+  const sessionsRoot = join(dir, 'sessions');
+  const nowMs = 1_797_000_000_000;
+  const oldTime = new Date(nowMs - 5 * 60_000);
+  const freshTime = new Date(nowMs - 5_000);
+  const mkStored = (id: string, mtime: Date, parentDirName = id) => {
+    const sdir = join(sessionsRoot, parentDirName);
+    const file = join(sdir, 'session.v4.jsonl.zstd');
+    mkdirSync(sdir, { recursive: true });
+    writeFileSync(file, 'zstd');
+    utimesSync(file, mtime, mtime);
+    return { dir: sdir, file, snap: { header: { id }, location: { kind: 'jsonl', path: file } } };
+  };
+
+  const stale1 = mkStored(`${INTAKE_PREFIX}old-1`, oldTime);
+  const stale2 = mkStored(`${INTAKE_PREFIX}old-2`, oldTime);
+  const recent = mkStored(`${INTAKE_PREFIX}just-ran`, freshTime);
+  const liveOne = mkStored(`${INTAKE_PREFIX}live-now`, oldTime);
+  const activeSlot = mkStored(intakeSlotId('lark'), oldTime);
+  const userSess = mkStored('session-user-1', oldTime);
+  const mainDudu = mkStored('dudu-assistant-07fa15b9', oldTime);
+  const badPath = mkStored(`${INTAKE_PREFIX}bad-path`, oldTime, 'not-an-intake-folder');
+  const projOnly = `${INTAKE_PREFIX}proj-only-stale`;
+
+  const projRows = new Map<string, any>([
+    [stale1.snap.header.id, {}],
+    [stale2.snap.header.id, {}],
+    [recent.snap.header.id, {}],
+    [liveOne.snap.header.id, {}],
+    [activeSlot.snap.header.id, {}],
+    [userSess.snap.header.id, {}],
+    [mainDudu.snap.header.id, {}],
+    [projOnly, {}],
+  ]);
+
+  const dsh = world([]);
+  dsh.ctx.sessions = { get: (id: string) => (id === liveOne.snap.header.id ? { id } : undefined) };
+  dsh.ctx.sessionData = { getState: () => undefined, getStates: () => ({ states: {}, meta: {} }) };
+  dsh.ctx.agents.createFromData = async () => { throw new Error('unused'); };
+  dsh.ctx.sessionPersistence.list = async () => [
+    stale1.snap, stale2.snap, recent.snap, liveOne.snap, activeSlot.snap, userSess.snap, mainDudu.snap, badPath.snap,
+  ];
+  dsh.ctx.storageDomain = {
+    get: (name: string) => (name === 'session_projcache' ? {
+      table: (tbl: string) => (tbl === 'sessions' ? {
+        get: (id: string) => projRows.get(id),
+        keys: () => projRows.keys(),
+        delete: async (id: string) => { projRows.delete(id); },
+      } : undefined),
+    } : undefined),
+  };
+
+  const service = createSourceCollector(dsh.ctx, {
+    folder: () => dir, file: join(dir, 'collect-sessions.json'), warn: () => {},
+    activeCollectors: () => ['lark'], graceMs: 60_000, now: () => nowMs,
+  });
+
+  const purged = await service.tidy();
+  assert.equal(purged, 3, 'purges stale1, stale2, and proj-only-stale');
+  assert.equal(existsSync(stale1.dir), false);
+  assert.equal(existsSync(stale2.dir), false);
+  assert.equal(projRows.has(stale1.snap.header.id), false);
+  assert.equal(projRows.has(stale2.snap.header.id), false);
+  assert.equal(projRows.has(projOnly), false);
+
+  // Everything else MUST remain untouched.
+  assert.equal(existsSync(recent.dir), true, 'recent intake session within graceMs is kept');
+  assert.equal(projRows.has(recent.snap.header.id), true);
+  assert.equal(existsSync(liveOne.dir), true, 'live session in ctx.sessions is kept');
+  assert.equal(projRows.has(liveOne.snap.header.id), true);
+  assert.equal(existsSync(activeSlot.dir), true, 'active collector slot is kept');
+  assert.equal(projRows.has(activeSlot.snap.header.id), true);
+  assert.equal(existsSync(userSess.dir), true, 'user session is never touched');
+  assert.equal(projRows.has(userSess.snap.header.id), true);
+  assert.equal(existsSync(mainDudu.dir), true, 'main Dudu conversation is never touched');
+  assert.equal(projRows.has(mainDudu.snap.header.id), true);
+  assert.equal(existsSync(badPath.dir), true, 'mismatched directory name is never deleted');
 });
