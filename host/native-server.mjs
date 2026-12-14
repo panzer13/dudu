@@ -64,6 +64,7 @@ const SAFE_ERRORS = nativeLabels(Object.freeze({
   AUTH_FAILED: '配对已失效，请重新配对。',
   AUTH_REQUIRED: '请更新电脑端的 dudu 插件。',
   BAD_REQUEST: '请求参数不正确。',
+  DISCONNECTED: '请重新连接电脑。',
   DUPLICATE_REQUEST: '请求标识已在使用。',
   FORBIDDEN: '电脑拒绝了此操作。',
   INVALID_ATTACHMENT: '图片格式或大小不符合要求。',
@@ -267,7 +268,11 @@ export async function createNativeServer({
     throw new TypeError('Native HTTP server requires a pairing store and business dispatcher.');
   }
   const methods = new Set(NATIVE_METHODS);
+  const CONNECTION_TOKEN = /^[A-Za-z0-9_-]{16,64}$/u;
+  const MAX_BACKGROUND_PER_DEVICE = 4;
   const connections = new Map();
+  const byToken = new Map();
+  const backgroundByDevice = new Map();
   const videoTickets = new Map();
   let nextConnectionId = 0;
   let closed = false;
@@ -281,12 +286,28 @@ export async function createNativeServer({
     dropVideoTickets(connection);
     clearTimeout(connection.idleTimer);
     connection.wakeEvents();
+    byToken.delete(connection.token);
     if (connections.get(connection.deviceId) === connection) connections.delete(connection.deviceId);
+    if (connection.background) {
+      const group = backgroundByDevice.get(connection.deviceId);
+      group?.delete(connection);
+      if (group && group.size === 0) backgroundByDevice.delete(connection.deviceId);
+    }
     const clearWatch = connection.clearWatch;
     connection.clearWatch = undefined;
     try { await clearWatch?.(); } catch { /* A closing client owns no lasting watch. */ }
     try { await onDisconnect?.(connection); } catch { /* Cleanup must not delay HTTP shutdown. */ }
   };
+
+  function resolveConnection(request, deviceId) {
+    const raw = request.headers['x-dudu-connection-id'];
+    if (raw !== undefined) {
+      if (typeof raw !== 'string' || !CONNECTION_TOKEN.test(raw)) return undefined;
+      const found = byToken.get(raw);
+      return found && !found.closed && found.deviceId === deviceId ? found : undefined;
+    }
+    return connections.get(deviceId);
+  }
 
   function dropVideoTickets(connection) {
     for (const ticket of connection.videoTickets) videoTickets.delete(ticket);
@@ -302,6 +323,9 @@ export async function createNativeServer({
 
   const onRevoke = pairingStore.onRevoke?.((deviceId) => {
     void closeConnection(connections.get(deviceId));
+    for (const connection of [...(backgroundByDevice.get(deviceId) ?? [])]) {
+      void closeConnection(connection);
+    }
   });
 
   // One handler for both listeners: the one the phones' addresses point at, and the one that only this computer hears and Relay's connection is handed on to (`relay` is true there).
@@ -320,10 +344,12 @@ export async function createNativeServer({
   const server = http.createServer(requestListener(false));
   let relayServer;
 
-  function makeConnection(deviceId, clientName) {
+  function makeConnection(deviceId, clientName, { background = false } = {}) {
     const connection = {
       id: ++nextConnectionId,
+      token: randomBytes(18).toString('base64url'),
       deviceId,
+      background: Boolean(background),
       touchedAt: Date.now(),
       clientName,
       authenticated: true,
@@ -578,25 +604,40 @@ export async function createNativeServer({
 
     if (url.pathname === ROUTES.connect) {
       const deviceId = await authenticate(request);
-      if (connections.size >= maxClients && !connections.has(deviceId)) {
-        throw new HTTPError(429, 'TOO_MANY_REQUESTS');
-      }
       // What the app says about itself, if it says anything: an app that predates this sends no body at all (see native-client.mjs).
       const { body: declared } = await readJson(request, MAX_PREAUTH_BYTES).catch(() => ({ body: {} }));
-      await closeConnection(connections.get(deviceId));
+      const background = declared?.background === true;
+      const connectedDevices = new Set([...connections.keys(), ...backgroundByDevice.keys()]);
+      if (connectedDevices.size >= maxClients && !connectedDevices.has(deviceId)) {
+        throw new HTTPError(429, 'TOO_MANY_REQUESTS');
+      }
+      if (!background) await closeConnection(connections.get(deviceId));
       const clientName = request.headers['x-dudu-client'] === 'android' ? 'Android' : 'iPhone';
-      const connection = makeConnection(deviceId, clientName);
+      const connection = makeConnection(deviceId, clientName, { background });
       connection.client = cleanClient(declared, clientName === 'Android' ? 'android' : 'ios');
       connection.viaRelay = relay;
       connection.relayMode = relayMode;
-      pairingStore.recordClient?.(deviceId, connection.client);
-      connections.set(deviceId, connection);
+      if (!background) {
+        pairingStore.recordClient?.(deviceId, connection.client);
+        connections.set(deviceId, connection);
+      } else {
+        let group = backgroundByDevice.get(deviceId);
+        if (!group) { group = new Set(); backgroundByDevice.set(deviceId, group); }
+        while (group.size >= MAX_BACKGROUND_PER_DEVICE) {
+          const oldest = group.values().next().value;
+          await closeConnection(oldest);
+        }
+        group.add(connection);
+      }
+      byToken.set(connection.token, connection);
       const readyComputer = typeof computer === 'function' ? computer() : computer;
       // Keep the original Relay flag for old apps. The image extension is separately opt-in.
       const knowsRelay = understands(connection.client, 'relay');
       const relayRoute = knowsRelay ? relayInfo() : undefined;
+      const wantsConnectionId = background || understands(connection.client, 'connection.id');
       reply(response, 200, {
         type: 'ready', protocol: 1, computer: readyComputer, deviceId,
+        ...(wantsConnectionId ? { connectionId: connection.token } : {}),
         capabilities: ['session.watch', 'attachment.image', ...capabilities.filter((name) => !CLIENT_CAPABILITIES.has(name) || understands(connection.client, name))],
         ...(restricted && knowsRelay ? { textOnly: true } : {}),
         ...(relayImages && knowsRelay && understands(connection.client, 'relay.images') ? { relayImages: true } : {}),
@@ -608,14 +649,15 @@ export async function createNativeServer({
 
     if (url.pathname === ROUTES.disconnect) {
       const deviceId = await authenticate(request);
-      await closeConnection(connections.get(deviceId));
+      const connection = resolveConnection(request, deviceId);
+      if (connection) await closeConnection(connection);
       reply(response, 200, { ok: true, result: {} });
       return;
     }
 
     if (url.pathname === ROUTES.events) {
       const deviceId = await authenticate(request);
-      const connection = connections.get(deviceId);
+      const connection = resolveConnection(request, deviceId);
       if (!connection || connection.closed) throw new HTTPError(409, 'DISCONNECTED');
       // A reconfigured tunnel can reconnect between polls. Refresh the phone's ready flags.
       if (relay && connection.viaRelay && connection.relayMode !== relayMode) throw new HTTPError(409, 'DISCONNECTED');
@@ -647,7 +689,7 @@ export async function createNativeServer({
     if ([ROUTES.upload, ROUTES.video, ROUTES.videoCover, ROUTES.videoStream].includes(url.pathname)) {
       if (restricted) throw new HTTPError(403, 'FORBIDDEN');
       const deviceId = await authenticate(request);
-      const connection = connections.get(deviceId);
+      const connection = resolveConnection(request, deviceId);
       if (!connection || connection.closed) throw new HTTPError(409, 'DISCONNECTED');
       const id = request.headers['x-dudu-request-id'];
       if (typeof id !== 'string' || !REQUEST_ID.test(id)) throw new HTTPError(400, 'BAD_REQUEST');
@@ -747,7 +789,7 @@ export async function createNativeServer({
 
     if (url.pathname === ROUTES.request) {
       const deviceId = await authenticate(request);
-      const connection = connections.get(deviceId);
+      const connection = resolveConnection(request, deviceId);
       if (!connection || connection.closed) throw new HTTPError(409, 'DISCONNECTED');
       touchConnection(connection);
       const restrictedRPC = restricted || (connection.viaRelay && connection.relayMode !== 'full');
@@ -795,7 +837,10 @@ export async function createNativeServer({
         const result = await dispatch(body.method, body.params, connection, { watchGeneration, ...(restrictedRPC ? { viaRelay: true } : {}) });
         if (!response.destroyed) reply(response, 200, { id: body.id, ok: true, result: result ?? {} });
       } catch (error) {
-        if (!response.destroyed) reply(response, 200, { id: body.id, ok: false, error: errorValue(error) });
+        if (!response.destroyed) {
+          if (connection.closed) reply(response, 409, { id: body.id, ok: false, error: errorValue(new HTTPError(409, 'DISCONNECTED')) });
+          else reply(response, 200, { id: body.id, ok: false, error: errorValue(error) });
+        }
       } finally {
         connection.inFlight.delete(body.id);
       }
@@ -854,7 +899,7 @@ export async function createNativeServer({
     async stopRelayListener() {
       const stopping = relayServer;
       relayServer = undefined;
-      await Promise.all([...connections.values()].filter((connection) => connection.viaRelay).map((connection) => closeConnection(connection)));
+      await Promise.all([...byToken.values()].filter((connection) => connection.viaRelay).map((connection) => closeConnection(connection)));
       if (!stopping) return;
       stopping.closeAllConnections?.();
       await new Promise((resolve) => stopping.close(() => resolve()));
@@ -863,7 +908,7 @@ export async function createNativeServer({
       if (closed) return;
       closed = true;
       onRevoke?.();
-      await Promise.all([...connections.values()].map((connection) => closeConnection(connection)));
+      await Promise.all([...byToken.values()].map((connection) => closeConnection(connection)));
       server.closeAllConnections?.();
       relayServer?.closeAllConnections?.();
       await Promise.all([
