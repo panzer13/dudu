@@ -2,7 +2,7 @@
   "expo": {
     "name": "dudu",
     "slug": "harness-mobile",
-    "version": "0.5.3",
+    "version": "0.5.4",
     "scheme": "harness-mobile",
     "orientation": "default",
     "icon": "./assets/icon.png",
