@@ -1,4 +1,5 @@
 import Combine
+import UIKit
 import XCTest
 @testable import Dudu
 
@@ -444,6 +445,38 @@ final class CoreStoreTests: XCTestCase {
         let pending = try XCTUnwrap(store.acceptedSubmissions.first)
         await transport.emitSubmissionSnapshot("a", running: true, canceled: [pending.requestId])
         XCTAssertTrue(store.displayedQueuedMessages.isEmpty)
+    }
+
+    func testSentPhotosSurviveQueueAndHistoryBeforeSendReceiptWithoutDownloading() async throws {
+        let transport = StoreTransportFixture()
+        let store = DuduStore(repository: StoreComputerFixture(), client: transport)
+        await store.start()
+        let target = DraftTarget(computerID: try XCTUnwrap(store.activeComputer?.id), sessionID: "a")
+        let photos = [1, 2].map { width in
+            let data = UIGraphicsImageRenderer(size: CGSize(width: width, height: 1)).pngData { _ in }
+            return UploadAttachment(id: "\(width)", name: "same.png", mimeType: "image/png", dataBase64: data.base64EncodedString())
+        }
+        await transport.emitSubmissionSnapshot("a", running: true)
+        await transport.holdNextRequest("session.send")
+        let sending = Task { try await store.send(text: "photos", attachments: photos, files: []) }
+        await transport.waitForRequest("session.send")
+        let requestId = try XCTUnwrap(store.acceptedSubmissions.first?.requestId)
+        await transport.emitSubmissionSnapshot("a", running: true, queued: [(requestId, "photos")],
+                                               imageIDs: ["queue:m:1", "queue:m:2"])
+        XCTAssertTrue(store.acceptedSubmissions.isEmpty)
+        let queued = try XCTUnwrap(store.displayedQueuedMessages.first?.attachments?.last)
+        let preview = await store.conversationImage(queued, target: target, fullSize: false)
+        await transport.emitSubmissionSnapshot("a", admitted: [(requestId, "photos")], imageIDs: ["m:1", "m:2"])
+        await transport.finishRequest("session.send")
+        try await sending.value
+        let admitted = try XCTUnwrap(store.transcript?.entries.first?.attachments?.first)
+        let original = await store.conversationImage(admitted, target: target, fullSize: true)
+        let second = try XCTUnwrap(preview?.image.size)
+        let first = try XCTUnwrap(original?.image.size)
+        XCTAssertEqual(second.width, 2 * second.height)
+        XCTAssertEqual(first.width, first.height)
+        let downloads = await transport.requestCount("session.attachment")
+        XCTAssertEqual(downloads, 0)
     }
 
     func testRejectedSendsRetireAndOtherConversationEchoesKeepTheirOwnIdentity() async throws {
@@ -3234,9 +3267,12 @@ private actor StoreTransportFixture: DuduTransport {
 
     func emitSubmissionSnapshot(
         _ id: String, running: Bool = false, admitted: [(String, String)] = [],
-        queued: [(String, String)] = [], canceled: [String] = []
+        queued: [(String, String)] = [], canceled: [String] = [], imageIDs: [String] = []
     ) async {
         var params = detail(id, text: id).objectValue!
+        let images = JSONValue.array(imageIDs.map {
+            .object(["kind": .string("image"), "id": .string($0), "name": .string("same.png")])
+        })
         var session = summary(id).objectValue!
         session["status"] = .string(running ? "running" : "idle")
         params["session"] = .object(session)
@@ -3245,14 +3281,15 @@ private actor StoreTransportFixture: DuduTransport {
             "entries": .array(admitted.enumerated().map { index, message in
                 .object([
                     "type": .string("user"), "id": .string("host-\(index)"),
-                    "seq": .number(Double(index + 1)), "text": .string(message.1), "requestId": .string(message.0)
+                    "seq": .number(Double(index + 1)), "text": .string(message.1), "requestId": .string(message.0),
+                    "attachments": images
                 ])
             }), "turns": .array([])
         ])
         params["queuedMessages"] = .array(queued.enumerated().map { index, message in
             .object([
                 "id": .string("queue-\(index)"), "text": .string(message.1),
-                "editable": .bool(true), "requestId": .string(message.0)
+                "editable": .bool(true), "requestId": .string(message.0), "attachments": images
             ])
         })
         params["canceledRequestIds"] = .array(canceled.map(JSONValue.string))

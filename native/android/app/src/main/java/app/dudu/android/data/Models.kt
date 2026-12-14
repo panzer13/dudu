@@ -158,7 +158,9 @@ data class Home(val rows: List<Conversation>, val pins: List<String>, val unread
 }
 data class Message(val id: String, val role: String, val text: String, val streaming: Boolean,
     val requestId: String? = null, val reasoning: String = "", val attachments: List<JSONObject> = emptyList(),
-    val raw: JSONObject = json(), val pending: Boolean = false)
+    val raw: JSONObject = json(), val pending: Boolean = false) {
+    internal fun sentPhoto(session: String, index: Int) = requestId?.let { SentPhoto(session, it, index) }
+}
 data class Session(
     val id: String, val watchId: String, val messages: List<Message>, val queue: List<Message>,
     val readPosition: JSONObject?, val state: String, val canceledRequestIds: Set<String> = emptySet(),

@@ -7,6 +7,7 @@ import { createProviders } from '../host/providers/index.mjs';
 import { AsyncQueue } from '../host/providers/async.mjs';
 import { CodexNormalizer } from '../host/providers/drivers/codex.mjs';
 import { startOarRun } from '../host/providers/oar.mjs';
+import { sessionActivityProjection as projection } from '../host/assistant/sessions/activity-projection.mjs';
 
 function fakeHost() {
   const handlers = new Map<string, Set<Function>>();
@@ -365,8 +366,15 @@ test('DSH commits a Markdown image reply before waiting for native work or next-
 
     // The real loop commits the finished stream before invoking agent/turn-stopping.
     const answer = { role: 'assistant', content: [{ type: 'text', text: reply }],
-      source: { kind: 'model', provider: 'fake', replayState: { nativeSessionId: session.id } } };
-    events.push({ type: 'assistant/message', data: { message: answer } });
+      source: { kind: 'model', provider: 'fake', replayState: firstChunks.at(-1).replayState } };
+    const event = { type: 'assistant/message', surfaceOp: 'append', seq: 3, time: 1000, data: { turn: 1, step: 1, message: answer } };
+    events.push(event);
+    const visible = projection.apply(projection.init(), event);
+    assert.equal(visible.messageSeq, event.seq, 'the reply reaches the list before DSH waits for native work');
+    assert.equal(visible.seq, event.seq);
+    assert.equal(visible.pending, null);
+    const ended = projection.apply(visible, { type: 'turn/end', seq: 4, time: 9000, data: { turn: 1, reason: { kind: 'completed' } } });
+    assert.equal(ended.messageAt, event.time, 'finishing the job later cannot reorder the reply');
     const completed = { kind: 'task_ended', taskId: 'monitor', status: 'completed' };
     const final = { kind: 'turn_ended', outcome: { kind: 'completed' } };
     if (timing !== 'before-root-end') {
@@ -413,6 +421,7 @@ test('DSH commits a Markdown image reply before waiting for native work or next-
     }
     const nextChunks = await next;
     assert.equal(nextChunks.at(-1).reason.kind, 'stop');
+    assert.equal(nextChunks.at(-1).replayState.foregroundComplete, undefined);
     assert.equal(nextChunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text).join(''), 'It is done.');
     assert.equal(starts, 1);
     assert.deepEqual(delivered, automatic ? [] : ['How is it going?', 'Has it finished?']);

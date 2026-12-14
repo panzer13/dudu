@@ -877,7 +877,8 @@ private fun MessageView(message: Message, state: UiState, model: DuduViewModel, 
             images.forEachIndexed { index, attachment ->
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
                     PendingMessage(pendingTail && others.isEmpty() && videos.isEmpty() && index == images.lastIndex) {
-                        Attachment(session.id, attachment, seq, model, AttachmentImageStyle.Message)
+                        Attachment(session.id, attachment, seq, model, AttachmentImageStyle.Message,
+                            message.sentPhoto(session.id, index))
                     }
                 }
             }

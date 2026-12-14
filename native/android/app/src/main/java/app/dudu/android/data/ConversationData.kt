@@ -25,6 +25,16 @@ internal fun List<SavedComputer>.updating(computer: SavedComputer): List<SavedCo
     return filterNot { it.id == computer.id }.toMutableList().apply { add(index, computer) }
 }
 
+/** The host assigns new block IDs in the queue and history, but preserves image order within a request. */
+internal data class SentPhoto(val session: String, val requestId: String, val index: Int) {
+    fun key(computer: String) = storageKey(prefix(computer), session, "$requestId:$index")
+
+    companion object {
+        const val CACHE = "sent-photo"
+        fun prefix(computer: String) = storageKey(CACHE, computer, "")
+    }
+}
+
 data class Outgoing(
     val requestId: String, val text: String, val attachments: List<JSONObject>,
     val accepted: Boolean = false, val failed: Boolean = false,
@@ -34,6 +44,9 @@ data class Outgoing(
      */
     val queued: Boolean = false,
 ) {
+    internal fun photos(session: String) = attachments.mapNotNull { it.nullableString("dataBase64") }
+        .mapIndexed { index, data -> SentPhoto(session, requestId, index) to data }
+
     fun json() = json("requestId" to requestId, "text" to text,
         "attachments" to JSONArray(attachments), "accepted" to accepted, "failed" to failed, "queued" to queued)
     fun message() = Message(requestId, "user", text, false, requestId,

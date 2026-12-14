@@ -197,6 +197,15 @@ function validQuestionCall(call) {
         && question.options.every((option) => typeof option?.label === 'string')));
 }
 
+// DSH's Web question card strips the recommendation suffix from submitted `selected` labels.
+const RECOMMENDED_SUFFIX = /\s*(?:\((?:recommended|推荐)\)|（(?:recommended|推荐)）)\s*$/iu;
+function matchedOption(question, value) {
+  if (typeof value !== 'string') return undefined;
+  const options = question.options ?? [];
+  return options.find((option) => option.label === value)
+    ?? options.find((option) => option.label.replace(RECOMMENDED_SUFFIX, '') === value);
+}
+
 export function validateAnswers(call, answers) {
   if (!validQuestionCall(call) || !Array.isArray(answers) || answers.length !== call.questions.length) fail('STALE_APPROVAL');
   const ids = new Set();
@@ -204,8 +213,10 @@ export function validateAnswers(call, answers) {
     if (!record(answer) || ids.has(answer.id)) fail('BAD_REQUEST');
     ids.add(answer.id);
     const question = call.questions.find((item) => item.id === answer.id);
-    if (!question || !Array.isArray(answer.selected) || new Set(answer.selected).size !== answer.selected.length
-      || answer.selected.some((label) => !(question.options ?? []).some((option) => option.label === label))
+    if (!question || !Array.isArray(answer.selected)) fail('BAD_REQUEST');
+    const matched = answer.selected.map((label) => matchedOption(question, label));
+    if (matched.some((option) => !option)
+      || new Set(matched.map((option) => option.label)).size !== answer.selected.length
       || !question.multiSelect && answer.selected.length > 1
       || answer.custom !== undefined && (typeof answer.custom !== 'string' || answer.custom.length > 60_000)
       || Object.keys(answer).some((key) => !['id', 'selected', 'custom'].includes(key))) fail('BAD_REQUEST');

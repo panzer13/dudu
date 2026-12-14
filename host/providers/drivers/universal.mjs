@@ -6,6 +6,7 @@ import {
 import { canonicalInput, fallbackSpecOf, kindOf, mirrorName, toolSpecs } from './universal-tools.mjs';
 import { removeAntigravityListings } from '../listing-leftovers.mjs';
 import { antigravityModelsMark } from './antigravity-models.mjs';
+import { withAntigravityActivity } from './antigravity-activity.mjs';
 
 // Grok, Kimi, OpenCode, Antigravity, CodeBuddy, Devin, Factory, Qwen and Qoder through OAR. They differ in how OAR reaches them (the first
 // six over ACP, Qwen and Qoder over stream-json, Factory over droid's own protocol) and in what they call their tools, and not in what DSH
@@ -19,8 +20,9 @@ import { antigravityModelsMark } from './antigravity-models.mjs';
 //   * A message written while the harness works waits for the next turn (`steering: false`): a steer that misses the turn runs as the
 //     harness's own turn, which DSH would not wait for.
 //   * No DSH-created background tasks, subagents or goals. OAR's native child reports still pass through the shared
-//     team observer; OpenCode 2.3+ explicitly marks its children as background. Task reports without that flag do not
-//     establish independent background execution. These runtimes do not support our native terminal-output extension.
+//     team observer; OpenCode 2.3+ explicitly marks its children as background. Antigravity observes its local store
+//     (`antigravity-activity.mjs`) to report background commands (with log tail, without per-task stop) and subagents.
+//     Task reports without that flag do not establish independent background execution.
 
 const text = (value) => (typeof value === 'string' ? value : '');
 
@@ -29,7 +31,7 @@ export const UNIVERSAL_HARNESSES = Object.freeze([
   { id: 'grok', name: 'Grok', runtime: grokRuntime, binaryEnv: 'OAR_GROK_BIN', login: 'Run `grok login` in a terminal.' },
   { id: 'kimi', name: 'Kimi', runtime: kimiRuntime, binaryEnv: 'OAR_KIMI_BIN', login: 'Run `kimi login` in a terminal.' },
   { id: 'opencode', name: 'OpenCode', runtime: opencodeRuntime, binaryEnv: 'OAR_OPENCODE_BIN', login: 'Run `opencode auth login` in a terminal.' },
-  { id: 'antigravity', name: 'Antigravity', runtime: antigravityRuntime, binaryEnv: 'OAR_ANTIGRAVITY_BIN', login: 'Run `agy` in a terminal and sign in.', listingCleanup: removeAntigravityListings, modelsMark: antigravityModelsMark },
+  { id: 'antigravity', name: 'Antigravity', runtime: withAntigravityActivity(antigravityRuntime), binaryEnv: 'OAR_ANTIGRAVITY_BIN', login: 'Run `agy` in a terminal and sign in.', listingCleanup: removeAntigravityListings, modelsMark: antigravityModelsMark },
   { id: 'codebuddy', name: 'CodeBuddy', runtime: codebuddyRuntime, binaryEnv: 'OAR_CODEBUDDY_BIN', login: 'Run `codebuddy` in a terminal and sign in.' },
   { id: 'devin', name: 'Devin', runtime: devinRuntime, binaryEnv: 'OAR_DEVIN_BIN', login: 'Run `devin auth login` in a terminal.' },
   { id: 'factory', name: 'Factory', runtime: factoryRuntime, binaryEnv: 'OAR_FACTORY_BIN', login: 'Run `droid` in a terminal and sign in.' },

@@ -18,6 +18,7 @@ import javax.crypto.spec.GCMParameterSpec
 
 class Vault(context: Context) {
     private val locks = ConcurrentHashMap<String, Mutex>()
+    private val photoWrites = Mutex()
     private val directory = File(context.noBackupFilesDir, "dudu")
     private val key: SecretKey by lazy {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -31,7 +32,13 @@ class Vault(context: Context) {
         }.generateKey()
     }
 
-    suspend fun read(name: String): String? = locks.getOrPut(name) { Mutex() }.withLock { withContext(Dispatchers.IO) {
+    // Use one file lock for the bounded photo cache so evicted photos leave no per-image locks behind.
+    private fun fileLock(name: String): Mutex {
+        val group = if (name.startsWith("${SentPhoto.CACHE}-")) SentPhoto.CACHE else name
+        return locks.getOrPut(group) { Mutex() }
+    }
+
+    suspend fun read(name: String): String? = fileLock(name).withLock { withContext(Dispatchers.IO) {
         try {
             val bytes = AtomicFile(file(name)).readFully()
             val ivSize = bytes[0].toInt()
@@ -43,7 +50,7 @@ class Vault(context: Context) {
         } catch (_: Exception) { null }
     } }
 
-    suspend fun write(name: String, value: String) = locks.getOrPut(name) { Mutex() }.withLock { withContext(Dispatchers.IO) {
+    suspend fun write(name: String, value: String) = fileLock(name).withLock { withContext(Dispatchers.IO) {
         directory.mkdirs()
         val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key) }
         val bytes = byteArrayOf(cipher.iv.size.toByte()) + cipher.iv + cipher.doFinal(value.toByteArray())
@@ -58,8 +65,32 @@ class Vault(context: Context) {
         }
     } }
 
-    suspend fun delete(name: String) = locks.getOrPut(name) { Mutex() }.withLock {
+    suspend fun delete(name: String) = fileLock(name).withLock {
         withContext(Dispatchers.IO) { AtomicFile(file(name)).delete() }
+    }
+
+    internal suspend fun savePhotos(computer: String, photos: List<Pair<SentPhoto, String>>) = photoWrites.withLock {
+        withContext(Dispatchers.IO) {
+            try {
+                for ((photo, data) in photos) write(photo.key(computer), data)
+            } finally {
+                trimPhotos(computer, 64L * 1024 * 1024)
+            }
+        }
+    }
+
+    internal suspend fun removePhotos(computer: String) = photoWrites.withLock {
+        withContext(Dispatchers.IO) { trimPhotos(computer, 0) }
+    }
+
+    private suspend fun trimPhotos(computer: String, limit: Long) {
+        val prefix = SentPhoto.prefix(computer) + "-"
+        val files = directory.listFiles { _, name -> name.startsWith(prefix) && !name.contains('.') } ?: return
+        var size = 0L
+        for (file in files.sortedByDescending { it.lastModified() }) {
+            size += file.length()
+            if (size > limit || limit == 0L) delete(file.name)
+        }
     }
 
     private fun file(name: String): File {

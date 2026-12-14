@@ -300,8 +300,8 @@ internal fun conversationMarkdownPicture(sessionId: String, seq: Long?, model: D
 }
 
 @Composable
-fun Attachment(sessionId: String, file: JSONObject, seq: Long?, model: DuduViewModel,
-    imageStyle: AttachmentImageStyle = AttachmentImageStyle.Inline) {
+internal fun Attachment(sessionId: String, file: JSONObject, seq: Long?, model: DuduViewModel,
+    imageStyle: AttachmentImageStyle = AttachmentImageStyle.Inline, sentPhoto: SentPhoto? = null) {
     if (file.optString("kind") == "file") {
         Surface(shape = RoundedCornerShape(10.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
             Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -342,7 +342,9 @@ fun Attachment(sessionId: String, file: JSONObject, seq: Long?, model: DuduViewM
     val withheld = (if (image) !LocalAllowsImages.current else LocalTextOnly.current) && !file.has("dataBase64")
     val unavailable = withheld && thumbnail == null
     fun read() = actions.run {
-        val result = if (file.has("dataBase64")) file else model.attachment(
+        val local = if (file.has("dataBase64")) file else sentPhoto?.let { model.sentPhoto(it) }
+        if (local == null && withheld) return@run
+        val result = local ?: model.attachment(
             if (file.optString("kind") in listOf("produced", "uploaded", "mentioned")) "session.file" else "session.attachment",
             json("id" to sessionId).apply {
                 if (file.has("source")) put("source", file.getString("source"))
@@ -359,8 +361,8 @@ fun Attachment(sessionId: String, file: JSONObject, seq: Long?, model: DuduViewM
         payload = result
     }
     if (image) {
-        LaunchedEffect(file.toString(), sourceSequence, actions.revision, withheld) {
-            if (!waitsForSequence && !withheld) read()
+        LaunchedEffect(file.toString(), sentPhoto, sourceSequence, actions.revision, withheld) {
+            if (!waitsForSequence && (!withheld || sentPhoto != null)) read()
         }
         val imageModifier = when (imageStyle) {
             AttachmentImageStyle.Inline -> Modifier.fillMaxWidth().heightIn(min = 72.dp, max = 240.dp)

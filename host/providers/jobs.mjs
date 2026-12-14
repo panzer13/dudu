@@ -60,6 +60,7 @@ export function createHarnessJobs({ host, route, log = console }) {
                 return {
                   done: entry.done.promise,
                   cancel: () => {
+                    if (typeof session.stopTask !== 'function') throw new Error('This harness does not support stopping an individual background task.');
                     void session.stopTask(task.taskId).then((answer) => {
                       if (answer.kind === 'rejected') entry.done.resolve({ status: 'failed', detail: answer.reason });
                     }, (error) => entry.done.resolve({ status: 'failed', detail: error.message }));

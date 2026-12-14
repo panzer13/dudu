@@ -11,8 +11,8 @@ const event = (type, seq, data = {}, time = seq * 100) => ({ type, seq, data, ti
 test('generic questions preserve option metadata and validate one complete answer batch', () => {
   const call = {
     callId: 'questions', state: 'continued', questions: [
-      { id: 'single', question: 'Theme?', options: [{ label: 'Light', description: 'Day' }, { label: 'Dark' }] },
-      { id: 'multi', question: 'Targets?', multiSelect: true, options: [{ label: 'iOS' }, { label: 'Mac' }] },
+      { id: 'single', question: 'Theme?', options: [{ label: 'Light (Recommended)', description: 'Day' }, { label: 'Dark' }] },
+      { id: 'multi', question: 'Targets?', multiSelect: true, options: [{ label: 'iOS（推荐）' }, { label: 'Mac' }] },
       { id: 'text', question: 'Name?' },
     ],
   };
@@ -23,11 +23,17 @@ test('generic questions preserve option metadata and validate one complete answe
     { id: 'text', selected: [], custom: 'Project' },
   ];
   assert.deepEqual(validateAnswers(call, answers), { answers });
+  const rawRecommended = [
+    { id: 'single', selected: ['Light (Recommended)'] }, { id: 'multi', selected: ['iOS（推荐）', 'Mac'] },
+    { id: 'text', selected: [] },
+  ];
+  assert.deepEqual(validateAnswers(call, rawRecommended), { answers: rawRecommended });
   assert.doesNotThrow(() => validateAnswers(call, call.questions.map(({ id }) => ({ id, selected: [] }))));
   for (const invalid of [
     [answers[0]], [answers[0], answers[0], answers[2]],
     [{ ...answers[0], selected: ['Light', 'Dark'] }, ...answers.slice(1)],
     [answers[0], { ...answers[1], selected: ['iOS', 'iOS'] }, answers[2]],
+    [answers[0], { ...answers[1], selected: ['iOS', 'iOS（推荐）'] }, answers[2]],
     [answers[0], answers[1], { ...answers[2], custom: 'x'.repeat(60_001) }],
     [answers[0], { ...answers[1], selected: ['unknown'] }, answers[2]],
   ]) assert.throws(() => validateAnswers(call, invalid));

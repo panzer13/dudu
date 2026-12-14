@@ -13,9 +13,11 @@ struct AcceptedSubmission: Equatable, Sendable, Identifiable {
     let files: [UploadedFile]
 
     var id: String { "submission:\(requestId)" }
+    static func imageID(requestId: String, index: Int) -> String { "submission:\(requestId):\(index)" }
+
     var attachments: [TranscriptAttachment] {
         images.enumerated().map { index, image in
-            TranscriptAttachment(kind: "image", name: image.name, id: "\(id):\(index)")
+            TranscriptAttachment(kind: "image", name: image.name, id: Self.imageID(requestId: requestId, index: index))
         } + files.map {
             TranscriptAttachment(kind: VideoPreviewStorage.isVideo(name: $0.name) ? "video" : "file", name: $0.name, id: $0.receiptId)
         }
