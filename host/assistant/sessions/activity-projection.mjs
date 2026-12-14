@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { scanSessionHistory } from '../../dsh-session-history.mjs';
 import { attentionForEvent, EMPTY_ATTENTION } from './session-state.mjs';
 
 const attentionSchema = z.object({
@@ -77,4 +78,26 @@ export function activityReaderOf(registered, projections) {
     return { stateOf: (session) => projections.stateOf(session, sessionActivityProjection.key) };
   }
   return undefined;
+}
+
+/**
+ * Compute `sessionActivityProjection` directly from session history without calling `query.observeSession`
+ * (which retains up to 5 complete cold logs in DSH's reader cache even after lease disposal).
+ * Returns `null` when absent or migration-required, or `undefined` when direct scanning is unavailable.
+ */
+export async function foldSessionActivity({ id, persistence, live, signal }) {
+  signal?.throwIfAborted();
+  const store = typeof persistence === 'function' ? persistence() : persistence;
+  if (!live?.(id) && typeof store?.stat === 'function') {
+    const stored = await store.stat(id, { signal });
+    if (!stored || stored.formatStatus === 'migration-required') return null;
+  }
+  let state = sessionActivityProjection.init();
+  const scanned = await scanSessionHistory({
+    id, persistence: store, live, signal,
+    visit(events) {
+      for (const event of events) state = sessionActivityProjection.apply(state, event);
+    },
+  });
+  return scanned ? state : undefined;
 }

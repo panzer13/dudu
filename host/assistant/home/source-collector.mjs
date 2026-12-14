@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { rm, stat } from 'node:fs/promises';
+import { basename, dirname } from 'node:path';
+import { setImmediate as yieldToLoop } from 'node:timers/promises';
 import { mountNativeTools } from '../../dsh-tools.mjs';
 import { duduCatalog, pickModel } from '../dispatch/dsh-llm.mjs';
 import { isHarness } from '../../providers/catalog.mjs';
@@ -11,8 +13,8 @@ import { registerPrompt } from './system-prompt.mjs';
 
 export { INTAKE_PREFIX };
 /**
- * One DSH session serves one collector for this many collections, then another takes over and this one is folded away: what the model reads
- * each time is the whole conversation, so it cannot be allowed to grow without end. A collection that fails does not wait for the count.
+ * One DSH session serves one collector for this many collections, then resets so what the model reads each time
+ * cannot grow without end. A collection that fails does not wait for the count.
  */
 export const MAX_RUNS = 24;
 /**
@@ -21,6 +23,78 @@ export const MAX_RUNS = 24;
  */
 export const PROMPT_VERSION = 7;
 const STOP_WAIT_MS = 5_000;
+const STALE_GRACE_MS = 60_000;
+
+/** Strict check before deleting any collector session or projection cache entry: never matches user or main Dudu sessions. */
+const isSafeIntakeId = (id) => typeof id === 'string' && id.startsWith(INTAKE_PREFIX)
+  && id.length > INTAKE_PREFIX.length && !id.includes('/') && !id.includes('\\') && !id.includes('..');
+
+/** Fixed per-collector slot ID used on hosts that support in-memory `createFromData`, bounding projection cache entries to 1 per collector. */
+export function intakeSlotId(sourceId) {
+  const raw = String(sourceId ?? '');
+  const clean = raw.replace(/[^A-Za-z0-9_-]/g, '_');
+  const suffix = clean && clean === raw && clean.length <= 48
+    ? clean
+    : createHash('sha256').update(raw).digest('hex').slice(0, 16);
+  return `${INTAKE_PREFIX}${suffix}`;
+}
+
+class MemorySessionDataView {
+  constructor(source) { this.source = source; }
+  get header() { return this.source.header; }
+  get inheritedEventCount() { return this.source.inheritedEventCount; }
+  get seq() { return this.source.seq; }
+  get isEmpty() { return this.source.isEmpty; }
+  get writable() { return false; }
+  readonlyView() { return this; }
+  eventAt(seq) { return this.source.eventAt(seq); }
+  snapshotEvents(fromSeq, toSeqExclusive) { return this.source.snapshotEvents(fromSeq, toSeqExclusive); }
+  readEvents(fromSeq, toSeqExclusive) { return this.source.readEvents(fromSeq, toSeqExclusive); }
+  getState(key) { return this.source.getState(key); }
+  getStates(keys) { return this.source.getStates(keys); }
+  fork(childId, options) { return this.source.fork(childId, options); }
+}
+
+class MemorySessionData {
+  #service;
+  #view;
+  #snapshot;
+  constructor({ header, inheritedEventCount = 0, events = [] }, service) {
+    this.header = header;
+    this.inheritedEventCount = inheritedEventCount;
+    this.events = events;
+    this.#service = service;
+  }
+  get service() { return this.#service; }
+  get seq() { return this.events.length; }
+  get isEmpty() { return this.events.length === 0; }
+  get writable() { return true; }
+  eventAt(seq) { return this.events[seq]; }
+  snapshotEvents(fromSeq = 0, toSeqExclusive = this.seq) {
+    if (fromSeq === 0 && toSeqExclusive === this.events.length) {
+      this.#snapshot ??= Object.freeze([...this.events]);
+      return this.#snapshot;
+    }
+    return Object.freeze(this.events.slice(fromSeq, toSeqExclusive));
+  }
+  readEvents(fromSeq = 0, toSeqExclusive = this.seq) {
+    return Promise.resolve(this.snapshotEvents(fromSeq, toSeqExclusive));
+  }
+  readonlyView() { return this.#view ??= new MemorySessionDataView(this); }
+  getState(key) { return this.#service.getState(this, key); }
+  getStates(keys) { return this.#service.getStates(this, keys); }
+  fork() { return Promise.reject(new Error(`session "${this.header.id}" array data does not implement fork`)); }
+  append(events) {
+    for (const event of events) this.events.push(event);
+    this.#snapshot = undefined;
+  }
+  flush() { return Promise.resolve(); }
+  close() { return Promise.resolve(); }
+}
+
+const buildMemoryHeader = (id, cwd, now) => Object.freeze({
+  version: 4, id, createdAt: now(), ...(cwd === undefined ? {} : { cwd }), isSeeded: false,
+});
 
 // Which tools of an MCP server a collection may call. DSH does not carry a server's own `readOnlyHint` into its tool registry (checked on a real DSH:
 // the annotation is not there, and the "read-only" session ran a write tool of a server), so the registry's annotation counts when it is there, and
@@ -98,7 +172,7 @@ function readState(file) {
  * session for every collection and what the model found out about the source is still in front of it. The agent is opened for a collection
  * and let go of after it; the session stays on disk.
  */
-export function createSourceCollector(ctx, { folder, file = null, maxRuns = MAX_RUNS, warn = console.warn, permission = () => 'read-only', connections = () => null, model: savedModel = () => undefined }) {
+export function createSourceCollector(ctx, { folder, file = null, maxRuns = MAX_RUNS, warn = console.warn, permission = () => 'read-only', connections = () => null, model: savedModel = () => undefined, activeCollectors = null, graceMs = STALE_GRACE_MS, now = Date.now }) {
   const state = file ? readState(file) : { sessions: {} };
   const save = () => {
     if (!file) return;
@@ -108,7 +182,73 @@ export function createSourceCollector(ctx, { folder, file = null, maxRuns = MAX_
     renameSync(temp, file);
   };
   const tails = new Map(); // collector id -> the collection in flight or last, so that two of one collector never share a session at once
-  const optional = (name) => { try { return ctx[name]; } catch { return undefined; } };
+  const memorySlots = new Map(); // collector id -> { sessionId, header, cwd, events, runs, v } when running in memory
+  const activeIds = new Set(); // session ids currently executing a collection
+  let arrayDataCtor;
+  let arrayDataLoaded = false;
+  const optional = (name) => {
+    try {
+      if (typeof ctx.get === 'function') {
+        const found = ctx.get(name);
+        if (found !== undefined) return found;
+      }
+      return ctx[name];
+    } catch { return undefined; }
+  };
+  const sessionDataOf = () => {
+    const service = optional('sessionData');
+    return service && typeof service.getState === 'function' && typeof service.getStates === 'function' ? service : null;
+  };
+  const canUseMemory = () => typeof optional('agents')?.createFromData === 'function' && Boolean(sessionDataOf());
+  const projCacheTable = () => {
+    try { return optional('storageDomain')?.get?.('session_projcache')?.table?.('sessions') ?? null; }
+    catch { return null; }
+  };
+  async function createMemoryData(log, sessionData) {
+    if (!arrayDataLoaded) {
+      arrayDataLoaded = true;
+      try {
+        const mod = typeof ctx.loader?.import === 'function' ? await ctx.loader.import('@deepseek-ai/dsh-session-data') : null;
+        if (typeof mod?.ArraySessionData === 'function') arrayDataCtor = mod.ArraySessionData;
+      } catch { /* fall back to compatible MemorySessionData */ }
+    }
+    return arrayDataCtor ? new arrayDataCtor(log, sessionData) : new MemorySessionData(log, sessionData);
+  }
+  const isLive = (id) => activeIds.has(id) || Boolean(optional('sessions')?.get?.(id)) || Boolean(optional('agents')?.get?.(id));
+
+  /** Removes a retired intake session from DSH's projection cache and disk storage when safe; never touches user or main Dudu sessions. */
+  async function purgeIntakeSession(id, { location = undefined, projTable = projCacheTable(), ignoreAge = false } = {}) {
+    if (!isSafeIntakeId(id) || isLive(id)) return false;
+    const persistence = optional('sessionPersistence');
+    let loc = location;
+    if (loc === undefined && typeof persistence?.stat === 'function') {
+      try { loc = (await persistence.stat(id))?.location ?? null; }
+      catch { loc = null; }
+    }
+    const filePath = loc?.kind === 'jsonl' && typeof loc.path === 'string' ? loc.path : null;
+    const sessionDir = filePath ? dirname(filePath) : null;
+    const safeDir = sessionDir && basename(sessionDir) === id && isSafeIntakeId(basename(sessionDir)) ? sessionDir : null;
+    if (filePath && !ignoreAge && graceMs > 0) {
+      try {
+        const info = await stat(filePath);
+        if (now() - info.mtimeMs < graceMs) return false;
+      } catch (error) {
+        if (error?.code !== 'ENOENT') return false;
+      }
+    }
+    let removed = false;
+    if (projTable && typeof projTable.delete === 'function') {
+      try {
+        const had = typeof projTable.get === 'function' ? projTable.get(id) !== undefined : true;
+        if (had) { await projTable.delete(id); removed = true; }
+      } catch (error) { warn(`[dudu] Could not remove collector projection cache ${id}: ${error?.message ?? error}`); }
+    }
+    if (safeDir) {
+      try { await rm(safeDir, { recursive: true, force: true }); removed = true; }
+      catch (error) { warn(`[dudu] Could not remove collector session ${id}: ${error?.message ?? error}`); }
+    }
+    return removed;
+  }
 
   /**
    * The permission preset a collection runs with: the one the owner chose for 嘟嘟's own sessions (Settings, General), when DSH offers it, else read only. A read-only
@@ -189,14 +329,38 @@ export function createSourceCollector(ctx, { folder, file = null, maxRuns = MAX_
     const model = saved?.provider && saved?.model && !isHarness(saved.provider) ? { provider: saved.provider, model: saved.model, ...(saved.reasoningEffort ? { reasoningEffort: saved.reasoningEffort } : {}) } : pickModel(await duduCatalog(ctx));
     if (!model) throw new Error('This DSH has no conversation model.');
 
-    let entry = state.sessions[source.id];
-    if (entry && (entry.runs >= maxRuns || entry.v !== PROMPT_VERSION)) {
-      delete state.sessions[source.id];
-      if (entry.created) await fold(entry.sessionId);
-      entry = undefined;
+    const useMemory = canUseMemory();
+    let entry;
+    let slot;
+    let slotHeader;
+    let runSessionId;
+    if (useMemory) {
+      runSessionId = intakeSlotId(source.id);
+      const legacy = state.sessions[source.id];
+      if (legacy) {
+        delete state.sessions[source.id];
+        save();
+        if (legacy.sessionId !== runSessionId) void purgeIntakeSession(legacy.sessionId, { ignoreAge: true }).catch(() => {});
+      }
+      slot = memorySlots.get(source.id);
+      if (slot && (slot.runs >= maxRuns || slot.v !== PROMPT_VERSION || slot.cwd !== folder())) {
+        memorySlots.delete(source.id);
+        slot = undefined;
+      }
+    } else {
+      entry = state.sessions[source.id];
+      if (entry && (entry.runs >= maxRuns || entry.v !== PROMPT_VERSION)) {
+        delete state.sessions[source.id];
+        if (entry.created) {
+          await fold(entry.sessionId);
+          await purgeIntakeSession(entry.sessionId, { ignoreAge: true });
+        }
+        entry = undefined;
+      }
+      if (!entry) entry = state.sessions[source.id] = { sessionId: `${INTAKE_PREFIX}${randomUUID()}`, runs: 0, created: false, v: PROMPT_VERSION };
+      save(); // before the session exists: a session that is not in this file is one the tidy may put away
+      runSessionId = entry.sessionId;
     }
-    if (!entry) entry = state.sessions[source.id] = { sessionId: `${INTAKE_PREFIX}${randomUUID()}`, runs: 0, created: false, v: PROMPT_VERSION };
-    save(); // before the session exists: a session that is not in this file is one the tidy may put away
 
     let handle;
     let abort;
@@ -207,6 +371,7 @@ export function createSourceCollector(ctx, { folder, file = null, maxRuns = MAX_
     let lastError = null;
     let submitting = Promise.resolve();
     let closeLink = null; // the connection to the connector's MCP server, for as long as the collection lasts
+    let retainedEvents = null;
     const stopped = new Promise((_, reject) => {
       abort = () => { reject(signal.reason ?? new Error('Collection stopped.')); };
       signal?.addEventListener('abort', abort, { once: true });
@@ -280,6 +445,23 @@ If access fails, submit {"ok":false,"error":"the actual reason"}. Do not invent 
     }
 
     async function open() {
+      if (useMemory) {
+        const sessionData = sessionDataOf();
+        if (slot) {
+          try {
+            slotHeader = slot.header;
+            const data = await createMemoryData({ header: slotHeader, inheritedEventCount: 0, events: [...slot.events] }, sessionData);
+            return await ctx.agents.createFromData(data, { mode: 'restore', agentOptions: model, setup, signal });
+          } catch (error) {
+            warn(`[dudu] An in-memory collection session could not be restored, starting fresh: ${error?.message ?? error}`);
+            memorySlots.delete(source.id);
+            slot = undefined;
+          }
+        }
+        slotHeader = buildMemoryHeader(runSessionId, folder(), now);
+        const data = await createMemoryData({ header: slotHeader, inheritedEventCount: 0, events: [] }, sessionData);
+        return await ctx.agents.createFromData(data, { mode: 'create', agentOptions: model, setup, signal });
+      }
       if (entry.created || await stored(entry.sessionId)) {
         entry.created = true;
         try {
@@ -288,10 +470,12 @@ If access fails, submit {"ok":false,"error":"the actual reason"}. Do not invent 
           // A session that cannot be opened again (it was removed, or it is damaged) is replaced; it is not worth stopping the collection for.
           warn(`[dudu] A collection session could not be opened again, another one starts: ${error?.message ?? error}`);
           await fold(entry.sessionId);
+          await purgeIntakeSession(entry.sessionId, { ignoreAge: true });
           entry.sessionId = `${INTAKE_PREFIX}${randomUUID()}`;
           entry.runs = 0;
           entry.created = false;
           save();
+          runSessionId = entry.sessionId;
         }
       }
       const opened = await ctx.agents.create({ sessionId: entry.sessionId, meta: { cwd: folder() }, agentOptions: model, setup });
@@ -300,8 +484,10 @@ If access fails, submit {"ok":false,"error":"the actual reason"}. Do not invent 
       return opened;
     }
 
+    activeIds.add(runSessionId);
     const work = (async () => {
       handle = await open();
+      activeIds.add(handle.agent.session.id);
       signal?.throwIfAborted();
       const before = handle.agent.session.seq; // what this collection says starts here; the conversation holds the earlier ones too
       await ctx.sessionController.prompt({
@@ -309,7 +495,9 @@ If access fails, submit {"ok":false,"error":"the actual reason"}. Do not invent 
         content: [{ type: 'text', text: ask ?? `Collector: ${source.name}\n${reach(source.via)}What to collect:\n${source.prompt ?? source.description}\n\nLast collection: ${since ? new Date(since).toISOString() : 'first collection'}\nCollect what is new or changed since then.` }],
       }, signal ?? new AbortController().signal);
       await handle.agent.whenIdle();
-      const events = handle.agent.session.snapshotEvents().filter((event) => !(event.seq < before));
+      const snapshot = handle.agent.session.snapshotEvents();
+      if (useMemory) retainedEvents = [...snapshot];
+      const events = snapshot.filter((event) => !(event.seq < before));
       const end = events.filter((event) => event.type === 'turn/end').at(-1);
       if (end?.data?.reason?.kind !== 'completed') throw new Error(end?.data?.reason?.error?.message ?? 'Collection did not complete.');
       if (sourceError) {
@@ -333,13 +521,23 @@ If access fails, submit {"ok":false,"error":"the actual reason"}. Do not invent 
           await ctx.sessionController.cancel({ sessionId: handle.agent.session.id }).catch(() => {});
           await Promise.race([handle.agent.whenIdle().catch(() => {}), new Promise((resolve) => setTimeout(resolve, STOP_WAIT_MS).unref?.())]);
         }
+        const liveId = handle.agent.session.id;
         await handle.dispose();
-        if (state.sessions[source.id] === entry) {
+        activeIds.delete(liveId);
+        if (useMemory) {
+          const nextRuns = done ? (slot?.runs ?? 0) + 1 : maxRuns;
+          if (done && nextRuns < maxRuns && retainedEvents && slotHeader) {
+            memorySlots.set(source.id, { sessionId: runSessionId, header: slotHeader, cwd: folder(), events: retainedEvents, runs: nextRuns, v: PROMPT_VERSION });
+          } else {
+            memorySlots.delete(source.id);
+          }
+        } else if (state.sessions[source.id] === entry) {
           // A session whose collection went wrong is not used again: the next collection starts another.
           entry.runs = done ? entry.runs + 1 : maxRuns;
           save();
         }
       }
+      activeIds.delete(runSessionId);
     }
   }
 
@@ -356,27 +554,88 @@ If access fails, submit {"ok":false,"error":"the actual reason"}. Do not invent 
   collect.fill = (source, record, options = {}) => collect(source, { ...options, ask: fillQuestion(source, record) });
 
   /**
-   * Puts away the collection sessions this plugin made before it kept one for each connector: they are in DSH's list of sessions, not in
-   * `file`. Only ids made here are touched, and only folded away (the owner can bring one back).
+   * Cleans up retired `dudu-assistant-intake-*` sessions from DSH's projection cache and disk storage.
+   * On older DSH runtimes without `sessionPersistence.list` or `storageDomain`, falls back to archiving
+   * unreferenced collector sessions in the sidebar so they stay hidden.
    */
-  collect.tidy = async () => {
+  let tidying = null;
+  collect.tidy = () => (tidying ??= (async () => {
+    const useMemory = canUseMemory();
+    const keep = new Set([...activeIds, ...[...memorySlots.values()].map((slot) => slot.sessionId)]);
+    if (useMemory) {
+      const known = activeCollectors?.();
+      if (Array.isArray(known)) for (const id of known) keep.add(intakeSlotId(id));
+    } else {
+      for (const entry of Object.values(state.sessions)) keep.add(entry.sessionId);
+    }
+
+    const persistence = optional('sessionPersistence');
+    const projTable = projCacheTable();
+    const canPurge = typeof persistence?.list === 'function' || Boolean(projTable && typeof projTable.keys === 'function');
+    if (canPurge) {
+      const storedLocations = new Map();
+      if (typeof persistence?.list === 'function') {
+        try {
+          for (const item of await persistence.list()) {
+            const id = item?.header?.id;
+            if (isSafeIntakeId(id)) storedLocations.set(id, item.location ?? null);
+          }
+        } catch { /* fall through to projection cache keys */ }
+      }
+      const candidates = new Set(storedLocations.keys());
+      if (projTable && typeof projTable.keys === 'function') {
+        for (const id of projTable.keys()) if (isSafeIntakeId(id)) candidates.add(id);
+      }
+      let purged = 0;
+      let checked = 0;
+      let stateChanged = false;
+      for (const id of candidates) {
+        if (keep.has(id) || isLive(id)) continue;
+        const removed = await purgeIntakeSession(id, {
+          location: storedLocations.has(id) ? storedLocations.get(id) : null,
+          projTable,
+        });
+        if (removed) {
+          purged++;
+          if (useMemory) {
+            for (const [collectorId, entry] of Object.entries(state.sessions)) {
+              if (entry.sessionId === id) { delete state.sessions[collectorId]; stateChanged = true; }
+            }
+          }
+        }
+        if (++checked % 25 === 0) await yieldToLoop();
+      }
+      if (stateChanged) save();
+      if (purged > 0) warn(`[dudu] Cleaned ${purged} retired collector session${purged === 1 ? '' : 's'}.`);
+      return purged;
+    }
+
     let items;
     try {
       const result = await ctx.sessionController.list();
       items = result.items ?? result;
     } catch { return 0; }
-    const keep = new Set(Object.values(state.sessions).map((entry) => entry.sessionId));
     const folded = new Set(optional('workspaceRegistry')?.archivedSessionIds ?? []);
     let count = 0;
     for (const item of items) {
       const id = item?.sessionId ?? item?.id;
-      if (typeof id !== 'string' || !id.startsWith(INTAKE_PREFIX) || keep.has(id) || folded.has(id)) continue;
+      if (!isSafeIntakeId(id) || keep.has(id) || folded.has(id)) continue;
       try {
         await optional('workspaceRegistry').archiveSession(id, { stopActivity: true });
         count++;
       } catch { /* it is running, or already gone */ }
     }
     return count;
+  })().finally(() => { tidying = null; }));
+
+  /** Drops any retained state and cleans up the collector's retired intake session after the collector is removed. */
+  collect.forget = (collectorId) => {
+    const slot = memorySlots.get(collectorId);
+    memorySlots.delete(collectorId);
+    const saved = state.sessions[collectorId];
+    if (saved) { delete state.sessions[collectorId]; save(); }
+    const ids = new Set([slot?.sessionId, saved?.sessionId, canUseMemory() ? intakeSlotId(collectorId) : null].filter(Boolean));
+    for (const id of ids) void purgeIntakeSession(id, { ignoreAge: true }).catch(() => {});
   };
   return collect;
 }

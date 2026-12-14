@@ -59,9 +59,10 @@ object AppDeclaration {
      * `sessions.archived`, `sessions.delta`, `board.delta`, `inbox.version`, `lists.push`: fetch archived sessions when requested and apply the computer's list changes to the cached version.
      * `board.sync`: use the board's change cursor with a computer that advertises it in ready.
      * `conversation.thinking.lazy`: load the full thinking text when its row is expanded.
+     * `connection.id`: scope requests, event polls and disconnects to the exact connection token returned in ready.
      */
     val capabilities = listOf("settings.rich", "board.push", "board.latest", "notifications.events", "search.filters", "inbox.forward-note", "issues.models", "conversation.video-links", "conversation.video-stream", "conversation.handoff", "conversation.codex-speed", "relay", "relay.images", "navigation.version", "board.version", "sessions.version",
-        "sessions.archived", "sessions.delta", "board.delta", "inbox.version", "lists.push", "board.sync", "board.messages", "board.fields", "conversation.sync", "conversation.tools.compact", "conversation.thinking.lazy", "catalog.version", "config.v1")
+        "sessions.archived", "sessions.delta", "board.delta", "inbox.version", "lists.push", "board.sync", "board.messages", "board.fields", "conversation.sync", "conversation.tools.compact", "conversation.thinking.lazy", "catalog.version", "config.v1", "connection.id")
     @Volatile var version = ""
     @Volatile var build = ""
     fun json(): JSONObject = JSONObject().put("app", JSONObject().put("platform", "android").put("version", version).put("build", build))
@@ -77,6 +78,7 @@ class DuduApi(endpoint: Endpoint, private val expectedComputer: String? = endpoi
     fun retire() { retired = true; client.dispatcher.cancelAll() }
 
     @Volatile private var facts = ConnectionFacts()
+    @Volatile private var connectionId: String? = null
     val textOnly: Boolean get() = facts.textOnly
     val relayImages: Boolean get() = facts.relayImages
     @Volatile var supportsListUpdates = false
@@ -217,6 +219,7 @@ class DuduApi(endpoint: Endpoint, private val expectedComputer: String? = endpoi
             candidate.identified(computer.getString("id"), ready.nullableString("deviceId"), routes, facts.relayHostId, facts.relayEnabled)
         } catch (_: Exception) { throw ApiFailure("PROTOCOL_ERROR") }
         this.facts = facts
+        connectionId = ready.nullableString("connectionId")
         val capabilities = ready.optJSONArray("capabilities")?.strings().orEmpty()
         supportsListUpdates = "lists.push" in capabilities
         supportsBoardSync = "board.sync" in capabilities
@@ -404,12 +407,14 @@ class DuduApi(endpoint: Endpoint, private val expectedComputer: String? = endpoi
     }
 
     suspend fun disconnect() {
+        val currentConnectionId = connectionId
+        connectionId = null
         facts = ConnectionFacts()
         supportsListUpdates = false
         supportsBoardSync = false
         supportsNativeConfig = false
         offeredBoardCursor = null
-        postAt("/api/v1/disconnect", JSONObject(), timeoutSeconds = 2, allowRetired = true)
+        postAt("/api/v1/disconnect", JSONObject(), timeoutSeconds = 2, allowRetired = true, connectionIdOverride = currentConnectionId)
     }
 
     suspend fun upload(id: String, name: String, length: Long?, open: () -> java.io.InputStream): JSONObject = withContext(Dispatchers.IO) {
@@ -437,6 +442,7 @@ class DuduApi(endpoint: Endpoint, private val expectedComputer: String? = endpoi
         val request = Request.Builder().url(url).header("Authorization", "Bearer ${endpoint.token}")
             .header("X-Dudu-Request-ID", requestId).header("X-Dudu-Client", "android")
             .header("Accept-Language", language.ifBlank { Locale.getDefault().toLanguageTag() })
+            .apply { connectionId?.let { header("X-Dudu-Connection-Id", it) } }
             .post(body).build()
         val started = System.nanoTime()
         val response = try { client.newCall(request).await() } catch (error: Exception) {
@@ -467,6 +473,7 @@ class DuduApi(endpoint: Endpoint, private val expectedComputer: String? = endpoi
         val request = Request.Builder().url("${endpoint.origin}/api/v1/file/video")
             .header("Authorization", "Bearer ${endpoint.token}").header("X-Dudu-Request-ID", UUID.randomUUID().toString())
             .header("X-Dudu-Client", "android")
+            .apply { connectionId?.let { header("X-Dudu-Connection-Id", it) } }
             .header("Accept", "video/*").post(params.toString().toRequestBody("application/json".toMediaType())).build()
         client.newCall(request).await().use { response ->
             if (!response.isSuccessful) throw ApiFailure("UPSTREAM_ERROR")
@@ -543,7 +550,8 @@ class DuduApi(endpoint: Endpoint, private val expectedComputer: String? = endpoi
 
     private suspend fun postAt(path: String, body: JSONObject, origin: String = endpoint.origin,
         authenticated: Boolean = true, maxBytes: Long = 24 * 1024 * 1024,
-        timeoutSeconds: Long? = null, allowRetired: Boolean = false, transferId: String? = null): JSONObject = withContext(Dispatchers.IO) {
+        timeoutSeconds: Long? = null, allowRetired: Boolean = false, transferId: String? = null,
+        connectionIdOverride: String? = null): JSONObject = withContext(Dispatchers.IO) {
         if (retired && !allowRetired) throw CancellationException("Computer switched")
         val trace = Trace()
         val builder = Request.Builder().url("$origin$path")
@@ -552,6 +560,8 @@ class DuduApi(endpoint: Endpoint, private val expectedComputer: String? = endpoi
             .header("Cache-Control", "no-store")
             .tag(Trace::class.java, trace)
         if (authenticated) builder.header("Authorization", "Bearer ${endpoint.token}")
+        val activeConnectionId = connectionIdOverride ?: if (path == "/api/v1/connect" || path == "/api/v1/probe") null else connectionId
+        activeConnectionId?.let { builder.header("X-Dudu-Connection-Id", it) }
         transferId?.let { builder.header("X-Dudu-Request-ID", it) }
         builder.post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
         // A request allowed longer than the connection's read timeout (adding a connector: 120 s) reads for that long; the client shares the same pool.

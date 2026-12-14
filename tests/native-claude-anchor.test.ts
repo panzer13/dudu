@@ -185,3 +185,61 @@ for (const indexed of [false, true]) test(`large Claude synchronization appends 
   if (indexed) assert.ok(pendingReads.length > 0 && pendingReads.every(([start]) => start > 0));
   assert.ok(warnings.some((line) => line.includes('Claude sync of a large transcript') && line.includes('searched')), 'the synchronization says how much it read');
 });
+
+test('large Claude sync scans live sessions via eventAt without observeSession and keeps no-imported-message put off while transcript grows', async (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'dudu-claude-live-scan-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const sid = '22222222-3333-4444-5555-666666666666';
+  const projects = join(base, 'projects', 'app');
+  mkdirSync(projects, { recursive: true });
+  const file = join(projects, `${sid}.jsonl`);
+  const write = (records: object[]) => writeFileSync(file, records.map((record) => JSON.stringify(record)).join('\n') + '\n');
+  write([prompt('u1', null, 'first'), reply('a1', 'u1', 'one', 'm1')]);
+  const liveEvents = [
+    { seq: 0, type: 'turn/start', time: 1, data: { turn: 1 } },
+    { seq: 1, type: 'user/message', time: 2, surfaceOp: 'append', data: { id: 'dsh-user-1', source: { kind: 'user' }, content: [{ type: 'text', text: 'first' }] } },
+  ];
+  let eventReads = 0;
+  const liveSession = {
+    id: 'session-live-1',
+    header: { id: 'session-live-1', cwd: '/work' },
+    get seq() { return liveEvents.length; },
+    eventAt(index: number) { eventReads++; return liveEvents[index]; },
+  };
+  let clock = 1_000_000;
+  const links = await createLinkStore(join(base, 'state'));
+  links.record({ route: 'claude', nativeSessionId: sid, sessionId: liveSession.id });
+  await links.flush();
+  const source = { id: 'claude', name: 'Claude', route: 'claude', driver: { listModels: async () => [], resolveModel: async () => ({}) } };
+  const service = createNativeSessions({
+    sources: () => [source], links, claude: { root: join(base, 'projects') },
+    persistence: () => ({ stat: async () => ({ header: liveSession.header, revision: 'r1' }) }),
+    workspaces: () => ({ create: async () => ({ id: 'ws', attachSession: async () => {} }) }),
+    agents: () => ({ get: (id: string) => id === liveSession.id ? { status: 'idle', session: liveSession } : undefined }),
+    sessions: () => ({ get: (id: string) => id === liveSession.id ? liveSession : undefined }),
+    query: () => ({
+      observeSession() { assert.fail('live large-transcript anchor lookup must not call observeSession'); },
+      readSession() { assert.fail('live large-transcript anchor lookup must not call readSession'); },
+    }),
+    now: () => clock,
+    hugeBytes: 1,
+  });
+  t.after(async () => { await service.close(); });
+  const warn = console.warn;
+  console.warn = () => {};
+  t.after(() => { console.warn = warn; });
+
+  const first: any = await service.sync({ sessionIds: [liveSession.id] });
+  assert.deepEqual(first.updated, []);
+  assert.equal(eventReads, liveEvents.length);
+
+  // Growing the active transcript must not re-scan a permanently non-imported session until fresh or expiry.
+  write([prompt('u1', null, 'first'), reply('a1', 'u1', 'one', 'm1'), prompt('u2', 'a1', 'second'), reply('a2', 'u2', 'two', 'm2')]);
+  clock += 60_000;
+  await service.sync({ sessionIds: [liveSession.id] });
+  assert.equal(eventReads, liveEvents.length, 'sticky refusal avoids re-scanning on every turn');
+
+  // An explicit refresh still re-checks immediately.
+  await service.sync({ sessionIds: [liveSession.id], fresh: true });
+  assert.equal(eventReads, liveEvents.length * 2);
+});

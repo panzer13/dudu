@@ -384,3 +384,64 @@ test('changing a cold session access resolves that same DSH agent and refuses a 
   await assert.rejects(adapter.setAccess('existing', 'danger-full-access'), /current turn stops/);
   assert.equal(calls.filter(([name]) => name === 'set').length, 1);
 });
+
+test('repairDefaults skips ineligible Claude sessions without opening logs, exits early, and does not rescan settled sessions', async () => {
+  const opens: string[] = [];
+  const reads: number[] = [];
+  const selected: any[] = [];
+  const eventsById: Record<string, any[]> = {
+    'already-sonnet': [
+      { seq: 0, type: 'permission/preset', data: { preset: 'workspace-write' } },
+      { seq: 1, type: 'model/selection', data: { provider: 'claude', model: 'sonnet' } },
+      { seq: 2, type: 'user/message', data: { message: { source: { kind: 'user' } } } },
+    ],
+    'later-changed': [
+      { seq: 0, type: 'model/selection', data: { provider: 'claude', model: 'default' } },
+      { seq: 1, type: 'user/message', data: { message: { source: { kind: 'user' } } } },
+      { seq: 2, type: 'model/selection', data: { provider: 'claude', model: 'opus' } },
+      ...Array.from({ length: 300 }, (_, i) => ({ seq: i + 3, type: 'assistant/message', data: {} })),
+    ],
+    'needs-repair': [
+      { seq: 0, type: 'model/selection', data: { provider: 'claude', model: 'default' } },
+      { seq: 1, type: 'user/message', data: { message: { source: { kind: 'user' } } } },
+    ],
+  };
+  const live = new Map<string, any>([
+    ['later-changed', {
+      id: 'later-changed', header: { id: 'later-changed', cwd: '/repo' }, seq: eventsById['later-changed'].length,
+      async readEvents(start: number, end: number) { reads.push(start); return eventsById['later-changed'].slice(start, end); },
+    }],
+  ]);
+  const dsh = createDshSessions({
+    sessions: { get: (id: string) => live.get(id) },
+    sessionPersistence: {
+      async stat(id: string) { return { revision: 'rev-1', eventCount: eventsById[id]?.length ?? 0, header: { id, cwd: '/repo' } }; },
+      async open(id: string) {
+        opens.push(id);
+        return { header: { id, cwd: '/repo' }, async read() { return { events: eventsById[id] }; }, async close() {} };
+      },
+    },
+    sessionController: {
+      async selectModel(arg: any) { selected.push(arg); },
+    },
+  }, { nativeDefaults: async () => ({ model: 'sonnet', effort: 'high' }) });
+
+  // Already workspace-write + sonnet: must never open persistence at all.
+  await dsh.repairDefaults('already-sonnet', { provider: 'claude', access: 'workspace-write', model: 'sonnet', cwd: '/repo' }, { access: true, model: true });
+  assert.deepEqual(opens, []);
+
+  // Live session where owner changed model right after firstInput: stops on first page and skips on second restore pass.
+  await dsh.repairDefaults('later-changed', { provider: 'claude', access: 'workspace-write', model: 'default', cwd: '/repo' }, { access: true, model: true });
+  assert.deepEqual(reads, [0], 'stopped after first page instead of reading remaining pages');
+  await dsh.repairDefaults('later-changed', { provider: 'claude', access: 'workspace-write', model: 'default', cwd: '/repo' }, { access: true, model: true });
+  assert.deepEqual(reads, [0], 'second restore pass skips already-settled session');
+
+  // Eligible legacy session: still repairs once, then skips on second restore pass.
+  await dsh.repairDefaults('needs-repair', { provider: 'claude', access: 'workspace-write', model: 'default', cwd: '/repo' }, { access: true, model: true });
+  assert.equal(selected.length, 1);
+  assert.equal(selected[0].model, 'sonnet');
+  const opensAfterFirst = opens.length;
+  await dsh.repairDefaults('needs-repair', { provider: 'claude', access: 'workspace-write', model: 'default', cwd: '/repo' }, { access: true, model: true });
+  assert.equal(opens.length, opensAfterFirst, 'second restore pass does not rescan a repaired session');
+  await dsh.close();
+});

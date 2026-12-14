@@ -28,7 +28,7 @@ import { createOverview } from './dist/providers/native/overview.mjs';
 import { createPluginQuota, handleQuota } from './dist/providers/quota/index.mjs';
 import { contextUsageTracker, handleContextUsage } from './dist/providers/context-usage.mjs';
 import { contextHandoffs, handleContextHandoff } from './dist/providers/handoff/store.mjs';
-import { createNativeHandoffs, handlePendingHandoff } from './dist/providers/handoff/native-handoff.mjs';
+import { createNativeHandoffs, findLatestOwner, handlePendingHandoff } from './dist/providers/handoff/native-handoff.mjs';
 import { claudeProvider } from './dist/providers/drivers/claude.mjs';
 import { codexProvider } from './dist/providers/drivers/codex.mjs';
 import { piProvider } from './dist/providers/drivers/pi.mjs';
@@ -83,7 +83,7 @@ import { sessionInfo } from './dist/providers/native/session-info.mjs';
 import { createSourceCollector } from './dist/assistant/home/source-collector.mjs';
 import { createOAuth } from './dist/assistant/connectors/mcp.mjs';
 import { createSessionCleanup } from './dist/assistant/home/session-cleanup.mjs';
-import { activityReaderOf, sessionActivityProjection } from './dist/assistant/sessions/activity-projection.mjs';
+import { activityReaderOf, foldSessionActivity, sessionActivityProjection } from './dist/assistant/sessions/activity-projection.mjs';
 import { createReadReceipts, validReadPosition } from './dist/assistant/sessions/read-receipts.mjs';
 import { createSessionActivity } from './dist/assistant/sessions/session-activity.mjs';
 import { withAbort } from './dist/providers/async.mjs';
@@ -224,7 +224,7 @@ async function startProviders(ctx, folder, assignment) {
     diagnostics: sessionDiagnostics,
     sources: providers.sources, links, persistence: () => ctx.sessionPersistence, workspaces: () => ctx.workspaceRegistry,
     attachments: () => ctx.attachments,
-    controller: () => ctx.sessionController, query: () => ctx.sessionQuery, agents: () => ctx.agents,
+    controller: () => ctx.sessionController, query: () => ctx.sessionQuery, agents: () => ctx.agents, sessions: () => ctx.sessions,
     rebind: (previousId, sessionId) => assignment.rebindSession?.(previousId, sessionId),
     onHistoryAppended: (sessionId, events) => assignment.sessionHistoryAppended?.(sessionId, events),
   });
@@ -289,6 +289,7 @@ async function startProviders(ctx, folder, assignment) {
   // DSH's own loop reads the conversation itself, so a switch to it delivers nothing; the switch is still recorded as T3 Code's handoff, for the desktop's line.
   const nativeHandoffs = createNativeHandoffs({
     store: contextHandoffs, eventsOf: historyOf,
+    latestOwner: (id) => findLatestOwner({ id, persistence: () => ctx.get('sessionPersistence'), live: (sessionId) => ctx.sessions?.get(sessionId) }),
     isIssueSession: (id) => Boolean(assignment.issues?.findBySession(`dsh:${id}`)?.issue),
     selectionOf: (id) => {
       const agent = ctx.agents.get(id);
@@ -429,7 +430,7 @@ async function startIssues(ctx, folder, assignment = {}) {
     onChange: (issue) => ['done', 'canceled'].includes(issue.statusType ?? issue.status) ? assignment.closeFor?.(issue) : assignment.onAssign?.(issue),
     onForget: (issue) => assignment.closeFor?.(issue),
     onDelete: (issue) => assignment.deleteSessions?.(issue) ?? Promise.reject(new Error('Session cleanup is unavailable.')),
-    onSession: (issue) => sessionInfo({ key: issue.session, links: assignment.links, controller: ctx.sessionController, query: ctx.sessionQuery }),
+    onSession: (issue) => sessionInfo({ key: issue.session, links: assignment.links, controller: ctx.sessionController, query: ctx.sessionQuery, persistence: () => ctx.get('sessionPersistence'), live: (id) => ctx.sessions?.get(id) }),
     onSource: (issue) => sourceOf({ issue, issues, collectors: assignment.assistant?.collectors }),
     onForward: forward,
     onMention: async (issue, message, entry) => {
@@ -617,7 +618,15 @@ async function startAssignment(ctx, folder, assignment) {
     onContent: (details) => boardAnnounce.content(details),
     receipts: readReceipts,
     projected: (id) => { const session = ctx.sessions.get(id); return session ? activityProjection?.stateOf(session) : null; },
-    readProjection: (sessionId, signal) => dshSessionProjection(ctx, sessionId, sessionActivityProjection.key, signal),
+    readProjection: async (sessionId, signal) => {
+      const folded = await foldSessionActivity({
+        id: sessionId,
+        persistence: () => ctx.get('sessionPersistence'),
+        live: (id) => ctx.sessions.get(id),
+        signal,
+      });
+      return folded !== undefined ? folded : dshSessionProjection(ctx, sessionId, sessionActivityProjection.key, signal);
+    },
     listProjections: async (signal) => (await ctx.sessionController.list({}, signal)).items,
     diagnostics: assignment.sessionDiagnostics,
     snapshotOf: hooks.snapshotOf, nativeSnapshotOf: (key) => snapshots.snapshotOf(key), liveOf: (id) => ctx.agents?.get(id),
@@ -811,7 +820,10 @@ async function startAssistant(ctx, dshHome, folder, assignment = {}) {
     credentials: optionalService(ctx, 'credentials'), // where the tokens, keys and values of environment variables of the connectors are kept
     createOAuth, // the browser sign-in of the hosted MCP servers
     // A collector that is removed takes with it what it brought and the owner never dealt with (owner, 2026-11-10); what they marked or made an issue of stays.
-    onCollectorRemoved: (id) => assignment.issues?.inbox.dropUntouched(id),
+    onCollectorRemoved: (id) => {
+      assignment.issues?.inbox.dropUntouched(id);
+      assignment.collectSource?.forget?.(id);
+    },
     state: () => ({ conversation: assignment.conversation?.state() ?? null, lastIssueTidy: assignment.issueTidy?.state() ?? null, counts: assignment.issues?.counts() ?? null }),
     beforeFolderChange: () => assignment.conversation?.busy ? { outcome: 'needs_clarification', message: 'Wait until the conversation and memory tidy finish.' } : null,
   });
@@ -844,9 +856,11 @@ async function startDispatch(ctx, folder, assignment) {
     permission: () => assignment.assistant?.settings?.value('conversation')?.permission, // the permission the owner chose for 嘟嘟's sessions
     model: () => assignment.assistant?.settings?.value('conversation')?.model, // and the model: a collection asks for none
     connections: () => assignment.assistant?.connections ?? null, // the MCP servers 嘟嘟 has connected itself
+    activeCollectors: () => assignment.assistant?.collectors?.dudu.list().collectors?.map((entry) => entry.id) ?? null,
   });
-  // The collection sessions made before each collector kept one are folded away once, a little after start (they are in DSH's list, not in the file).
-  const tidying = setTimeout(() => { assignment.collectSource?.tidy?.().catch(() => {}); }, 30_000);
+  // Clean up retired collector sessions shortly after startup and alongside daily inbox pruning.
+  const tidyCollectors = () => { void assignment.collectSource?.tidy?.().catch(() => {}); };
+  const tidying = setTimeout(tidyCollectors, 30_000);
   tidying.unref?.();
   const dispatch = createDispatch({
     issues: assignment.issues,
@@ -883,7 +897,10 @@ async function startDispatch(ctx, folder, assignment) {
   assignment.runCollector = (id) => scheduler.runNow(id);
   assignment.fillRecord = (id) => dispatch.complete({ id });
   scheduler.start();
-  const prune = () => { try { assignment.issues.inbox.prune(); } catch (error) { console.warn(`[dudu] The inbox could not be cleared: ${error.message}`); } };
+  const prune = () => {
+    try { assignment.issues.inbox.prune(); } catch (error) { console.warn(`[dudu] The inbox could not be cleared: ${error.message}`); }
+    tidyCollectors();
+  };
   const pruning = setInterval(prune, PRUNE_EVERY_MS);
   pruning.unref?.();
   const prunedFirst = setTimeout(prune, 5 * 60_000);

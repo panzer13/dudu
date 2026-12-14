@@ -1,8 +1,47 @@
 import { providerFamily } from '../catalog.mjs';
+import { scanSessionHistory } from '../../dsh-session-history.mjs';
+import { INPUT_DELIVERY } from '../input-delivery.mjs';
 import { planProviderSwitch, readThread } from './history.mjs';
 import { handoffTurnOrdinal, nameOf } from './store.mjs';
 
 const KNOWN = 500;
+
+/**
+ * Find the latest delivered turn's provider without cloning a live session or warming DSH's cold full-history cache.
+ * Returns `{ turn, route, provider, model }`, `null` when scanned with no delivered turn, or `undefined` to fall back.
+ */
+export async function findLatestOwner({ id, persistence, live, signal }) {
+  let candidate = null;
+  let fallback = false;
+  let confirmed = false;
+  const scanned = await scanSessionHistory({
+    id, persistence, live, signal, direction: 'backward',
+    visit(page) {
+      for (let i = page.length - 1; i >= 0; i--) {
+        const event = page[i];
+        const data = event?.data ?? {};
+        if (event.type === INPUT_DELIVERY && data.provider && data.state === 'accepted') {
+          if (!candidate) { fallback = true; return true; }
+          continue;
+        }
+        if (!candidate && event.type === 'assistant/message') {
+          const source = data.message?.source;
+          if (!source?.provider) continue;
+          if (typeof data.turn !== 'number' || typeof source.model !== 'string') { fallback = true; return true; }
+          candidate = { turn: data.turn, route: providerFamily(source.provider), provider: source.provider, model: source.model };
+          continue;
+        }
+        if (candidate && event.type === 'turn/start' && data.turn === candidate.turn) {
+          confirmed = true;
+          return true;
+        }
+      }
+      return false;
+    },
+  });
+  if (!scanned || fallback) return undefined;
+  return confirmed ? candidate : (candidate ? undefined : null);
+}
 
 /**
  * T3 Code records a handoff for every provider switch, whoever the target is. `HarnessBridge` records the ones to a harness while it
@@ -18,7 +57,7 @@ const KNOWN = 500;
  * on `turn/start` (e.g. a native-sync continuation turn for the previous harness, slow launch, or a turn that failed pre-delivery).
  * -> null, or `{ from, to }` (`{ route, provider, model }` each).
  */
-export function createNativeHandoffs({ store, eventsOf, selectionOf, isIssueSession }) {
+export function createNativeHandoffs({ store, eventsOf, latestOwner, selectionOf, isIssueSession }) {
   const turns = new Map(); // session id -> the turn in progress: { turn, rpcIds, skip, record }
   const answered = new Map(); // session id -> { turn, route, provider, model } of the latest turn with a real reply
   const queues = new Map(); // session id -> the last check, so that they run one after another
@@ -38,11 +77,19 @@ export function createNativeHandoffs({ store, eventsOf, selectionOf, isIssueSess
   async function ownerOf(id) {
     let owner = answered.get(id);
     if (!owner) {
-      const events = await eventsOf(id);
-      const run = events ? readThread(events, `dsh:${id}`).runs.findLast((candidate) => candidate.delivered && candidate.route !== null) : undefined;
-      if (run) {
-        owner = { turn: run.ordinal ?? 0, route: run.route, provider: run.provider, model: run.model };
-        if (!answered.has(id)) bounded(answered, id, owner);
+      const scanned = typeof latestOwner === 'function' ? await latestOwner(id) : undefined;
+      if (scanned !== undefined) {
+        if (scanned) {
+          owner = scanned;
+          if (!answered.has(id)) bounded(answered, id, owner);
+        }
+      } else {
+        const events = await eventsOf(id);
+        const run = events ? readThread(events, `dsh:${id}`).runs.findLast((candidate) => candidate.delivered && candidate.route !== null) : undefined;
+        if (run) {
+          owner = { turn: run.ordinal ?? 0, route: run.route, provider: run.provider, model: run.model };
+          if (!answered.has(id)) bounded(answered, id, owner);
+        }
       }
     }
     const handoff = store.latestFor?.(id);

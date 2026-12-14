@@ -1,6 +1,6 @@
 import { providerFamily } from '../catalog.mjs';
 import { buildSessionEvents } from './session-events.mjs';
-import { canReadSessionHistory, readSessionHistory } from '../../dsh-session-history.mjs';
+import { canReadSessionHistory, readSessionHistory, scanSessionHistory } from '../../dsh-session-history.mjs';
 import { IMAGE_MARKER, userContent } from './images.mjs';
 
 // What DSH writes as a user message for its own models, not for the harness: the person did not type it and the harness's store does not have it. Anything else (what was typed,
@@ -144,9 +144,10 @@ const openTurn = (events) => {
   const start = events.findLast((event) => event.type === 'turn/start');
   return start && start.seq > (events.findLast((event) => event.type === 'turn/end')?.seq ?? -1) ? start : null;
 };
+const openTurnAfter = (events, updates) => openTurn(updates) ?? (updates.some((event) => event.type === 'turn/end') ? null : openTurn(events));
 
 /** Append only native history after the last shared user turn. Existing DSH events are never rewritten. */
-export function nativeUpdates({ events, history, route, sessionId, window }) {
+export function nativeUpdates({ events, history, route, sessionId, window, meta }) {
   history = { ...history, turns: history.turns.map(available) };
   const users = events.filter(typed);
   if (!history.turns.length) return [];
@@ -203,11 +204,12 @@ export function nativeUpdates({ events, history, route, sessionId, window }) {
   if (!turns.length) return [];
   const selection = events.findLast((event) => event.type === 'model/selection' && event.data?.provider && providerFamily(event.data.provider) === route)?.data;
   const replied = events.findLast((event) => event.type === 'assistant/message' && event.data?.message?.source?.provider && providerFamily(event.data.message.source.provider) === route)?.data?.message?.source;
-  const turnOffset = events.reduce((number, event) => Math.max(number, event.data?.turn ?? 0), 0);
+  const turnOffset = Math.max(meta?.maxTurn ?? 0, events.reduce((number, event) => Math.max(number, event.data?.turn ?? 0), 0));
+  const hasSurfaceOp = meta?.hasSurfaceOp ?? events.some((event) => event.surfaceOp);
   return buildSessionEvents({
     history: { ...history, turns }, route, sessionId, model: selection?.model ?? replied?.model ?? history.model ?? 'default',
-    configure: false, reserveHead: !events.some((event) => event.surfaceOp),
-    offset: window?.count ?? events.length, turnOffset, after: window?.lastTime ?? events.at(-1)?.time ?? 0,
+    configure: false, reserveHead: !hasSurfaceOp,
+    offset: meta?.count ?? window?.count ?? events.length, turnOffset, after: meta?.lastTime ?? window?.lastTime ?? events.at(-1)?.time ?? 0,
     ...(opened ? { resume: { step: events.reduce((number, event) => event.data?.turn === opened.data.turn ? Math.max(number, event.data.step ?? 0) : number, 0) } } : {}),
   }).events;
 }
@@ -238,10 +240,39 @@ export function createNativeSync({ persistence, controller = () => undefined, qu
       const append = async (owner) => {
         const { signal } = owner;
         const services = { controller: controller(), query: query() };
-        if (!canReadSessionHistory(services)) return putOff('unsupported');
-        const inspected = await readSessionHistory(services, sessionId);
-        if (!inspected || signal?.aborted || live.status !== 'idle' || live.session.seq !== inspected.events.length) return putOff();
-        const updates = nativeUpdates({ events: inspected.events, history, route, sessionId });
+        let events;
+        let meta;
+        const syncEvents = [];
+        let hasSurfaceOp = false;
+        let lastTime = 0;
+        let maxTurn = 0;
+        const scanned = await scanSessionHistory({
+          id: sessionId,
+          live: () => live.session,
+          signal,
+          direction: 'forward',
+          visit(page) {
+            for (const event of page) {
+              if (event.surfaceOp) hasSurfaceOp = true;
+              if (Number.isFinite(event.time)) lastTime = event.time;
+              if (typeof event.data?.turn === 'number' && event.data.turn > maxTurn) maxTurn = event.data.turn;
+              if (SYNC_EVENTS.has(event.type)) syncEvents.push(reconciliationEvent(event));
+            }
+            return false;
+          },
+        });
+        if (scanned) {
+          events = syncEvents;
+          meta = { count: scanned.count, lastTime, hasSurfaceOp, maxTurn };
+        } else {
+          if (!canReadSessionHistory(services)) return putOff('unsupported');
+          const inspected = await readSessionHistory(services, sessionId);
+          if (!inspected) return putOff();
+          events = inspected.events;
+          meta = { count: inspected.events.length };
+        }
+        if (signal?.aborted || live.status !== 'idle' || live.session.seq !== meta.count) return putOff();
+        const updates = nativeUpdates({ events, history, route, sessionId, meta });
         // DSH rc.5 keeps a separate turn counter in its maintenance reservation. Its public append path updates projections,
         // but not that counter. Refuse other driver shapes rather than let the next prompt reuse an imported turn number.
         const reservation = live.phase;
@@ -253,7 +284,7 @@ export function createNativeSync({ persistence, controller = () => undefined, qu
           else live.session.append(event.type, event.data);
           if (event.type === 'turn/start') reservation.lastTurn = Math.max(reservation.lastTurn, event.data.turn);
         }
-        owner.open = openTurn([...inspected.events, ...updates]);
+        owner.open = openTurnAfter(events, updates);
         if (updates.length) {
           await store.flush?.();
           onHistoryAppended?.(sessionId, updates);

@@ -135,7 +135,7 @@ enum BoardWakeFetch {
     static func write(
         computerID: String,
         repository: any DuduComputerStorage = ComputerRepository.shared,
-        client: any DuduTransport = DuduHTTPClient(),
+        client: any DuduTransport = DuduHTTPClient(background: true),
         store: any BoardWakeStore = KeychainVault(),
         now: @Sendable () -> Date = { Date() }
     ) async -> Bool {

@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
+import { zstdCompressSync } from 'node:zlib';
 import { canReadSessionHistory, readSessionHistory, scanSessionHistory } from '../host/dsh-session-history.mjs';
 
 const header = { id: 'session-1', cwd: '/work', createdAt: 1000 };
@@ -161,4 +165,68 @@ test('cancelling a pending query settles the caller even though readSession has 
   await assert.rejects(reading, (received) => received === reason);
   pending.reject(new Error('the underlying cold read failed later'));
   await pending.promise.catch(() => {});
+});
+
+test('v4 zstd cold scans stream frames forward and backward without calling persistence.open, and fall back on torn tails', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dudu-zstd-scan-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, 'session.v4.jsonl.zstd');
+  const v4Header = { version: 4, id: 'session-zstd', cwd: '/work', createdAt: 1000 };
+  const frame0 = zstdCompressSync(Buffer.from(`${JSON.stringify({ type: 'session', ...v4Header })}\n`));
+  const frame1 = zstdCompressSync(Buffer.from([
+    JSON.stringify({ type: 'session/title', seq: 0, time: 1000, data: { title: 'First' } }),
+    JSON.stringify({ type: 'turn/start', seq: 1, time: 1001, data: { turn: 1 } }),
+    JSON.stringify({ type: 'assistant/message', seq: 2, time: 1002, data: { text: 'a' } }),
+  ].join('\n') + '\n'));
+  const frame2 = zstdCompressSync(Buffer.from([
+    JSON.stringify({ type: 'turn/end', seq: 3, time: 1003, data: { turn: 1 } }),
+    JSON.stringify({ type: 'session/title', seq: 4, time: 1004, data: { title: 'Latest' } }),
+  ].join('\n') + '\n'));
+  await writeFile(file, Buffer.concat([frame0, frame1, frame2]));
+
+  let opens = 0;
+  const store = {
+    async stat() { return { header: v4Header, revision: 'rev-1', location: { kind: 'jsonl', path: file } }; },
+    async open() { opens++; throw new Error('must not open healthy v4 zstd'); },
+  };
+
+  // Forward scan with pageSize=2
+  const forwardPages: Array<{ offset: number; seqs: number[] }> = [];
+  const fwd = await scanSessionHistory({
+    id: 'session-zstd', persistence: store, pageSize: 2, direction: 'forward',
+    visit(page, offset) { forwardPages.push({ offset, seqs: page.map((e: any) => e.seq) }); return false; },
+  });
+  assert.equal(opens, 0);
+  assert.equal(fwd?.count, 5);
+  assert.deepEqual(forwardPages, [
+    { offset: 0, seqs: [0, 1] },
+    { offset: 2, seqs: [2, 3] },
+    { offset: 4, seqs: [4] },
+  ]);
+
+  // Backward scan with early stop on first page (never touches frame1!)
+  const backwardPages: Array<{ offset: number; seqs: number[] }> = [];
+  const bwd = await scanSessionHistory({
+    id: 'session-zstd', persistence: store, pageSize: 2, direction: 'backward',
+    visit(page, offset) { backwardPages.push({ offset, seqs: page.map((e: any) => e.seq) }); return true; },
+  });
+  assert.equal(opens, 0);
+  assert.equal(bwd?.count, 5);
+  assert.deepEqual(backwardPages, [{ offset: 3, seqs: [3, 4] }]);
+
+  // Torn tail falls back cleanly to persistence.open
+  await writeFile(file, Buffer.concat([frame0, frame1, Buffer.from([0x28, 0xb5, 0x2f])]));
+  const fallbackEvents = [
+    { type: 'session/title', seq: 0, time: 1000, data: { title: 'First' } },
+  ];
+  const fallbackStore = {
+    async stat() { return { header: v4Header, revision: 'rev-2', eventCount: 1, location: { kind: 'jsonl', path: file } }; },
+    async open() {
+      opens++;
+      return { header: v4Header, async read() { return { events: fallbackEvents }; }, async close() {} };
+    },
+  };
+  const recovered = await scanSessionHistory({ id: 'session-zstd', persistence: fallbackStore, visit: () => false });
+  assert.equal(opens, 1);
+  assert.equal(recovered?.count, 1);
 });

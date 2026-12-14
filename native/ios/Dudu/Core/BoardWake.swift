@@ -16,7 +16,7 @@ enum BoardWake {
     static func run(
         computerID: String,
         repository: any DuduComputerStorage = ComputerRepository.shared,
-        client: any DuduTransport = DuduHTTPClient(),
+        client: any DuduTransport = DuduHTTPClient(background: true),
         storage: any DuduBoardStorage = FileBoardStorage.shared,
         now: @escaping @Sendable () -> Date = { Date() },
         budgetSeconds: UInt64 = BoardWake.budgetSeconds
