@@ -54,13 +54,16 @@ enum DuduLog {
         // Where the single running indicator landed, when it is not the history's own last item (2026-11-20).
         "runningIndex", "itemCount", "hasMore", "awaitingPreview",
         // How many points two rows of the history are drawn over each other (`chat.layout.overlap`, 2026-11-24): a number, never which rows.
-        "overlapPoints",
+        // 2026-12-14: where the row is in the list (from the start, from the end, of how many), how many rows reach below their cells, and the seconds (in ms) a `chat.layout.after` look came after it.
+        "overlapPoints", "rowFromStart", "rowFromEnd", "rowCount", "overflowRows", "afterMs",
         // How many of the App's Keychain items there are and how many of them can be read after the first unlock (2026-11-22): numbers only.
         "keychainItems", "keychainAfterFirstUnlock"
     ]
     private static let allowedGeometryKeys: Set<String> = [
         "bottomY", "viewportHeight", "lastRowHeight", "contentHeight", "contentOffset", "topInset", "bottomInset",
         "latestTopY", "latestBottomY", "latestRowHeight",
+        // The row `chat.layout.overlap` is about: its cell, its content, where the content starts in the cell, and the blank it was given above and below (2026-12-14).
+        "rowCellHeight", "rowContentHeight", "rowContentTop", "rowPaddingTop", "rowPaddingBottom",
         // Where the history's offset was and where it landed when SwiftUI's List threw it to the top (`chat.scroll.teleport`, 2026-11-24).
         "offsetFrom", "offsetTo",
         "longestFrameMs", "firstFrameMs", "longestFrameAtMs", "maxReverseProgress", "finalProgress",

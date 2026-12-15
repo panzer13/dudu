@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createAgentSessions, stateFrom } from '../host/assistant/home/agent-sessions.mjs';
-import { approvalText, createDshSessions, outcomeOf } from '../host/assistant/home/dsh-sessions.mjs';
+import { approvalText, createDshSessions, nativeSessionDefaults, outcomeOf } from '../host/assistant/home/dsh-sessions.mjs';
 import { handledAtOf } from '../host/assistant/sessions/deep-sleep.mjs';
 import { fakeDsh as baseDsh } from './fake-dsh.mjs';
 
@@ -45,6 +45,24 @@ test('start makes the session, picks the model, sets the access mode and only th
   assert.equal(sessions.stateOf('dsh:nobody'), null);
   assert.deepEqual([sessions.has('dsh:s1'), sessions.has('dsh:x'), sessions.keys()], [true, false, ['dsh:s1']]);
   sessions.dispose();
+});
+
+test('an explicit Claude model and effort start without probing defaults and preserve access rules', async (t) => {
+  const selection = { provider: 'claude', model: 'opus', reasoningEffort: 'xhigh' };
+  const world = fakeDsh({ catalog: { groups: [{ id: 'claude', models: [{ id: 'opus', reasoning: { efforts: [{ id: 'xhigh' }] } }] }] } });
+  const driver = { configuration: async () => { throw new Error('Claude could not report its startup configuration'); } };
+  const dsh = { ...world.dsh, defaults: (agent: string, options: any) => nativeSessionDefaults(driver, agent, options) };
+  const sessions = createAgentSessions({ dsh, log: quiet });
+  t.after(() => sessions.dispose());
+  const request = { agent: 'claude', firstMessage: 'Check', cwd: folder };
+  for (const access of [undefined, 'read-only']) {
+    const started = await sessions.start({ ...request, selection, access });
+    assert.equal(started.outcome, 'success');
+    assert.equal(world.ofKind('setAccess').at(-1)?.[2], access ?? 'workspace-write');
+    assert.deepEqual(world.ofKind('selectModel').at(-1)?.[2], selection);
+  }
+  assert.equal((await sessions.start(request)).outcome, 'error');
+  assert.equal(world.ofKind('prompt').length, 2);
 });
 
 test('a session that did not take its first message is put away, and is not followed', async () => {

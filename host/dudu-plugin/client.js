@@ -60,8 +60,8 @@ window.__ModuleLoader__.load({
 .dudu-home-entry:hover{background:var(--dsw-alias-interactive-bg-hover)}
 .dudu-shell-leading{display:flex;align-items:center;gap:8px}
 .dudu-home-entry[data-dudu-shell-home-entry]{position:static;inset-inline-start:auto;margin-inline-end:0;color:var(--dsw-alias-label-secondary)}
-[data-platform="darwin"] [data-sidebar-collapsed="true"]:has([data-dudu-shell-leading]){--dsh-frame-leading-clearance:196px}
-[data-platform="darwin"][data-fullscreen] [data-sidebar-collapsed="true"]:has([data-dudu-shell-leading]){--dsh-frame-leading-clearance:120px}
+html[data-platform="darwin"] [data-sidebar-collapsed="true"]:has([data-dudu-shell-leading]){--dsh-frame-leading-clearance:196px}
+html[data-platform="darwin"][data-fullscreen] [data-sidebar-collapsed="true"]:has([data-dudu-shell-leading]){--dsh-frame-leading-clearance:120px}
 [data-sidebar-collapsed="true"]:has([data-dudu-shell-leading]) .dudu-home-entry:not([data-dudu-shell-home-entry]){display:none}
 .dudu-session-header-actions{display:flex;align-items:center;gap:8px;flex:none;min-width:0}
 .dudu-session-header-actions:empty{display:none}

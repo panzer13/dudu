@@ -2,6 +2,7 @@ import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { HARNESS_IDS, providerDefault, providerFamily, sessionProviders } from '../../providers/catalog.mjs';
 import { withAbort } from '../../providers/async.mjs';
+import { modelBadge } from '../../model-badge.mjs';
 
 const DEFAULTS_TTL_MS = 3 * 60 * 60 * 1000;
 const DEFAULTS_RETRY_MS = 15 * 60 * 1000;
@@ -79,6 +80,9 @@ export function createIssueModels(dsh, options = {}) {
     if (!provider) return { outcome: 'error', code: 'provider_unavailable' };
     const models = provider.groups.flatMap((group) => group.models.map((model) => ({
       id: `${group.id}:${model.id}`, provider: group.id, model: model.id, name: model.name || model.id,
+      // The catalog's group (account, API key, route) and badge, so that two models of one name can be told apart (owner, 2026-12-14). Optional: apps that do not know them ignore them.
+      group: group.name || group.id,
+      ...modelBadge(model.badge),
       efforts: model.reasoning?.efforts ?? [],
       ...(model.reasoning?.defaultEffort ? { defaultEffort: model.reasoning.defaultEffort } : {}),
     })));

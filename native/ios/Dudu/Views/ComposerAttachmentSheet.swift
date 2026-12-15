@@ -498,6 +498,7 @@ struct ComposerAttachmentSheet: View {
     private func modelChoices(_ models: [Choice], closesOnSelection: Bool) -> some View {
         choiceList(
             models.map { ($0.id, $0.name) },
+            badges: Dictionary(models.compactMap { model in model.badge.map { (model.id, $0) } }, uniquingKeysWith: { first, _ in first }),
             selected: store.selectedModelId,
             pending: store.pendingSessionConfiguration?.modelId,
             empty: L10n.text("暂无可选模型"),
@@ -530,6 +531,7 @@ struct ComposerAttachmentSheet: View {
 
     private func choiceList(
         _ choices: [(id: String, name: String)],
+        badges: [String: IssueModelBadge] = [:],
         selected: String?,
         pending: String? = nil,
         empty: String,
@@ -559,6 +561,7 @@ struct ComposerAttachmentSheet: View {
                                 .font(.system(size: 17))
                                 .foregroundStyle(Color.black)
                                 .lineLimit(1)
+                            if let badge = badges[choice.id] { IssueModelBadgeView(badge: badge) }
                             Spacer(minLength: 12)
                             if choice.id == pending {
                                 DuduLoadingRing(size: 16)

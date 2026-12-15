@@ -47,6 +47,8 @@ export async function createDuduControl({
   foreground,
   // The agent switches of a conversation (`requestHandoff`, `onChange`; providers/handoff/store.mjs), for the strip above the message that carried one.
   handoffs,
+  // `(sessionId) -> { from, to } | null`: another agent is chosen and no message has carried it yet (the Desktop's 待交接; providers/handoff/native-handoff.mjs pendingOf).
+  pendingHandoff,
   // How a message from the phone goes in, queued or steered (`modeOf(sessionId)`, native-submit-mode.mjs).
   submission,
   collectorNotifications,
@@ -171,7 +173,7 @@ export async function createDuduControl({
     });
     bridge = injectedDispatch ? undefined : createNativeBridge({
       rpc, pages, navigation, conversationReads, fileTransfers, questionBridge, codexSpeed, sessionActivity, acknowledgeRead,
-      sessionSearch, assistantConversation, assistant, board, duduPages, notifications, foreground, submission, handoffs,
+      sessionSearch, assistantConversation, assistant, board, duduPages, notifications, foreground, submission, handoffs, pendingHandoff,
       boardJournalFolder: folder,
       onBoardUpdate: () => server?.wakeBoardPolls?.(),
     });

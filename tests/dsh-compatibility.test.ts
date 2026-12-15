@@ -35,6 +35,32 @@ test('reads model catalogs from the current model controller and the legacy sess
   await assert.rejects(dshModelCatalog({}), /no model catalog service/);
 });
 
+test('reads the model controller with get, because the plugin must not name it in `inject`', async () => {
+  const modern = { groups: [{ id: 'deepseek-account', models: [{ id: 'flash' }] }] };
+  const uninjected = (found: unknown) => ({
+    get: (name: string) => (name === 'modelController' ? found : undefined),
+    get modelController() { throw new Error('cannot get property "modelController" without inject'); },
+    sessionController: { modelCatalog: async () => 'legacy' },
+  });
+  assert.equal(await dshModelCatalog(uninjected({ catalog: async () => modern })), modern);
+  // DSH 0.2.x has no such service: the same context answers from the legacy session controller.
+  assert.equal(await dshModelCatalog(uninjected(undefined)), 'legacy');
+});
+
+// 0.5.1 and 0.5.3 named `modelController` here, DSH waits for every service named, and DSH 0.2.x has none: the plugin never started there.
+// Add a name only after the service is checked on DSH 0.2.1-alpha.3 (the floor of `engines.dsh`), and read newer services with `ctx.get`.
+test('names only the DSH services that the oldest supported DSH provides', () => {
+  const source = readFileSync(new URL('../host/dudu-plugin/index.mjs', import.meta.url), 'utf8');
+  const block = /export const inject = \{([\s\S]*?)\n\};/.exec(source)?.[1] ?? '';
+  const named = [...block.replace(/\/\/.*$/gm, '').matchAll(/(\w+): (?:true|false)/g)].map((match) => match[1]);
+  assert.deepEqual(named, [
+    'connection', 'typertGateway', 'clientModules', 'webServer', 'llm', 'agents', 'sessions',
+    'sessionProjections', 'sessionPersistence', 'workspaceRegistry',
+    'sessionController', 'sessionQuery', 'permissionPresets', 'userQuestions', 'agentDefaultModel',
+    'tools', 'agentPresets', 'loader', 'commands', 'jobs', 'attachments', 'fileUploads', 'deepseekAccount', 'credentials',
+  ]);
+});
+
 test('loads plugin records from the renamed session-store module, with a legacy fallback', async () => {
   const writer = () => {};
   const calls: string[] = [];

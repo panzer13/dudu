@@ -6,7 +6,7 @@
 // - a jump of the offset to the top that no scroll of the reader's makes is put back, also while the reader's finger is down (`restore`, `offsetJumped`): SwiftUI's List does it inside its own
 //   batch update when a turn ends (owner, 2026-11-24: the list went to the top while he read).
 // - when List resets during an older page insertion, restore the distance from the end across the resize in a single write.
-// - rows drawn over each other for more than 0.6 s once the finger and the fling are done are logged (`chat.layout.overlap`: which rows, how many points), diagnostics only (owner, 2026-11-24: an agent's message and his own drawn on top of each other).
+// - rows drawn over each other for more than 0.6 s once the finger and the fling are done are logged (`chat.layout.overlap`: which row, how many points, where in the list, cell and content heights, the blank given to the row, then `chat.layout.after` 1 s and 5 s later), diagnostics only (owner, 2026-11-24: an agent's message and his own drawn on top of each other; 2026-12-14: the cause is still unknown, so the log says which row and how it was sized).
 
 import CoreGraphics
 import Foundation
@@ -551,22 +551,56 @@ final class ChatReadingPosition {
 
     // MARK: Layout check
 
+    /// What `overlap(in:)` found, as numbers and the kinds of rows: never an id or a word of a message.
+    private struct LayoutOverlap {
+        /// `cells`: a cell starts above the end of the one before it. `content`: a row's content reaches below its own cell (the cell was sized for less).
+        var how: String
+        var kind: String
+        var points: CGFloat
+        /// The row's place in the history, from the first and from the last (nil for two overlapping cells).
+        var index: Int?
+        var count: Int
+        /// How many rows reach below their cells (the one logged is the one that reaches farthest).
+        var rows: Int
+        var cellHeight: CGFloat
+        var contentHeight: CGFloat
+        /// Where the content starts, from the top of its cell: a content that is centred in a cell too short for it starts above it.
+        var contentTop: CGFloat
+        /// The blank the row was given above and below it (the first row: the top bar; the last one: the composer).
+        var paddingTop: CGFloat
+        var paddingBottom: CGFloat
+    }
+
     /// Two rows drawn over each other: a cell that starts above the end of the one before it, or a row whose content reaches below its own cell (the cell was sized for less).
-    private func overlap(in collection: UICollectionView) -> (kind: String, keys: String, points: CGFloat)? {
+    /// Of the rows that do, the one that reaches farthest is reported, so the same state is always reported as the same row (2026-12-14: the first of an unordered dictionary was no use).
+    private func overlap(in collection: UICollectionView) -> LayoutOverlap? {
+        let count = collection.numberOfItems(inSection: 0)
         let cells = collection.visibleCells.sorted { $0.frame.minY < $1.frame.minY }
         for (above, below) in zip(cells, cells.dropFirst()) where below.frame.minY < above.frame.maxY - 2 {
             let keys = self.rows.compactMap { key, entry -> String? in
                 guard let marker = entry.marker, let cell = Self.cell(of: marker, in: collection), cell === above || cell === below else { return nil }
                 return Self.kind(of: key)
             }
-            return ("cells", keys.sorted().joined(separator: "-"), above.frame.maxY - below.frame.minY)
+            return LayoutOverlap(
+                how: "cells", kind: keys.sorted().joined(separator: "-"), points: above.frame.maxY - below.frame.minY, index: nil, count: count, rows: 0,
+                cellHeight: above.frame.height, contentHeight: below.frame.height, contentTop: 0, paddingTop: 0, paddingBottom: 0)
         }
+        var worst: LayoutOverlap?
+        var reaching = 0
         for (key, entry) in self.rows {
             guard let marker = entry.marker, marker.window != nil, let cell = Self.cell(of: marker, in: collection) else { continue }
             let content = marker.convert(marker.bounds, to: collection)
-            if content.maxY > cell.frame.maxY + 2 { return ("content", Self.kind(of: key), content.maxY - cell.frame.maxY) }
+            let points = content.maxY - cell.frame.maxY
+            guard points > 2 else { continue }
+            reaching += 1
+            guard points > (worst?.points ?? 0) else { continue }
+            worst = LayoutOverlap(
+                how: "content", kind: Self.kind(of: key), points: points, index: collection.indexPath(for: cell)?.item, count: count, rows: 0,
+                cellHeight: cell.frame.height, contentHeight: content.height, contentTop: content.minY - cell.frame.minY,
+                paddingTop: marker.paddingTop, paddingBottom: marker.paddingBottom)
         }
-        return nil
+        worst?.rows = reaching
+        return worst
     }
 
     /// What a row is, for the log (never its id: that names a conversation): `turn`, `user`, `running`, `command`, `trigger`, `message`, `approval`, `questions` or `other`.
@@ -600,14 +634,45 @@ final class ChatReadingPosition {
                 let now = CACurrentMediaTime()
                 guard now - self.lastLayoutLogAt > 5 else { return }
                 self.lastLayoutLogAt = now
-                DuduLog.record(
-                    "chat.layout.overlap", counts: ["overlapPoints": Int(found.points), "visibleCount": collection.visibleCells.count],
-                    geometry: ["contentOffset": Double(collection.contentOffset.y), "contentHeight": Double(collection.contentSize.height)],
-                    state: String("\(found.kind).\(found.keys)".prefix(32)))
+                self.recordLayout("chat.layout.overlap", found, in: collection, after: nil)
+                // Does it mend itself? Looked at again after one and after five seconds (`chat.layout.after`: `afterMs`, and how many points are left, 0 when it is gone).
+                for delay in [1.0, 5.0] {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak collection] in
+                        MainActor.assumeIsolated {
+                            guard let self, let collection, collection.window != nil else { return }
+                            self.recordLayout("chat.layout.after", self.overlap(in: collection), in: collection, after: delay)
+                        }
+                    }
+                }
             }
         }
         self.layoutCheck = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
+    }
+
+    /// One `chat.layout.overlap` (or the look at it afterwards): numbers, and the kind of the row (`turn`, `user`, ...). `found` nil is a state that has mended itself.
+    private func recordLayout(_ event: String, _ found: LayoutOverlap?, in collection: UICollectionView, after: Double?) {
+        var counts: [String: Int] = ["visibleCount": collection.visibleCells.count, "overlapPoints": Int(found?.points ?? 0)]
+        var geometry: [String: Double] = [
+            "contentOffset": Double(collection.contentOffset.y), "contentHeight": Double(collection.contentSize.height),
+            "viewportHeight": Double(collection.bounds.height), "topInset": Double(collection.adjustedContentInset.top),
+            "bottomInset": Double(collection.adjustedContentInset.bottom)
+        ]
+        if let after { counts["afterMs"] = Int(after * 1_000) }
+        if let found {
+            counts["rowCount"] = found.count
+            counts["overflowRows"] = found.rows
+            if let index = found.index {
+                counts["rowFromStart"] = index
+                counts["rowFromEnd"] = max(0, found.count - 1 - index)
+            }
+            geometry["rowCellHeight"] = Double(found.cellHeight)
+            geometry["rowContentHeight"] = Double(found.contentHeight)
+            geometry["rowContentTop"] = Double(found.contentTop)
+            geometry["rowPaddingTop"] = Double(found.paddingTop)
+            geometry["rowPaddingBottom"] = Double(found.paddingBottom)
+        }
+        DuduLog.record(event, counts: counts, geometry: geometry, state: found.map { String("\($0.how).\($0.kind)".prefix(32)) } ?? "gone")
     }
 
     /// A big step of the offset that is not ours: the policy decides whether it was the list being thrown to the top.
@@ -720,6 +785,9 @@ final class ChatReadingPosition {
     final class Marker: UIView {
         weak var owner: ChatReadingPosition?
         fileprivate(set) var key: ChatReadingRowKey?
+        /// The blank this row was given above and below it (only for the diagnostics of `chat.layout.overlap`).
+        var paddingTop: CGFloat = 0
+        var paddingBottom: CGFloat = 0
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
@@ -732,6 +800,8 @@ final class ChatReadingPosition {
 struct ChatReadingRowMarker: UIViewRepresentable {
     let key: ChatReadingRowKey
     let owner: ChatReadingPosition
+    var paddingTop: CGFloat = 0
+    var paddingBottom: CGFloat = 0
 
     func makeUIView(context: Context) -> ChatReadingPosition.Marker {
         let marker = ChatReadingPosition.Marker()
@@ -743,6 +813,8 @@ struct ChatReadingRowMarker: UIViewRepresentable {
 
     func updateUIView(_ marker: ChatReadingPosition.Marker, context: Context) {
         marker.owner = self.owner
+        marker.paddingTop = self.paddingTop
+        marker.paddingBottom = self.paddingBottom
         self.owner.register(marker, key: self.key)
     }
 

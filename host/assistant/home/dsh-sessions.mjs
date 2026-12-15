@@ -79,6 +79,14 @@ export function approvalText(request) {
   return `${said}\n回复“允许”放开这一次，其他回复都不放开。`;
 }
 
+export async function nativeSessionDefaults(driver, agent, { cwd, model, reasoningEffort }) {
+  if (!driver?.configuration) return null;
+  const access = agent === 'claude' ? { access: 'workspace-write' } : {};
+  if (model && reasoningEffort) return { model, effort: reasoningEffort, ...access };
+  const configured = await driver.configuration({ cwd, timeoutMs: 2400, ...(model && model !== 'default' ? { model } : {}) });
+  return { model: model ?? configured.model, effort: configured.effort, ...access };
+}
+
 export function createDshSessions(ctx, { hidden = () => false, nativeDefaults, cacheFile, diagnostics, historyFacts } = {}) {
   const service = (name) => {
     let found;

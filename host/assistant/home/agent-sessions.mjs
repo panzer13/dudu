@@ -227,7 +227,7 @@ export function createAgentSessions({ dsh, now = Date.now, log = console } = {})
     let defaults;
     try {
       catalog = await dsh.models();
-      defaults = await dsh.defaults?.(agent, { cwd, model: selection?.model ?? model });
+      defaults = await dsh.defaults?.(agent, { cwd, model: selection?.model ?? model, reasoningEffort: selection?.reasoningEffort });
     } catch (error) { return failure(error, 'DSH could not read the agent configuration; try again.'); }
     access ??= defaults?.access ?? 'read-only';
     let chosen;
@@ -342,7 +342,7 @@ export function createAgentSessions({ dsh, now = Date.now, log = console } = {})
     let defaults;
     try {
       catalog = await dsh.models();
-      defaults = await dsh.defaults?.(agent, { cwd: entry?.cwd, model: selection?.model });
+      if (!selection?.reasoningEffort) defaults = await dsh.defaults?.(agent, { cwd: entry?.cwd, model: selection?.model });
     } catch (error) { return failure(error, 'DSH could not read the agent configuration; try again.'); }
     let chosen;
     if (selection) {

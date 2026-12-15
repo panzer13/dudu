@@ -5,7 +5,8 @@
 import { forwardRef, useEffect, useRef, useState } from 'react';
 import { Check, ChevronDown, Copy } from 'lucide-react';
 import { Button } from '../components/button.jsx';
-import { Command, CommandItem, CommandList } from '../components/command.jsx';
+import { Command, CommandGroup, CommandItem, CommandList } from '../components/command.jsx';
+import { ModelBadge } from '../issues/ModelChoiceList.jsx';
 import { Input } from '../components/input.jsx';
 import { Popover, PopoverContent, PopoverTrigger } from '../components/popover.jsx';
 import { Skeleton } from '../components/skeleton.jsx';
@@ -130,12 +131,28 @@ export const TextField = forwardRef(function TextField({ className, ...props }, 
 
 /**
  * A choice among a few things, in a form: closed it is a field (its label, what is chosen, a chevron); open, the popover's own list under it, the
- * chosen one marked, a short note at the right of a row where there is one (`options`: [{ value, label, hint? }]). The list is as wide as the field.
+ * chosen one marked, a short note at the right of a row where there is one (`options`: [{ value, label, hint?, group?, badge? }]). The list is as wide as the field.
+ * Options with a `group` (the models of the catalog's accounts and routes) are set out under a small heading each, with the catalog's badge after the name and the chosen one checked.
  */
 export function Choice({ label, value, options, onChange, disabled, showLabel = true }) {
   const [open, setOpen] = useState(false);
   const list = useRef(null);
   const current = options.find((option) => option.value === value);
+  const groups = [];
+  for (const option of options) {
+    const found = option.group === undefined ? undefined : groups.find(([name]) => name === option.group);
+    if (found) found[1].push(option); else if (option.group !== undefined) groups.push([option.group, [option]]);
+  }
+  const grouped = groups.length > 1;
+  const rowKey = (option) => `${option.label} ${option.group ?? ''}`;
+  const row = (option) => (
+    <CommandItem key={String(option.value)} value={rowKey(option)} onSelect={() => { onChange(option.value); setOpen(false); }}>
+      <span className={cn('min-w-0 truncate', !option.badge && 'flex-1')}>{option.label}</span>
+      {option.badge && <><ModelBadge badge={option.badge} /><span className="flex-1" /></>}
+      {option.hint && <span className="shrink-0 text-xs text-muted-foreground">{option.hint}</span>}
+      {grouped && option.value === value && <Check className="ml-auto" aria-hidden="true" />}
+    </CommandItem>
+  );
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
@@ -149,14 +166,11 @@ export function Choice({ label, value, options, onChange, disabled, showLabel = 
         </button>
       </PopoverTrigger>
       <PopoverContent align="start" className="w-[var(--radix-popover-trigger-width)]" onOpenAutoFocus={(event) => { event.preventDefault(); list.current?.focus(); }}>
-        <Command ref={list} label={label} defaultValue={current?.label}>
+        <Command ref={list} label={label} defaultValue={current && rowKey(current)}>
           <CommandList>
-            {options.map((option) => (
-              <CommandItem key={String(option.value)} value={option.label} onSelect={() => { onChange(option.value); setOpen(false); }}>
-                <span className="min-w-0 flex-1 truncate">{option.label}</span>
-                {option.hint && <span className="shrink-0 text-xs text-muted-foreground">{option.hint}</span>}
-              </CommandItem>
-            ))}
+            {grouped
+              ? groups.map(([name, rows]) => <CommandGroup key={name} heading={name}>{rows.map(row)}</CommandGroup>)
+              : options.map(row)}
           </CommandList>
         </Command>
       </PopoverContent>

@@ -143,7 +143,7 @@ internal fun ComposerRow(hasAttachments: Boolean, voice: Boolean, wraps: (Int) -
 private enum class ComposerPart { Plus, Text, Trailing }
 
 /**
- * DSH's task list of the conversation above the box, the iPhone's `TaskPanel`: folded to one 44 dp line (checklist, 任务, what is done · going on · waiting, ⋯) until it is opened, then the items
+ * DSH's task list of the conversation above the box, the iPhone's `TaskPanel`: folded to one 44 dp line (checklist, 任务, what is done · going on · waiting, a chevron) until it is opened, then the items
  * with a mark each (a green dot, a turning ring, a grey dot), at most 232 dp before it scrolls. It opens upward over the history, as the iPhone's does.
  */
 @Composable
@@ -172,7 +172,8 @@ internal fun TaskPanel(todos: List<JSONObject>) {
                     ChecklistGlyph(16, chatSecondary())
                     Text(w("任务"), fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = chatInk())
                     Text(progress, Modifier.weight(1f), fontSize = 13.sp, color = chatTertiary(), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Glyph(DuduGlyphs.options, size = 20, tint = chatTertiary())
+                    // DSH's own panel: a chevron down while open, up while folded (owner, 2026-12-14).
+                    Glyph(if (expanded) DuduGlyphs.down else DuduGlyphs.up, size = 18, tint = chatTertiary())
                 }
                 if (expanded) Column(Modifier.heightIn(max = 232.dp).verticalScroll(rememberScrollState()).padding(bottom = 8.dp)) {
                     todos.forEach { item ->

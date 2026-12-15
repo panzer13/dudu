@@ -43,7 +43,7 @@ import { createIssueAttachmentApi } from './dist/assistant/issues/attachments.mj
 import { sourceOf } from './dist/assistant/issues/source.mjs';
 import { createInboxApi, INBOX_ACTIONS } from './dist/assistant/inbox/api.mjs';
 import { AGENTS, createAgentSessions, modelFor } from './dist/assistant/home/agent-sessions.mjs';
-import { approvalText, createDshSessions, questionText } from './dist/assistant/home/dsh-sessions.mjs';
+import { approvalText, createDshSessions, nativeSessionDefaults, questionText } from './dist/assistant/home/dsh-sessions.mjs';
 import { installSessionHistoryCoalescing } from './dist/session-history-coalescing.mjs';
 import { createAssignment } from './dist/assistant/home/assign.mjs';
 import { createDispatch } from './dist/assistant/dispatch/index.mjs';
@@ -140,11 +140,12 @@ async function runRoute(action, body) {
 
 export const name = 'dudu';
 // Every service named here is waited for, `false` or not (docs/dsh-session-control.md, 试错记录 7): a DSH that lacks one does not start the plugin. These are services every
-// DSH from 0.2.0 has; what only some DSHs have is read with `ctx.get` or `ctx.inject` and is not named here.
+// DSH from 0.2.0 has; what only some DSHs have is read with `ctx.get` or `ctx.inject` and is not named here (`modelController` is DSH 0.3's: naming it kept
+// 0.5.1 and 0.5.3 from starting on DSH 0.2.x, `tests/dsh-compatibility.test.ts` pins this list).
 export const inject = {
   connection: true, typertGateway: true, clientModules: true, webServer: true, llm: true, agents: true, sessions: true,
   sessionProjections: false, sessionPersistence: false, workspaceRegistry: false,
-  sessionController: false, sessionQuery: false, permissionPresets: false, userQuestions: false, agentDefaultModel: false, modelController: false,
+  sessionController: false, sessionQuery: false, permissionPresets: false, userQuestions: false, agentDefaultModel: false,
   tools: false, agentPresets: false, loader: false,
   // DSH's own commands: the conversation's Compact is its /compact.
   commands: false, jobs: false,
@@ -302,6 +303,7 @@ async function startProviders(ctx, folder, assignment) {
       return provider ? { provider, model: chosen?.model ?? config?.model ?? agent.options?.model } : null;
     },
   });
+  assignment.pendingHandoff = nativeHandoffs.pendingOf;
   const disposers = [
     ctx.on('session/event', (session, event) => { void nativeHandoffs.observe(session, event); }, { global: true }),
     ...['state', 'refresh', 'save', 'foreground'].map((action) => registerRoute(ctx, {
@@ -378,6 +380,7 @@ async function startProviders(ctx, folder, assignment) {
       await links.flush();
       await sessionDiagnostics.flush();
       delete assignment.sessionDiagnostics;
+      delete assignment.pendingHandoff;
     },
   };
 }
@@ -493,12 +496,9 @@ async function startAssignment(ctx, folder, assignment) {
   const dsh = createDshSessions(ctx, {
     historyFacts: assignment.historyFacts,
     hidden: (id) => assignment.links?.removed(id),
-    nativeDefaults: async (agent, { cwd, model }) => {
+    nativeDefaults: (agent, options) => {
       const driver = assignment.sources?.().find((source) => source.id === agent)?.driver;
-      if (!driver?.configuration) return null;
-      const configured = await driver.configuration({ cwd, timeoutMs: 2400, ...(model && model !== 'default' ? { model } : {}) });
-      // The DSH workspace envelope no longer removes Bash. Claude's own saved mode evaluates the operation.
-      return { model: model ?? configured.model, effort: configured.effort, ...(agent === 'claude' ? { access: 'workspace-write' } : {}) };
+      return nativeSessionDefaults(driver, agent, options);
     },
   });
   assignment.issueModels = createIssueModels(dsh, { file: join(folder, 'assistant', 'issue-model-defaults.json') });
@@ -1279,6 +1279,7 @@ async function startPhoneControl(ctx, config, dshHome, folder, assignment) {
       duduPages,
       foreground: { backgroundOnly: (id) => assignment.providers?.backgroundOnly?.(id) === true, onChange: (listener) => assignment.providers?.onForeground?.(listener) },
       handoffs: contextHandoffs,
+      pendingHandoff: (sessionId) => assignment.pendingHandoff?.(sessionId) ?? null,
       // A message from the phone goes in the way DSH's own composer sends a plain one: queued for a conversation that does not run, as the owner chose (Settings: queue or steer) for one that does.
       // A conversation held open for background work runs for DSH, so with steer the message is taken in at once instead of waiting behind the command (native-submit-mode.mjs).
       submission: createSubmitMode({

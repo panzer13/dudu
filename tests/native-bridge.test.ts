@@ -73,6 +73,8 @@ function makeHarness({
   fileTransfers,
   foreground,
   handoffs,
+  pendingHandoff,
+  submission,
   streams = {},
 } = {}) {
   const calls = [];
@@ -118,7 +120,9 @@ function makeHarness({
       throw new Error(`unexpected stream endpoint: ${endpoint}`);
     },
   };
-  return { bridge: createNativeBridge({ rpc, conversationReads, fileTransfers, questionBridge, codexSpeed, sessionActivity, acknowledgeRead, sessionSearch, assistantConversation, assistant, foreground, handoffs }), calls };
+  return { bridge: createNativeBridge({ rpc, conversationReads, fileTransfers, questionBridge, codexSpeed, sessionActivity, acknowledgeRead, sessionSearch, assistantConversation, assistant, foreground, handoffs, pendingHandoff,
+    // DSH's agent of a session works when its row in DSH's list says so (what a conversation is drawn as before the bridge holds the list).
+    submission: submission ?? { running: (id) => sessionRows.some((row) => (row.sessionId ?? row.id) === id && (row.running || row.status === 'running')), modeOf: () => 'queue' } }), calls };
 }
 
 test('phone Codex speed follows the current model and changes only its service tier', async () => {
@@ -393,7 +397,7 @@ test('Typert RPC adapts the removed session model catalog API to the current hos
 
 test('Typert diagnostics distinguish invocation, opening and iteration failures while keeping public errors safe', async () => {
   const failures = [];
-  const upstream = Object.assign(new Error('private upstream detail'), { code: 'session/not-found' });
+  const upstream = Object.assign(new Error('private upstream detail'), { code: 'host/internal' });
   let failOpen = true;
   const rpc = createTypertRpcAdapter({
     peer: { principal: { kind: 'owner' } },
@@ -416,10 +420,21 @@ test('Typert diagnostics distinguish invocation, opening and iteration failures 
     return true;
   });
   assert.deepEqual(failures.map(({ endpoint, stage, error }) => [endpoint, stage, error.code]), [
-    ['session/list', 'invoke', 'session/not-found'],
-    ['session/control', 'open', 'session/not-found'],
-    ['session/follow', 'next', 'session/not-found'],
+    ['session/list', 'invoke', 'host/internal'],
+    ['session/control', 'open', 'host/internal'],
+    ['session/follow', 'next', 'host/internal'],
   ]);
+  // A conversation DSH does not have is told as such (2026-12-14), still without DSH's own words.
+  const missing = createTypertRpcAdapter({
+    peer: { principal: { kind: 'owner' } },
+    gateway: { async invoke() { throw upstream; }, async stream() { return { async *[Symbol.asyncIterator]() { throw Object.assign(new Error('private session "s" not found'), { code: 'session/not-found' }); } }; } },
+  });
+  const gone = await missing.open('/api', 'session/follow', { address: { kind: 'session', sessionId: 's' } });
+  await assert.rejects(gone[Symbol.asyncIterator]().next(), (error) => {
+    assert.equal(error.code, 'NOT_FOUND');
+    assert.doesNotMatch(error.message, /private/);
+    return true;
+  });
 });
 
 test('native session search uses DSH content search and returns bounded visible conversation snippets', async () => {
@@ -1474,6 +1489,72 @@ test('an agent switch is drawn above the message that carried it, for an app tha
   assert.deepEqual(again?.payload.transcript.entries[0].handoff, { from: { agent: 'claude', name: 'Claude' }, to: { agent: 'codex', name: 'ChatGPT' } });
 });
 
+test('待交接 goes to a watched phone that asks (conversation.handoff.pending) while another agent is chosen, and goes away when the message carries it', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const store = createContextHandoffStore();
+  let pending: any = { from: { route: 'antigravity', provider: 'antigravity', model: 'g' }, to: { route: 'deepseek', provider: 'deepseek', model: 'd' } };
+  const { bridge } = makeHarness({
+    snapshot: { type: 'snapshot', cursor: 0, records: [], projections: { values: {} } }, handoffs: store, pendingHandoff: async () => pending,
+  });
+  const params = { id: 'session-1', transcript: true };
+  const settle = async () => { for (let i = 0; i < 5; i++) await Promise.resolve(); t.mock.timers.tick(150); for (let i = 0; i < 5; i++) await Promise.resolve(); };
+
+  const older = { ...attachmentConnection(), client: { capabilities: ['conversation.handoff'] } };
+  const olderSent: any[] = [];
+  older.sendEvent = (topic, payload) => olderSent.push({ topic, payload });
+  t.after(() => older.cancel());
+  await bridge.dispatch('session.watch', params, older, { watchGeneration: 1 });
+  await settle();
+  assert.equal(olderSent.some((event) => 'handoffPending' in event.payload), false, 'an app that did not ask is answered as before');
+
+  const connection = { ...attachmentConnection(), client: { capabilities: ['conversation.handoff', 'conversation.handoff.pending'] } };
+  const sent: any[] = [];
+  connection.sendEvent = (topic, payload) => sent.push({ topic, payload });
+  t.after(() => connection.cancel());
+  await bridge.dispatch('session.watch', params, connection, { watchGeneration: 1 });
+  await settle();
+  assert.deepEqual(sent.filter((event) => event.topic === 'session.snapshot').at(-1)?.payload.handoffPending,
+    { from: { agent: 'antigravity', name: 'Antigravity' }, to: { agent: 'deepseek', name: 'DeepSeek' } });
+
+  // The message carried it: the record is saved, the pending one is gone, and the phone is told.
+  pending = null;
+  store.save({ id: 'h', sessionId: 'session-1', rpcIds: ['rpc-1'], from: { route: 'antigravity' }, to: { route: 'deepseek' }, delivery: { status: 'native' } });
+  await settle();
+  await settle();
+  assert.equal('handoffPending' in sent.filter((event) => event.topic === 'session.snapshot').at(-1)!.payload, false);
+});
+
+test('a conversation opens from its own stream while DSH is slow to list it, and one DSH does not have is NOT_FOUND without asking the list', async () => {
+  // 2026-12-14 on the owner's phone: a conversation made 20 minutes before was not in the list the bridge held, DSH did not list it again in time, and the phone was told it did not exist.
+  let listCalls = 0;
+  let listing: 'answer' | 'hang' = 'answer';
+  const rows = [{ sessionId: 'session-1', title: 'Current session', status: 'idle', updatedAt: 1 }];
+  const snapshot = { type: 'snapshot', cursor: 1, records: [surface('user/message', 1, 1001, { id: 'm1', source: { kind: 'user', rpcId: 'rpc-1' }, content: [{ type: 'text', text: '你好' }] })], projections: { values: { title: '刚建的会话' } } };
+  const { bridge } = makeHarness({
+    responses: { 'session/list': () => {
+      listCalls += 1;
+      return listing === 'hang' ? new Promise(() => {}) : { items: rows };
+    } },
+    streams: { 'session/follow': (params: any) => {
+      if (params.address.sessionId === 'session-gone') throw Object.assign(new Error('session "session-gone" not found'), { code: 'session/not-found' });
+      if (params.address.sessionId === 'session-busy') throw new Error('DSH did not answer');
+      return iterable([snapshot], 0, true);
+    } },
+  });
+  await bridge.dispatch('session.list', {}, {});
+  assert.equal(listCalls, 1, 'the list the bridge holds has session-1 only');
+
+  listing = 'hang';
+  const connection = { ...attachmentConnection(), client: { capabilities: [] } };
+  const opened = await bridge.dispatch('session.watch', { id: 'session-new', transcript: true }, connection, { watchGeneration: 1 });
+  assert.equal(opened.session.title, '刚建的会话');
+  assert.equal(opened.transcript.entries[0].text, '你好');
+  connection.cancel();
+
+  await assert.rejects(bridge.dispatch('session.open', { id: 'session-gone', transcript: true }, {}), { code: 'NOT_FOUND' });
+  await assert.rejects(bridge.dispatch('session.open', { id: 'session-busy', transcript: true }, {}), { code: 'UPSTREAM_UNAVAILABLE' });
+});
+
 test('blocking harness questions publish to the watched phone and answers return to the exact live request without a timed projection', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let request;
@@ -2247,4 +2328,17 @@ test('a conversation opens from the session row the bridge already holds, and a 
   const outcome = await Promise.race([again, new Promise((done) => setImmediate(() => done('still waiting for the list')))]);
   assert.equal((outcome as any).session?.id, 'session-1', String(outcome));
   assert.equal(calls.filter(({ endpoint }) => endpoint === 'session/list').length, 2, 'and the list is asked for again in the background');
+});
+
+test('live projection changes of DSH 0.2.2+ (`changes`) and of 0.2.1 (`key`, `value`) both reach the phone; an older seq never overwrites', async () => {
+  const { applyControlFrame } = await import('../host/native-bridge.mjs');
+  const state = { values: {} as Record<string, unknown>, projectionSeqs: new Map() };
+  const todos = [{ content: 'Build', status: 'in_progress' }];
+  assert.equal(applyControlFrame(state, { type: 'projection', sessionId: 's', seq: 5, changes: [{ key: 'todos', val: todos }, { key: 'goal', val: null }] }, 's'), true);
+  assert.deepEqual(state.values.todos, todos);
+  assert.equal(applyControlFrame(state, { type: 'projection', sessionId: 's', seq: 4, changes: [{ key: 'todos', val: [] }] }, 's'), false);
+  assert.deepEqual(state.values.todos, todos);
+  assert.equal(applyControlFrame(state, { type: 'projection', sessionId: 'other', seq: 9, changes: [{ key: 'todos', val: [] }] }, 's'), false);
+  assert.equal(applyControlFrame(state, { type: 'projection', sessionId: 's', seq: 6, key: 'todos', value: [] }, 's'), true);
+  assert.deepEqual(state.values.todos, []);
 });

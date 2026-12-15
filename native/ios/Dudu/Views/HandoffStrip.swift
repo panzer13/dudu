@@ -5,6 +5,8 @@ import SwiftUI
 /// names are cut. The two agents are the plugin's (`conversation.handoff`); nothing here says more than they do.
 struct HandoffStrip: View {
     let handoff: TranscriptHandoff
+    /// 待交接 (2026-12-14, the owner: 「把待交接逻辑做上」): the same line after the last message while another agent is chosen and nothing has carried the switch yet.
+    var isPending = false
 
     var body: some View {
         HStack(spacing: 8) {
@@ -12,7 +14,7 @@ struct HandoffStrip: View {
             HStack(spacing: 8) {
                 HStack(spacing: 6) {
                     DuduIcon(.handoff, size: 13, strokeWidth: 1.8, scalesStroke: true)
-                    Text(L10n.text("已交接"))
+                    Text(isPending ? L10n.text("待交接") : L10n.text("已交接"))
                         .font(.system(size: 13, weight: .medium))
                         .lineLimit(1)
                         .fixedSize()
@@ -29,7 +31,9 @@ struct HandoffStrip: View {
         }
         .frame(height: 24)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(L10n.text("已交接，从 {0} 到 {1}", handoff.from.name, handoff.to.name))
+        .accessibilityLabel(isPending
+            ? L10n.text("待交接，从 {0} 到 {1}", handoff.from.name, handoff.to.name)
+            : L10n.text("已交接，从 {0} 到 {1}", handoff.from.name, handoff.to.name))
     }
 
     private var rule: some View {

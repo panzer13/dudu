@@ -33,6 +33,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import app.dudu.android.*
 import app.dudu.android.R
 import app.dudu.android.data.*
+import androidx.compose.ui.platform.LocalConfiguration
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import androidx.compose.ui.input.pointer.pointerInput
@@ -272,15 +273,21 @@ fun ModelControls(session: Session, state: UiState, model: DuduViewModel, dismis
             }
             if (!effortsOnly) {
             models.groupBy { it.optString("sourceName") }.forEach { (providerName, entries) ->
-                if (models.groupBy { it.optString("sourceName") }.size > 1) Section(providerName)
-                InsetCard {
-                    entries.forEachIndexed { index, entry ->
-                        Line(entry.getString("name"), enabled = !actions.busy,
-                            tag = "conversation-model-option-${entry.getString("id")}",
-                            action = { configure("modelId", entry.getString("id")) }, trailing = {
-                                if (entry.getString("id") == selected) Glyph(DuduGlyphs.check, size = 18)
-                            })
-                        if (index < entries.lastIndex) HorizontalDivider(Modifier.padding(start = 16.dp), thickness = .5.dp)
+                // A group is one piece with its heading, so the heading sits next to its own card and the space between groups is the form's alone (owner, 2026-12-14: the space above a group was too large).
+                Column {
+                    if (models.groupBy { it.optString("sourceName") }.size > 1) Section(providerName, top = 0)
+                    InsetCard {
+                        entries.forEachIndexed { index, entry ->
+                            Line(entry.getString("name"), enabled = !actions.busy,
+                                badge = IssueModelBadge.parse(entry.optJSONObject("badge"))?.let { badge ->
+                                    { IssueModelBadgeLabel(badge, LocalConfiguration.current.locales[0].language == "zh") }
+                                },
+                                tag = "conversation-model-option-${entry.getString("id")}",
+                                action = { configure("modelId", entry.getString("id")) }, trailing = {
+                                    if (entry.getString("id") == selected) Glyph(DuduGlyphs.check, size = 18)
+                                })
+                            if (index < entries.lastIndex) HorizontalDivider(Modifier.padding(start = 16.dp), thickness = .5.dp)
+                        }
                     }
                 }
             }

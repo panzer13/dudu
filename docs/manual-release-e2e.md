@@ -93,3 +93,5 @@ DUDU_ANDROID_TEST_CASES=nativeMemorySettingsShowsComputerData npm run android:e2
 [0.4.0 验收记录](manual-e2e/0.4.0.md)
 
 [0.5.3 验收记录](manual-e2e/0.5.3.md)
+
+[0.5.4 验收记录](manual-e2e/0.5.4.md)

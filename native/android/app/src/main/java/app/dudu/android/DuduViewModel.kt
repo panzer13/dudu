@@ -12,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -176,7 +177,6 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
     private var savedHomeJson: String? = null
     private val draftWrites = Mutex()
     private var inputRequestId: String? = null
-    private val sendingDrafts = mutableMapOf<String, String>()
     private val issueDrafts = mutableMapOf<Pair<String, String>, IssueDraft>()
     private var issueDraftKey: Pair<String, String>? = null
     private val observedInputs = mutableSetOf<String>()
@@ -184,6 +184,10 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
     private val cachedSessions = mutableMapOf<String, Session>()
     private val outboxes = mutableMapOf<String, List<Outgoing>>()
     private val outboxWrites = Mutex()
+    /** The delivery of each outgoing message on its way, by its input id, and the order kept within one conversation (`submit`). */
+    private val deliveries = mutableMapOf<String, Job>()
+    private val deliveryOrder = mutableMapOf<String, Mutex>()
+    private val pendingWrites = Mutex()
     private val sessionWrites = Mutex()
     // A snapshot rebuilds every message's JSONObject from scratch, so an attachment row backed by a new object still names the same
     // picture; without this, scrolling or an unrelated event during a long poll re-downloaded and re-decoded it each time (measured:
@@ -544,6 +548,7 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
                 inbox.optJSONObject("todo")?.let { countInbox(it) }
                 DuduLog.record("connection.ready", elapsedMs = (System.nanoTime() - began) / 1_000_000,
                     state = if (resuming) "resumed" else "fresh")
+                resumePending(id)
                 syncBackgroundNotifications(restart = !resuming)
                 pendingNotification?.let { target -> if (target == id) { pendingNotification = null; selectHomeTab(HomeTab.Inbox) } }
                 if (pairing) DuduLog.record("pairing.success", counts = mapOf("computerCount" to allComputers.size.toLong()))
@@ -1670,20 +1675,22 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
                 val cache = position?.takeIf { it.sessionId == resolved }?.seed(savedSession, nextWatch) ?: savedSession
                 val name = draftName(resolved)
                 val saved = draftWrites.withLock { vault.read(name)?.let { raw -> withContext(Dispatchers.Default) { JSONObject(raw) } } }
-                val outgoing = outboxes[resolved] ?: vault.read(storageKey("outbox", computerId, resolved))?.let {
-                    withContext(Dispatchers.Default) { runCatching { JSONArray(it).objects().map(Outgoing::parse) }.getOrNull() }
-                }.orEmpty().map { if (!it.accepted) it.copy(failed = true) else it }
+                val outgoing = outboxes[resolved] ?: readOutbox(computerId, resolved)
                 if (!current()) return@launch
                 outboxes[resolved] = outgoing
-                inputRequestId = saved?.nullableString("requestId")
+                // A draft an older build saved as the copy of a message on its way is that message, which is in the outbox: the box stays empty.
+                val sentCopy = saved?.nullableString("requestId")?.let { id -> outgoing.any { it.requestId == id } } == true
+                inputRequestId = saved?.nullableString("requestId")?.takeUnless { sentCopy }
                 mutable.update { it.copy(session = cache, opening = cache == null,
                     awaitingPreview = position?.takeIf { it.sessionId == resolved }?.isCoveredBy(cache) == false,
-                    message = saved?.optString("text").orEmpty(), attachments = saved?.rows("attachments").orEmpty(),
-                    outbox = outgoing, sending = sendingDrafts.containsKey(name)) }
+                    message = if (sentCopy) "" else saved?.optString("text").orEmpty(),
+                    attachments = if (sentCopy) emptyList() else saved?.rows("attachments").orEmpty(),
+                    outbox = outgoing, sending = false) }
+                // What is still on its way here goes on (after the app ended, it starts again here).
+                outgoing.filter { !it.accepted }.forEach { deliver(computerId, resolved, it) }
                 if (client == null || !state.value.connected) return@launch
                 readConversationWatch(client, resolved, nextWatch, currentGeneration)
                 if (!current()) return@launch
-                restoreUnsent(resolved)
                 DuduLog.record("conversation.open.complete", requestId = nextWatch, elapsedMs = (System.nanoTime() - began) / 1_000_000,
                     state = if (cache == null) "fresh" else "cached",
                     counts = mapOf("messageCount" to (state.value.session?.messages?.size ?: 0).toLong(), "pendingCount" to outgoing.size.toLong()))
@@ -1823,146 +1830,154 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
         return true
     }
 
-    /** A spoken message that did not go, for a conversation that is not open: added to its saved draft (no list of failed messages keeps it). */
-    private suspend fun restoreSpokenDraft(name: String, text: String) = draftWrites.withLock {
-        val saved = vault.read(name)?.let { raw -> withContext(Dispatchers.Default) { runCatching { JSONObject(raw) }.getOrNull() } }
-        val restored = json("text" to appendVoiceDraft(saved?.optString("text").orEmpty(), text),
-            "attachments" to (saved?.optJSONArray("attachments") ?: JSONArray()))
-        vault.write(name, restored.toString())
+    /**
+     * A message that left the box stays in the conversation, turning, until the computer has taken it: nothing goes back into the box, whatever happens on the way (owner, 2026-12-15:
+     * 「手机逻辑里面所有的“回到输入框”全都删掉，一个都不要留」). The box is free again at once. The messages of one conversation go to the computer one after the other, in the order
+     * they were sent; each is sent again with its own id (the computer keeps one message per id) after 1, 2, 4… up to 30 seconds, whether the computer refused it or could not be
+     * reached. Its outbox is kept per computer and conversation, and the conversations that still hold one are listed per computer (`pendingKey`), so that what was on its way when
+     * the app ended or another computer was chosen goes as soon as the phone is connected to that computer again (`resumePending`).
+     */
+    private fun submit(session: Session, sent: Outgoing, ownsDraft: Boolean = true) {
+        if (api == null) return
+        val next = sent.requestId
+        val forward = state.value.isAssistant && sent.text.trim().startsWith("@") && GroupChat.address(sent.text)?.body?.isNotEmpty() == true
+        // Sent while the agent runs, it waits in the queue's panel from the start, not in the history (the iPhone: `placement: selectedSession.status == "running" ? .queued : .transcript`).
+        val outgoing = sent.copy(queued = session.processing && !forward, forward = forward, accepted = false, failed = false)
+        DuduLog.record("message.send.begin", requestId = next, state = "first",
+            counts = mapOf("attachmentCount" to outgoing.attachments.size.toLong()))
+        val computer = computerId
+        val updated = outboxes[session.id].orEmpty().filterNot { it.requestId == next } + outgoing
+        outboxes[session.id] = updated
+        if (ownsDraft) inputRequestId = null
+        mutable.update { it.copy(message = if (ownsDraft) "" else it.message,
+            attachments = if (ownsDraft) emptyList() else it.attachments, outbox = updated, problem = null) }
+        val recipient = if (forward) assistantRecipient else null
+        val name = draftName(session.id)
+        viewModelScope.launch {
+            // The message is durable before any network mutation, and the box it left is saved empty.
+            writeOutbox(storageKey("outbox", computer, session.id), updated)
+            notePending(computer, session.id, waiting = true)
+            if (ownsDraft) writeDraft(name, "", emptyList())
+            if (!forward && computerId == computer) cacheSentPhotos(session.id, outgoing)
+            deliver(computer, session.id, outgoing, recipient)
+        }
+    }
+
+    /** Sends one outgoing message until the computer has taken it (`sendUntilTaken`); one delivery per message at a time. */
+    private fun deliver(computer: String, sessionId: String, outgoing: Outgoing, recipient: JSONObject? = null) {
+        val next = outgoing.requestId
+        if (deliveries[next]?.isActive == true) return
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val began = System.nanoTime()
+            try {
+                // An @ message goes to another issue's agent and waits for nobody; the conversation's own messages keep their order.
+                if (outgoing.forward) sendUntilTaken(computer, sessionId, outgoing, recipient)
+                else deliveryOrder.getOrPut("$computer\n$sessionId") { Mutex() }.withLock { sendUntilTaken(computer, sessionId, outgoing, recipient) }
+                DuduLog.record("message.send.accepted", requestId = next, elapsedMs = (System.nanoTime() - began) / 1_000_000,
+                    state = if (outgoing.forward) "forwarded" else "sent")
+                taken(computer, sessionId, outgoing)
+            } finally {
+                deliveries.remove(next)
+                observedInputs.remove(next)
+            }
+        }
+        deliveries[next] = job
+        job.start()
+    }
+
+    private suspend fun sendUntilTaken(computer: String, sessionId: String, outgoing: Outgoing, recipient: JSONObject?) {
+        val next = outgoing.requestId
+        var attempt = 0
+        while (true) {
+            // It belongs to the computer it was written on: after a switch it waits in that computer's outbox and goes when the phone is connected to it again.
+            if (computerId != computer) throw CancellationException("Computer switched")
+            if (next in observedInputs || sessions[sessionId]?.observed(next) == true) return
+            try {
+                val live = api?.takeIf { state.value.connected } ?: throw ApiFailure("DISCONNECTED")
+                if (outgoing.forward) {
+                    if (forwardOnce(live, sessionId, outgoing, recipient)) return
+                } else {
+                    val receipt = live.request("session.send", json("id" to sessionId, "text" to outgoing.text,
+                        "requestId" to next, "attachments" to JSONArray(outgoing.attachments.map { attachment ->
+                            attachment.copyJson().apply { if (has("receiptId")) remove("name") }
+                        })))
+                    // A plugin that answers without the id still took the message (the iPhone retires it the same way).
+                    if (receipt.optString("requestId") != next) DuduLog.record("message.send.receipt", "warn", requestId = next, code = "PROTOCOL_ERROR")
+                    return
+                }
+            } catch (error: Exception) {
+                // A reconnect retires the old connection and ends its request with a CancellationException of its own; only a cancelled send stops here.
+                if (error is CancellationException && !currentCoroutineContext().isActive) throw error
+                DuduLog.failure("message.send.retry", error, requestId = next)
+            }
+            attempt++
+            delay(reconnectDelayMillis(attempt))
+        }
     }
 
     /**
-     * What this phone never got onto the computer (the app ended while it was on its way) goes back into the box once the conversation has been read, as a failed send does: no list of failed
-     * messages keeps it (owner, 2026-11-22). The draft's own input keeps its id; another is added to the draft.
+     * One try of an @ message in 嘟嘟's conversation (`assistant.forward`, with the chosen issue's `session`): true once the plugin took it. One it refused is tried again like any
+     * message; a note it saved without delivering is tried again as that note (`retryEntry`).
      */
-    private suspend fun restoreUnsent(sessionId: String) {
-        val unsent = outboxes[sessionId].orEmpty().filter { it.failed && it.requestId !in sendingDrafts.values }
-        val active = state.value
-        if (unsent.isEmpty() || active.session?.id != sessionId || active.sending) return
-        val ids = unsent.mapTo(HashSet()) { it.requestId }
-        val others = unsent.filter { it.requestId != inputRequestId }
-        var text = active.message
-        var attachments = active.attachments
-        others.forEach { text = appendVoiceDraft(text, it.text); attachments = attachments + it.attachments }
-        if (others.isNotEmpty())
-            inputRequestId = if (active.message.isEmpty() && active.attachments.isEmpty() && others.size == 1) others[0].requestId else null
-        outboxes[sessionId] = outboxes[sessionId].orEmpty().filterNot { it.requestId in ids }
-        mutable.update { it.copy(outbox = outboxes[sessionId].orEmpty(), message = text, attachments = attachments) }
-        DuduLog.record("message.draft.restored", counts = mapOf("pendingCount" to unsent.size.toLong()))
-        writeOutbox(storageKey("outbox", computerId, sessionId), outboxes[sessionId].orEmpty())
-        if (others.isNotEmpty()) writeDraft(draftName(sessionId), text, attachments, inputRequestId)
+    private suspend fun forwardOnce(live: DuduApi, sessionId: String, outgoing: Outgoing, recipient: JSONObject?): Boolean {
+        val mention = GroupChat.address(outgoing.text)?.takeIf { it.body.isNotEmpty() } ?: return true
+        val params = json("sessionId" to sessionId, "id" to mention.id, "text" to mention.body,
+            "attachments" to JSONArray(outgoing.attachments.filter { it.has("dataBase64") }),
+            "files" to JSONArray(outgoing.attachments.filter { it.has("receiptId") }))
+        recipient?.takeIf { (it.nullableString("ref") ?: "#${it.optLong("id")}").equals(mention.id, ignoreCase = true) }
+            ?.nullableString("session")?.let { params.put("session", it) }
+        val signature = "$computerId\n$params"
+        assistantRelayRetry?.takeIf { it.first == signature }?.let { params.put("retryEntry", it.second) }
+        params.put("requestId", outgoing.requestId)
+        val relayed = live.request("assistant.forward", params)
+        if (relayed.optString("outcome") in listOf("success", "no_op")) {
+            assistantRelayRetry = null
+            return true
+        }
+        val saved = relayed.optBoolean("saved")
+        if (saved && relayed.has("entryId")) assistantRelayRetry = signature to relayed.getLong("entryId")
+        DuduLog.failure("message.forward.refused", ApiFailure("RELAY_" + if (saved) "delivery_failed" else relayed.optString("code").ifEmpty { "error" }),
+            requestId = outgoing.requestId)
+        return false
     }
 
-    private fun submit(session: Session, sent: Outgoing, ownsDraft: Boolean = true) {
-        val client = api ?: return
-        val next = sent.requestId
-        val currentGeneration = generation
-        val name = draftName(session.id)
-        val outgoingKey = storageKey("outbox", computerId, session.id)
-        val assistant = state.value.isAssistant
-        if (sendingDrafts.containsKey(name)) return
-        val mention = if (assistant && sent.text.trim().startsWith("@")) GroupChat.address(sent.text)?.takeIf { it.body.isNotEmpty() } else null
-        val forwarded = mention != null
-        // Sent while the agent runs, it waits in the queue's panel from the start, not in the history (the iPhone: `placement: selectedSession.status == "running" ? .queued : .transcript`).
-        val outgoing = sent.copy(queued = session.processing && !forwarded)
-        val began = System.nanoTime()
-        DuduLog.record("message.send.begin", requestId = next, state = if (outgoing.failed) "retry" else "first",
-            counts = mapOf("attachmentCount" to outgoing.attachments.size.toLong()))
-        sendingDrafts[name] = next
-        val updated = outboxes[session.id].orEmpty().filterNot { it.requestId == next } + outgoing
-        outboxes[session.id] = updated
-        mutable.update { it.copy(sending = true, message = if (ownsDraft) "" else it.message,
-            attachments = if (ownsDraft) emptyList() else it.attachments, outbox = updated, problem = null) }
+    /** The computer took it: a message of the conversation is marked taken until the conversation shows it, an @ message leaves the outbox. */
+    private suspend fun taken(computer: String, sessionId: String, outgoing: Outgoing) {
+        // Taken just as another computer was chosen: its outbox still says otherwise and it goes once more later, which the computer keeps as one message.
+        if (computerId != computer) return
+        outboxes[sessionId] = if (outgoing.forward) outboxes[sessionId].orEmpty().filterNot { it.requestId == outgoing.requestId }
+            else outboxes[sessionId].orEmpty().map { if (it.requestId == outgoing.requestId) it.copy(accepted = true) else it }
+        val outbox = outboxes[sessionId].orEmpty()
+        if (state.value.session?.id == sessionId) mutable.update { it.copy(outbox = outbox) }
+        writeOutbox(storageKey("outbox", computer, sessionId), outbox)
+        notePending(computer, sessionId, waiting = outbox.any { !it.accepted })
+    }
+
+    private fun pendingKey(computer: String) = storageKey("pending", computer, "outboxes")
+
+    private fun JSONArray.strings() = (0 until length()).map(::getString)
+
+    /** Lists a conversation under its computer while its outbox holds a message the computer has not taken, and takes it off once none is left. */
+    private suspend fun notePending(computer: String, sessionId: String, waiting: Boolean) = pendingWrites.withLock {
+        val ids = vault.read(pendingKey(computer))?.let { raw -> runCatching { JSONArray(raw).strings() }.getOrNull() }.orEmpty().toMutableSet()
+        if (if (waiting) ids.add(sessionId) else ids.remove(sessionId)) vault.write(pendingKey(computer), JSONArray(ids.toList()).toString())
+    }
+
+    private suspend fun readOutbox(computer: String, sessionId: String): List<Outgoing> =
+        vault.read(storageKey("outbox", computer, sessionId))?.let {
+            withContext(Dispatchers.Default) { runCatching { JSONArray(it).objects().map(Outgoing::parse) }.getOrNull() }
+        }.orEmpty().map { it.copy(failed = false) }
+
+    /** What was on its way to this computer when the app ended or another computer was chosen goes now, conversation by conversation, in its order. */
+    private fun resumePending(computer: String) {
         viewModelScope.launch {
-            try {
-                // The input and its stable identity are durable before any network mutation.
-                writeOutbox(outgoingKey, updated)
-                if (ownsDraft) writeDraft(name, outgoing.text, outgoing.attachments, next)
-                if (!forwarded && currentGeneration == generation) cacheSentPhotos(session.id, outgoing)
-                val receipt = if (forwarded) {
-                    val params = json("sessionId" to session.id, "id" to mention!!.id, "text" to mention.body,
-                        "attachments" to JSONArray(outgoing.attachments.filter { it.has("dataBase64") }),
-                        "files" to JSONArray(outgoing.attachments.filter { it.has("receiptId") }))
-                    assistantRecipient?.takeIf { (it.nullableString("ref") ?: "#${it.optLong("id")}").equals(mention.id, ignoreCase = true) }
-                        ?.nullableString("session")?.let { params.put("session", it) }
-                    val signature = "$computerId\n$params"
-                    assistantRelayRetry?.takeIf { it.first == signature }?.let { params.put("retryEntry", it.second) }
-                    params.put("requestId", next)
-                    val relayed = client.request("assistant.forward", params)
-                    // The plugin's answer says whether the agent got it; a refusal keeps the draft and says why in the plugin's approved words (`AssistantRelayResult.errorText`).
-                    if (relayed.optString("outcome") !in listOf("success", "no_op")) {
-                        val saved = relayed.optBoolean("saved")
-                        if (saved && relayed.has("entryId")) assistantRelayRetry = signature to relayed.getLong("entryId")
-                        throw ApiFailure("RELAY_" + if (saved) "delivery_failed" else relayed.optString("code").ifEmpty { "error" })
-                    }
-                    assistantRelayRetry = null
-                    relayed
-                } else client.request("session.send", json("id" to session.id, "text" to outgoing.text,
-                    "requestId" to next, "attachments" to JSONArray(outgoing.attachments.map { attachment ->
-                        attachment.copyJson().apply { if (has("receiptId")) remove("name") }
-                    })))
-                if (!forwarded && receipt.optString("requestId") != next) throw ApiFailure("PROTOCOL_ERROR")
-                DuduLog.record("message.send.accepted", requestId = next, elapsedMs = (System.nanoTime() - began) / 1_000_000,
-                    state = if (forwarded) "forwarded" else "sent")
-                clearSentDraft(name, next)
-                if (currentGeneration != generation) return@launch
-                changeOutgoing(session.id, next) { it.copy(accepted = true) }
-                if (forwarded) {
-                    outboxes[session.id] = outboxes[session.id].orEmpty().filterNot { it.requestId == next }
-                    writeOutbox(outgoingKey, outboxes[session.id].orEmpty())
-                    if (state.value.session?.id == session.id) mutable.update { it.copy(outbox = outboxes[session.id].orEmpty()) }
-                }
-                if (state.value.session?.id == session.id) {
-                    if (ownsDraft) inputRequestId = null
-                    mutable.update { it.copy(sending = false) }
-                }
-            } catch (error: Exception) {
-                if (error is CancellationException) throw error
-                fun received() = next in observedInputs || sessions[session.id]?.observed(next) == true
-                // `admitted`: the answer was lost and the conversation shows the message all the same.
-                DuduLog.failure("message.send.fail", error, requestId = next, elapsedMs = (System.nanoTime() - began) / 1_000_000,
-                    state = if (received()) "admitted" else "failed")
-                val refused = (error as? ApiFailure)?.code?.takeIf { it.startsWith("RELAY_") }
-                if (refused != null && currentGeneration == generation) {
-                    // The plugin refused the message to an issue (no agent, no project, not delivered…): it is no message waiting to be sent again. The draft and its attachments
-                    // come back and the box says why, as on the iPhone.
-                    outboxes[session.id] = outboxes[session.id].orEmpty().filterNot { it.requestId == next }
-                    writeOutbox(outgoingKey, outboxes[session.id].orEmpty())
-                    if (state.value.session?.id == session.id) {
-                        if (ownsDraft) inputRequestId = null
-                        mutable.update { it.copy(sending = false, outbox = outboxes[session.id].orEmpty(),
-                            message = if (ownsDraft) outgoing.text else it.message,
-                            attachments = if (ownsDraft) outgoing.attachments else it.attachments, problem = refused) }
-                    }
-                } else if (currentGeneration == generation) {
-                    if (!received()) {
-                        // No list keeps a message that did not go (owner, 2026-11-22, as the iPhone): it comes back to the box, its input keeping its id for the next try, and a
-                        // spoken one is added to the draft.
-                        outboxes[session.id] = outboxes[session.id].orEmpty().filterNot { it.requestId == next }
-                        writeOutbox(outgoingKey, outboxes[session.id].orEmpty())
-                    }
-                    // The watch can confirm delivery while the failed receipt is being saved.
-                    val admitted = received()
-                    if (admitted) {
-                        if (currentGeneration == generation) changeOutgoing(session.id, next) { it.copy(failed = false) }
-                        clearSentDraft(name, next)
-                    } else if (!ownsDraft && (currentGeneration != generation || state.value.session?.id != session.id)) {
-                        restoreSpokenDraft(name, outgoing.text)
-                    }
-                    if (currentGeneration == generation && state.value.session?.id == session.id) {
-                        if (ownsDraft) inputRequestId = next.takeUnless { admitted }
-                        else if (!admitted) inputRequestId = null
-                        mutable.update { it.copy(sending = false, outbox = outboxes[session.id].orEmpty(),
-                            message = if (!ownsDraft) (if (admitted) it.message else appendVoiceDraft(it.message, outgoing.text))
-                                else if (admitted) "" else outgoing.text,
-                            attachments = if (!ownsDraft) it.attachments else if (admitted) emptyList() else outgoing.attachments,
-                            problem = if (admitted) null else "SEND_FAILED") }
-                        if (!ownsDraft && !admitted) persistDraft()
-                    }
-                }
-            } finally {
-                if (sendingDrafts[name] == next) sendingDrafts.remove(name)
-                observedInputs.remove(next)
+            val ids = pendingWrites.withLock { vault.read(pendingKey(computer)) }
+                ?.let { raw -> runCatching { JSONArray(raw).strings() }.getOrNull() }.orEmpty()
+            for (sessionId in ids) {
+                val outbox = outboxes[sessionId] ?: readOutbox(computer, sessionId)
+                if (computerId != computer) return@launch
+                if (outboxes[sessionId] == null) outboxes[sessionId] = outbox
+                outbox.filter { !it.accepted }.forEach { deliver(computer, sessionId, it) }
             }
         }
     }
@@ -1999,7 +2014,7 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
             val expired = sessions.keys.first()
             sessions.remove(expired); cachedSessions.remove(expired)
         }
-        sendingDrafts.values.filter { session.observed(it) }.forEach(observedInputs::add)
+        deliveries.keys.filter { session.observed(it) }.forEach(observedInputs::add)
         val receivedDraft = inputRequestId?.takeIf(session::observed)
         if (receivedDraft != null) {
             inputRequestId = null
@@ -2014,7 +2029,7 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
         mutable.update { current -> current.copy(session = session, outbox = outgoing,
             message = if (receivedDraft != null) "" else current.message,
             attachments = if (receivedDraft != null) emptyList() else current.attachments,
-            problem = if (receivedDraft != null && current.problem == "SEND_FAILED" || current.problem?.let(::isConnectionProblem) == true)
+            problem = if (current.problem?.let(::isConnectionProblem) == true)
                 null else current.problem, computerUnavailable = false) }
         viewModelScope.launch {
             writeOutbox(outgoingKey, outgoing)
@@ -2044,11 +2059,23 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
         }
         val anchor = preview?.seq?.takeIf { !preview.isCoveredBy(session) || it in boardSeeds } ?: boardSeeds.maxOrNull()
         anchor?.let { params.put("anchor", it) }
+        // Any failure to open is retried quietly while the conversation is on screen (owner, 2026-12-14: no prompt; a conversation that does not open is not the connection's
+        // problem): what the phone has of it stays.
         val detail = retryConnectionRead(
             isCurrent = { generation == currentGeneration && watchId == watch },
-            shouldRetry = { isConnectionProblem(code(it)) },
         ) { client.request("session.watch", params) }
         if (generation == currentGeneration && watchId == watch) receiveSession(detail, watch, id)
+    }
+
+    private fun resumeWatchQuietly(client: DuduApi, active: Session, currentGeneration: Int) {
+        watchJob?.cancel()
+        watchJob = viewModelScope.launch {
+            try { rewatchConversation(client, active, currentGeneration) }
+            catch (error: Exception) {
+                if (error is CancellationException) throw error
+                DuduLog.failure("conversation.resume.fail", error, requestId = active.watchId)
+            }
+        }
     }
 
     private suspend fun rewatchConversation(client: DuduApi, active: Session, currentGeneration: Int) {
@@ -2213,7 +2240,8 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
                             }
                             if (!state.value.supportsListUpdates) changed = true
                         } else if (topic == "session.watch.failed" && params.optString("watchId") == watchId) {
-                            throw ApiFailure("UPSTREAM_UNAVAILABLE")
+                            // The computer said so on the connection, so the connection works: only this conversation is opened again, quietly (2026-12-14).
+                            state.value.session?.let { active -> resumeWatchQuietly(client, active, currentGeneration) }
                         } else if (topic == "sessions.changed" && updates != null) {
                             applySessionListUpdate(client, updates, currentGeneration)
                         } else if (BoardChanges.says(topic)) {

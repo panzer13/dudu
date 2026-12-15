@@ -31,14 +31,15 @@ export function submitModeOf({ running, busyEnter }) {
  * service. The choice is read only for a conversation that runs, so an idle one costs nothing.
  */
 export function createSubmitMode({ running, settings }) {
+  const works = (sessionId) => { try { return running(sessionId) === true; } catch { return false; } };
   return {
+    /** Whether DSH's agent of the session works: also what a conversation that opens is drawn as, when the bridge holds no row of DSH's list for it. */
+    running: works,
     modeOf(sessionId) {
-      let works = false;
-      try { works = running(sessionId) === true; } catch { works = false; }
-      if (!works) return 'queue';
+      if (!works(sessionId)) return 'queue';
       let service;
       try { service = settings?.(); } catch { service = undefined; }
-      return submitModeOf({ running: works, busyEnter: busyEnterOf(service) });
+      return submitModeOf({ running: true, busyEnter: busyEnterOf(service) });
     },
   };
 }
