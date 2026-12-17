@@ -7,6 +7,7 @@ import { AgentLogo } from '../issues/AgentLogo.jsx';
 import { T } from '../strings.js';
 import { abortable } from '../lib/abortable.js';
 import { Highlighted, Markdown } from './Markdown.jsx';
+import { SessionTitle } from './SessionList.jsx';
 import { agentName, agentOf, projectOf } from './model.js';
 import { previewCache } from './preview-cache.js';
 
@@ -104,12 +105,12 @@ function Transcript({ session, terms, readSession }) {
  * The right half: what the session is, its conversation, and what can be done with it. An issue that manages it replaces "Take over"
  * with "Open issue"; a session already in DSH says "Open session" where a harness one says "Import".
  */
-export function SessionDetail({ session, terms, now, readSession, busy, failure, onOpen, onTakeOver, onOpenIssue }) {
+export function SessionDetail({ session, terms, now, readSession, busy, onOpen, onTakeOver, onOpenIssue }) {
   const pending = (action) => busy === action && <LoaderCircle className="animate-spin" />;
   return <div className="flex min-h-0 min-w-0 flex-1 flex-col">
     <div className="shrink-0 px-5 pt-5 pb-4">
       <div className="flex items-center gap-2.5">
-        <h2 className="min-w-0 truncate text-lg/6 font-semibold"><Highlighted text={session.title || session.id} terms={terms} /></h2>
+        <h2 className="min-w-0 text-lg/6 font-semibold"><SessionTitle session={session} terms={terms} /></h2>
         {session.issue && <span className="shrink-0 rounded-md border px-1.5 text-[11px]/4 text-muted-foreground tabular-nums">{session.issue.ref}</span>}
       </div>
       <div className="mt-1.5 flex min-w-0 items-center gap-2 text-[13px]/[18px] text-muted-foreground">
@@ -124,7 +125,6 @@ export function SessionDetail({ session, terms, now, readSession, busy, failure,
     <Transcript key={JSON.stringify([session.provider, session.id, session.evidence ? terms.join(' ') : ''])}
       session={session} terms={terms} readSession={readSession} />
     <div className="flex shrink-0 items-center justify-end gap-2 border-t px-5 py-3">
-      {failure && <p role="alert" className="mr-auto text-[13px]/5 text-danger-foreground">{failure}</p>}
       <Button variant="outline" className="h-9 rounded-lg px-4" disabled={Boolean(busy)} onClick={onOpen}>
         {pending('open')}{session.dshSessionId || session.issue ? T.detail.openSession : W.importLabel}
       </Button>

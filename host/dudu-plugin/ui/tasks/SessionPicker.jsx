@@ -7,7 +7,7 @@ import { useServices } from '../services.jsx';
 import { T } from '../strings.js';
 import { matchSessions, queryTerms } from '../sessions/highlight.js';
 import { agentOf } from '../sessions/model.js';
-import { Row } from '../sessions/SessionList.jsx';
+import { Row, SessionTitle } from '../sessions/SessionList.jsx';
 import { useNow } from '../sessions/use-now.js';
 import { canRunIn } from './format.js';
 
@@ -150,7 +150,7 @@ export function SessionPicker({ label, value, options, disabled = false, onPick 
       <button ref={trigger} type="button" role="combobox" aria-haspopup="listbox" aria-expanded={open} aria-label={label} disabled={disabled}
         className="dudu-task-rule-select outline-none focus-visible:ring-2 focus-visible:ring-ring">
         <span className="dudu-task-rule-label">{label}</span>
-        <span className="dudu-task-select-face">{shown && <AgentLogo agent={agentOf(shown)} />}<span className="min-w-0 truncate">{value ? (shown?.title || shown?.id || value) : ''}</span><ChevronDown className="size-3.5 shrink-0" aria-hidden="true" /></span>
+        <span className="dudu-task-select-face">{shown && <AgentLogo agent={agentOf(shown)} />}<span className="min-w-0 truncate">{value && (shown ? <SessionTitle session={shown} /> : value)}</span><ChevronDown className="size-3.5 shrink-0" aria-hidden="true" /></span>
       </button>
     </PopoverTrigger>
     <PopoverContent align="start" alignOffset={-12} side={side} sideOffset={4} avoidCollisions={false} className="dudu-task-menu dudu-session-menu">

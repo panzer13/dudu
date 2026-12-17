@@ -72,7 +72,7 @@ export async function duduCatalog(ctx) {
   return { ...(selection ? { default: { ...selection } } : {}), routableProviders: groups.map((group) => group.id), groups, failures: [] };
 }
 
-export function createDshLlm(ctx) {
+export function createDshLlm(ctx, { preferred } = {}) {
   const service = (name) => {
     let found;
     try { found = ctx[name]; } catch { found = undefined; } // reading a service the plugin did not ask for throws
@@ -81,7 +81,8 @@ export function createDshLlm(ctx) {
   };
 
   return async function llm(messages, { signal } = {}) {
-    const picked = pickModel(await duduCatalog(ctx));
+    const wanted = typeof preferred === 'function' ? preferred() : preferred;
+    const picked = pickModel(await duduCatalog(ctx), wanted);
     if (!picked) throw new Error('This DSH has no model to ask.');
     const system = [...messages.filter((message) => message.role === 'system').map((message) => textOf(message.content)), PERSONAL_IDENTITY].join('\n\n');
     const asked = messages.filter((message) => message.role !== 'system').map((message) => ({ role: 'user', content: [{ type: 'text', text: textOf(message.content) }] }));

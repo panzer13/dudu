@@ -7,7 +7,7 @@ import { useToast } from '../components/toast.jsx';
 import { useServices } from '../services.jsx';
 import { ConversationAvatar } from './ConversationAvatar.jsx';
 import { ConversationSplit } from './ConversationSplit.jsx';
-import { ConversationTitle, issueOf } from './conversation-row.jsx';
+import { ConversationTitle, conversationTitle, issueOf } from './conversation-row.jsx';
 import { AgentAvatar, PriorityIcon, ProjectChip } from './icons.jsx';
 import { AgentLogo } from './AgentLogo.jsx';
 import { IssueMenu } from './IssueMenu.jsx';
@@ -42,9 +42,9 @@ function ConversationSidebar({ request, entries, pins, home, selected, listKey, 
     <div ref={scroller} className="dudu-conversation-scroll">
     <div ref={aboveRows}>
       <div className="dudu-conversation-pins">
-        {pins.map(entry => menu(entry, <button type="button" className="dudu-conversation-pin focus-visible:ring-[3px] focus-visible:ring-ring/50" title={entry.issue ? entry.title : T.brand}
+        {pins.map(entry => menu(entry, <button type="button" className="dudu-conversation-pin focus-visible:ring-[3px] focus-visible:ring-ring/50" title={conversationTitle(issueOf(entry))}
           onClick={event => { if (event.currentTarget.contains(event.target)) open(entry); }}>
-          {badge(entry, 32)}<span className="dudu-conversation-pin-label">{entry.issue ? entry.title : T.brand}</span>
+          {badge(entry, 32)}<ConversationTitle issue={issueOf(entry)} className="dudu-conversation-pin-label justify-center" />
         </button>))}
       </div>
       {controls}
@@ -56,7 +56,7 @@ function ConversationSidebar({ request, entries, pins, home, selected, listKey, 
     </div> : !entries.length ? <div className="p-5 text-center text-muted-foreground">{T.empty}</div> : <div role="list" className="relative" style={{ height: virtual.getTotalSize() }}>
       {virtual.getVirtualItems().map(row => {
         const entry = entries[row.index], issue = issueOf(entry), progress = issue.subIssues;
-        const title = issue.parent ? `${issue.parent.title}#${issue.title}` : issue.title;
+        const title = conversationTitle(issue);
         return <div key={entry.id} role="listitem" className="absolute top-0 left-0 w-full" style={{ height: row.size, transform: `translateY(${row.start - scrollMargin}px)` }}>
           {menu(entry, <div tabIndex={0} className="dudu-conversation-row" aria-label={title} aria-current={selected === entry.id ? 'true' : undefined} title={title}
             onClick={event => { if (event.currentTarget.contains(event.target) && !event.target.closest('button')) open(entry); }}

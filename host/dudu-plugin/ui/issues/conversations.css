@@ -26,7 +26,7 @@
 .dudu-conversation-row-copy { display: flex; flex: 1; min-width: 0; flex-direction: column; gap: 4px; }
 .dudu-conversation-row-title,.dudu-conversation-row-preview { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .dudu-conversation-row-title { height: 20px; }
-.dudu-conversation-row-title-text { display: flex; flex: 1; min-width: 0; align-items: center; font-size: 14px; line-height: 20px; font-weight: 400; }
+.dudu-conversation-row-title-text { flex: 1; font-size: 14px; line-height: 20px; font-weight: 400; }
 .dudu-conversation-row-time { flex: none; font-size: 12px; line-height: 20px; white-space: nowrap; color: #96989d; }
 .dudu-conversation-row-preview { height: 18px; font-size: 12px; line-height: 18px; color: #96989d; }
 .dudu-conversation-row-preview > .dudu-conversation-summary { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

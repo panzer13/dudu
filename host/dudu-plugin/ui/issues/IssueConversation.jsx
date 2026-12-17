@@ -2,6 +2,7 @@ import { useCallback, useRef, useState } from 'react';
 import { Expand, LoaderCircle } from 'lucide-react';
 import { Button } from '../components/button.jsx';
 import { AgentLogo } from './AgentLogo.jsx';
+import { IssueHeading } from './conversation-row.jsx';
 import { CopyResume } from './IssueSessionDialog.jsx';
 import { useRetainedSession } from './use-retained-session.js';
 import { useIssueSession } from './use-issue-session.js';
@@ -31,7 +32,7 @@ export function IssueConversation({ issue, request, services }) {
     <header className="flex h-11 shrink-0 items-center gap-2 border-b pr-2 pl-4">
       <AgentLogo agent={issue.agent} className="size-4" />
       <div className="flex min-w-0 flex-1 items-center gap-2">
-        <h3 className="min-w-0 truncate text-sm font-medium" title={issue.title}>{issue.ref ? `${issue.ref} ` : ''}{issue.title}</h3>
+        <h3 className="flex min-w-0 text-sm font-medium"><IssueHeading issue={issue} /></h3>
         {reference && services.renderSessionHeader?.(reference, { sessionId: reference.sessionId })}
       </div>
       {reference && services.renderSessionUtilities?.(reference, { sessionId: reference.sessionId })}

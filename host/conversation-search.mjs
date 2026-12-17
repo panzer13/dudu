@@ -1,6 +1,13 @@
 const escape = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 export const searchTerms = (query) => String(query ?? '').toLowerCase().split(/\s+/).filter(Boolean);
 
+export const conversationTitle = ({ title, parent }) => parent ? `${parent.title}#${title}` : title;
+
+export function conversationKeywords(issue) {
+  if (!issue) return '';
+  return [issue.ref ?? `#${issue.id}`, conversationTitle(issue), issue.parent && (issue.parent.ref ?? `#${issue.parent.id}`)].filter(Boolean).join('\n');
+}
+
 /** Prefer the whole query, then the most informative word, rather than "hi" inside "redshift". */
 export function textMatch(text, query) {
   const value = String(text ?? '');

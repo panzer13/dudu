@@ -276,8 +276,15 @@ struct TaskProvider: Codable, Identifiable, Equatable, Sendable {
 }
 
 struct TaskSession: Codable, Identifiable, Equatable, Sendable {
+    struct Issue: Codable, Equatable, Sendable {
+        var id: Int
+        var title: String
+        var ref: String?
+        var parent: BoardIssueParent
+    }
     var id: String
     var title: String
+    var issue: Issue?
     var workspaceId: String?
     /// The session's own provider and model (owner, 2026-11-22: picking a session sets the task's own provider/model to
     /// match, instead of leaving a mismatch for `validate`'s `session_model_mismatch` to reject later); nil for an older

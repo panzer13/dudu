@@ -4,6 +4,17 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 
+internal fun JSONObject.issueLabel(): String {
+    val title = optString("title")
+    return optJSONObject("parent")?.nullableString("title")?.let { "$it#$title" } ?: title
+}
+
+internal fun JSONObject.matchesIssue(words: String): Boolean {
+    val parent = optJSONObject("parent")
+    return issueLabel().contains(words, true) || (nullableString("ref") ?: "#${optLong("id")}").contains(words, true)
+        || (parent != null && (parent.nullableString("ref") ?: "#${parent.optLong("id")}").contains(words, true))
+}
+
 enum class Scope(val wire: String) {
     Active("active"), Unread("unread"), All("all");
 

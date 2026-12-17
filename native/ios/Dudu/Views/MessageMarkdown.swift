@@ -78,7 +78,7 @@ private actor MessageMarkdownCache {
 
     func content(for text: String) -> MarkdownContent {
         if let content = Self.memory.content(for: text) { return content }
-        let content = MarkdownContent(text)
+        let content = ChatMarkdown.content(text)
         Self.memory.insert(content, for: text)
         return content
     }

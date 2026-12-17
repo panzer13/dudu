@@ -232,7 +232,7 @@ async function startProviders(ctx, folder, assignment) {
   // The issues store opens in startIssues, so it is asked for when a list is read, not now.
   const searchDsh = createDshSessions(ctx, { hidden: links.removed, cacheFile: join(folder, 'session-search-dsh.sqlite'), diagnostics: sessionDiagnostics });
   assignment.historyFacts = searchDsh.historyFacts;
-  const catalog = createSessionCatalog({ native, dsh: searchDsh, issues: { findBySession: (key) => assignment.issues?.findBySession(key) } });
+  const catalog = createSessionCatalog({ native, dsh: searchDsh, issues: { sessionIssues: () => assignment.issues?.sessionIssues() } });
   assignment.sessionCatalog = catalog;
   assignment.searchSessions = async (query) => {
     const rows = await searchDsh.catalog({ query, contentIndexOnly: true });
@@ -571,7 +571,10 @@ async function startAssignment(ctx, folder, assignment) {
       const body = await request.json().catch(() => null);
       if (!body || typeof body !== 'object' || Array.isArray(body)) return Response.json({ outcome: 'error', code: 'invalid_session' }, { status: 400 });
       try { return Response.json(await takeover.takeOver(body), { headers: { 'cache-control': 'no-store' } }); }
-      catch { return Response.json({ outcome: 'error', code: 'takeover_failed' }, { headers: { 'cache-control': 'no-store' } }); }
+      catch (error) {
+        console.warn('[dudu] Session takeover failed:', error instanceof Error ? error.message : String(error));
+        return Response.json({ outcome: 'error', code: 'takeover_failed' }, { headers: { 'cache-control': 'no-store' } });
+      }
     },
   });
   // Puts the harness session of an issue into DSH and makes the issue name that DSH session: -> { issue, target } (target is what the page
@@ -847,7 +850,7 @@ const PRUNE_EVERY_MS = 24 * 60 * 60_000;
 async function startDispatch(ctx, folder, assignment) {
   if (!assignment.issues) throw new Error('there are no issues');
   const dsh = createDshSessions(ctx, { historyFacts: assignment.historyFacts });
-  const llm = createDshLlm(ctx);
+  const llm = createDshLlm(ctx, { preferred: () => assignment.assistant?.settings?.value('conversation')?.model });
   const notifications = createCollectorNotifications();
   assignment.collectorNotifications = notifications;
   assignment.llm = llm;
@@ -1009,6 +1012,7 @@ async function startTasks(ctx, folder, assignment) {
   if (!assignment.assistant) throw new Error('The assistant services are unavailable.');
   const dsh = createDshSessions(ctx, { historyFacts: assignment.historyFacts });
   const host = createTaskHost({ dsh, registry: ctx.workspaceRegistry, controller: ctx.sessionController, agents: ctx.agents,
+    sessionIssues: () => assignment.issues?.sessionIssues(),
     access: () => assignment.assistant.settings.value('conversation').permission,
     // The model the session itself recorded (what its owner or a task selected), as the sessions list reads it; a resumed agent's options are only DSH's default.
     modelOf: (agent) => {

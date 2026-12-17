@@ -31,6 +31,7 @@ struct ContextChip: View {
 /// The existing context pill, shared by composer buttons and issue property selectors.
 struct ContextChipLabel<Icon: View>: View {
     let title: String
+    var parent: BoardIssueParent? = nil
     var showsChevron = false
     var maxTextWidth: CGFloat? = nil
     var iconOnly = false
@@ -41,7 +42,7 @@ struct ContextChipLabel<Icon: View>: View {
         HStack(spacing: 6) {
             icon()
             if !iconOnly {
-                Text(title)
+                BoardConversationTitle(title: title, parent: parent)
                     .font(.system(size: 14, weight: .medium))
                     .lineLimit(1)
                     .truncationMode(.tail)

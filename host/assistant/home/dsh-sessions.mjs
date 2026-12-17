@@ -238,7 +238,7 @@ export function createDshSessions(ctx, { hidden = () => false, nativeDefaults, c
       if (session?.id && event?.type === 'session/title') receive(session.id, { title: event.data.title, seq: event.seq, at: event.time });
     }),
 
-    async catalog({ query = '', refresh = false, contentIndexOnly = false, signal = AbortSignal.timeout(12_000) } = {}) {
+    async catalog({ query = '', refresh = false, contentIndexOnly = false, issueKeywords, signal = AbortSignal.timeout(12_000) } = {}) {
       const controller = service('sessionController');
       contentSearch.watch();
       await contentSearch.ready;
@@ -286,7 +286,11 @@ export function createDshSessions(ctx, { hidden = () => false, nativeDefaults, c
       }
       if (terms.length) hits = new Map([...hits, ...await contentSearch.find(terms)]);
       return rows.map((item) => hits.has(item.id) ? { ...item, evidence: typeof hits.get(item.id) === 'string' ? { text: hits.get(item.id) } : hits.get(item.id) } : item)
-        .filter((item) => !terms.length || hits.has(item.id) || terms.every((term) => `${item.title} ${item.cwd} ${item.id}`.toLowerCase().includes(term)));
+        .filter((item) => {
+          if (!terms.length || hits.has(item.id)) return true;
+          const text = `${item.title} ${item.cwd} ${item.id} ${issueKeywords?.(item.key) ?? ''}`.toLowerCase();
+          return terms.every((term) => text.includes(term));
+        });
     },
 
     async read(key, { before, query, fresh = false, signal = AbortSignal.timeout(10_000) } = {}) {

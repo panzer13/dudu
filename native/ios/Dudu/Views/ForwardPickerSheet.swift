@@ -26,7 +26,10 @@ struct ForwardPickerSheet: View {
     private var shown: [BoardIssue] {
         let words = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let issues else { return [] }
-        return words.isEmpty ? issues : issues.filter { $0.title.localizedCaseInsensitiveContains(words) || $0.reference.localizedCaseInsensitiveContains(words) }
+        return words.isEmpty ? issues : issues.filter {
+            $0.title.localizedCaseInsensitiveContains(words) || $0.reference.localizedCaseInsensitiveContains(words)
+                || $0.parent?.matches(words, child: $0.title) == true
+        }
     }
 
     var body: some View {
@@ -137,7 +140,7 @@ struct ForwardPickerSheet: View {
         } label: {
             HStack(spacing: 12) {
                 ConversationTile(title: issue.title, size: 48)
-                Text(verbatim: "\(issue.reference) \(issue.title)")
+                destination(issue, terms: SearchText.terms(query))
                     .font(.system(size: 16))
                     .foregroundStyle(DuduStyle.ink)
                     .lineLimit(1)
@@ -150,6 +153,13 @@ struct ForwardPickerSheet: View {
         }
         .buttonStyle(DuduRowButtonStyle())
         .accessibilityIdentifier("picker.issue.\(issue.id)")
+    }
+
+    private func destination(_ issue: BoardIssue, terms: [String] = []) -> some View {
+        HStack(spacing: 4) {
+            SearchText.marked(issue.reference, terms: terms).fixedSize()
+            BoardConversationTitle(title: issue.title, parent: issue.parent, terms: terms)
+        }
     }
 
     // MARK: The card that asks once more
@@ -196,7 +206,7 @@ struct ForwardPickerSheet: View {
                 .foregroundStyle(DuduStyle.muted)
             HStack(spacing: 12) {
                 ConversationTile(title: issue.title, size: 40)
-                Text(verbatim: "\(issue.reference) \(issue.title)")
+                destination(issue)
                     .font(.system(size: 16, weight: .medium))
                     .foregroundStyle(DuduStyle.ink)
                     .lineLimit(1)

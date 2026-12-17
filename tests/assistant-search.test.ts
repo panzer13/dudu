@@ -7,6 +7,9 @@ import { normalizeRecords } from '../host/assistant/inbox/records.mjs';
 import { createIssues } from '../host/assistant/issues/index.mjs';
 import { cleanLine, createSearch, createSearchApi } from '../host/assistant/home/search.mjs';
 import { createNativeBoard } from '../host/native-board.mjs';
+import { createDshSessions } from '../host/assistant/home/dsh-sessions.mjs';
+import { createSessionCatalog } from '../host/assistant/home/session-catalog.mjs';
+import { matchSessions } from '../host/dudu-plugin/ui/sessions/highlight.js';
 
 const NOW = new Date(2026, 10, 27, 12).getTime();
 const fail = (code: string) => { throw Object.assign(new Error(code), { code }); };
@@ -27,6 +30,37 @@ function search(over: any = {}) {
   return { asked, search: createSearch(sources) };
 }
 const titles = (group: any) => group.items.map((item: any) => item.title);
+
+test('a parent distinguishes same-title children in conversation searches and recipient pickers without changing the destination', async (t) => {
+  const issues = createIssues({ file: ':memory:' });
+  t.after(() => issues.close());
+  const project = { name: 'house', path: '/house' };
+  const children = ['楼盘', '地图'].map((title, index) => {
+    const parent = issues.add({ title, project }).issue;
+    return issues.add({ title: '研发', project, parent: parent.id, agent: 'codex', session: `dsh:session${index}` }).issue;
+  });
+  const { search: find } = search({ conversations: () => ({ conversations: children.map(issue => entry(issue.id, issue.title, { issue })) }) });
+  const dsh = createDshSessions({ sessionController: {
+    list: async () => ({ items: children.map(issue => ({ sessionId: issue.session.slice(4), title: issue.title })) }),
+    search: async () => ({ items: [] }),
+  } });
+  t.after(() => dsh.close());
+  const catalog = createSessionCatalog({ dsh, issues });
+  const all = await catalog.list({ inDsh: true });
+  for (const query of ['地图', '地图#研发', children[1].parent.ref.toLowerCase()]) {
+    const found = await find.query({ q: query, scope: 'sessions' });
+    assert.deepEqual(found.sessions.items.map(row => row.issue.id), [children[1].id]);
+    const recipients = issues.recipients({ q: query }).items;
+    assert.deepEqual(recipients.map(item => [item.title, item.parent.title, item.session]), [['研发', '地图', 'dsh:session1']]);
+    assert.deepEqual(issues.list({ filter: { q: query } }).items.filter(item => item.parent).map(item => item.id), [children[1].id]);
+    const listed = await catalog.list({ query, inDsh: true });
+    assert.deepEqual(listed.sessions.map(row => row.key), ['dsh:session1']);
+    assert.deepEqual(matchSessions(all.sessions, query), listed.sessions);
+  }
+  assert.equal(issues.recipients({ q: '研发' }).items.length, 2);
+  issues.update(children[1].id, { parent: null });
+  assert.equal((await catalog.list({ query: '地图', inDsh: true })).sessions.length, 0);
+});
 
 test('a conversation is found by its title, its issue number or its project, and by its text, with a line of that text', async () => {
   const { search: find } = search({

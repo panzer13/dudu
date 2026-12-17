@@ -605,7 +605,7 @@ fun ConversationPage(state: UiState, model: DuduViewModel) {
                         steer = { updateQueue(it, "steer") })
                 }
                 completionQuery?.takeIf { !isVoiceMode && !state.readOnly }?.let { query ->
-                    Box(Modifier.padding(bottom = 8.dp)) { AssistantSuggestions(completions, completionStatus, query.kind, 0, ::choose) }
+                    Box(Modifier.padding(bottom = 8.dp)) { AssistantSuggestions(completions, completionStatus, query.kind, query.text, 0, ::choose) }
                 }
                 // This app may use the microphone but the phone's speech service may not: say whose permission is missing, and a tap opens that service's own page (owner,
                 // 2026-11-21: "我已经给了权限，还是提示没有权限"). The other voice problems are toasts.

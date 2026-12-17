@@ -441,9 +441,8 @@ private fun PinnedCell(row: Conversation, busy: Boolean, open: () -> Unit, menu:
             if (busy) Box(Modifier.matchParentSize().background(Color.White.copy(alpha = .9f), pinnedSpinnerShape(row)),
                 contentAlignment = Alignment.Center) { RowSpinner(18) }
         }
-        Text(if (row.id == "assistant") stringResource(R.string.dudu) else row.title,
-            fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        BoardConversationTitle(if (row.id == "assistant") stringResource(R.string.dudu) else row.title, row.issue?.parent,
+            11.5.sp, 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 

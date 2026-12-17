@@ -2,6 +2,9 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Command, CommandEmpty, CommandInput, CommandItem, CommandList, CommandSeparator } from '../components/command.jsx';
 import { AgentLogo } from '../issues/AgentLogo.jsx';
 import { ConversationAvatar } from '../issues/ConversationAvatar.jsx';
+import { ConversationTitle, Marked } from '../issues/conversation-row.jsx';
+import { conversationKeywords } from '../../../conversation-search.mjs';
+import { searchWords } from '../search/search-model.js';
 import { T } from '../strings.js';
 
 /** The reference an issue is called by: its project's (DUD-12), else its number. */
@@ -19,6 +22,8 @@ export const hasSession = (issue) => Boolean(issue.agent && issue.session);
  */
 export function ConversationPicker({ request, onSelect }) {
   const [issues, setIssues] = useState([]);
+  const [query, setQuery] = useState('');
+  const words = searchWords(query);
   const [status, setStatus] = useState('loading');
   const [refWidth, setRefWidth] = useState(0);
   const probe = useRef(null);
@@ -50,14 +55,14 @@ export function ConversationPicker({ request, onSelect }) {
     <div ref={probe} aria-hidden="true" className="invisible absolute h-0 overflow-hidden text-sm whitespace-nowrap">
       {kinds.map((kind) => <span key={kind} className="inline-block tabular-nums">{kind}</span>)}
     </div>
-    <CommandInput placeholder={T.widgets.sessions.search} aria-label={T.widgets.sessions.search} />
+    <CommandInput onValueChange={setQuery} placeholder={T.widgets.sessions.search} aria-label={T.widgets.sessions.search} />
     <CommandSeparator />
     <CommandList>
       <CommandEmpty>{status === 'error' ? T.loadFailed : status === 'loading' ? '' : T.empty}</CommandEmpty>
-      {shown.map((issue) => <CommandItem key={issue.id} value={`${issueRef(issue)} ${issue.title}`} className="h-10 gap-2.5" onSelect={() => onSelect(issue)}>
+      {shown.map((issue) => <CommandItem key={issue.id} value={conversationKeywords(issue).replaceAll('\n', ' ')} className="h-10 gap-2.5" onSelect={() => onSelect(issue)}>
         <ConversationAvatar title={issue.title} size={28} />
-        <span data-issue-ref="" className="min-w-(--issue-ref-w) shrink-0 whitespace-nowrap text-muted-foreground tabular-nums">{issueRef(issue)}</span>
-        <span className="min-w-0 flex-1 truncate">{issue.title}</span>
+        <span data-issue-ref="" className="min-w-(--issue-ref-w) shrink-0 whitespace-nowrap text-muted-foreground tabular-nums"><Marked text={issueRef(issue)} words={words} /></span>
+        <ConversationTitle issue={issue} words={words} className="flex-1" />
         <AgentLogo agent={issue.agent} className="size-3.5" />
       </CommandItem>)}
     </CommandList>

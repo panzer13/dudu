@@ -343,6 +343,7 @@ final class ChatReadingPosition {
     private var applying = false
     private var layoutCheck: DispatchWorkItem?
     private var lastLayoutLogAt: CFTimeInterval = 0
+    private var lastRowRemeasureAt: CFTimeInterval = 0
     private var prependSignpost = ChatScrollSignpostInterval("OlderPagePrepend")
 
     private struct WeakMarker {
@@ -632,6 +633,10 @@ final class ChatReadingPosition {
                     return
                 }
                 let now = CACurrentMediaTime()
+                if found.how == "content", now - self.lastRowRemeasureAt > 1 {
+                    self.lastRowRemeasureAt = now
+                    self.remeasureRow(found, in: collection)
+                }
                 guard now - self.lastLayoutLogAt > 5 else { return }
                 self.lastLayoutLogAt = now
                 self.recordLayout("chat.layout.overlap", found, in: collection, after: nil)
@@ -648,6 +653,19 @@ final class ChatReadingPosition {
         }
         self.layoutCheck = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
+    }
+
+    /// A settled overflowing row means SwiftUI's List kept its old self-sizing height. Invalidate only that item's layout so UIKit asks its hosted content for a fresh size.
+    private func remeasureRow(_ found: LayoutOverlap, in collection: UICollectionView) {
+        guard let index = found.index,
+              index < collection.numberOfItems(inSection: 0),
+              !collection.isTracking, !collection.isDragging, !collection.isDecelerating else { return }
+        let path = IndexPath(item: index, section: 0)
+        let context = UICollectionViewLayoutInvalidationContext()
+        context.invalidateItems(at: [path])
+        collection.collectionViewLayout.invalidateLayout(with: context)
+        collection.layoutIfNeeded()
+        self.sentinel?.setNeedsLayout()
     }
 
     /// One `chat.layout.overlap` (or the look at it afterwards): numbers, and the kind of the row (`turn`, `user`, ...). `found` nil is a state that has mended itself.

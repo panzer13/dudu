@@ -417,7 +417,11 @@ private struct TaskSessionPicker: View {
     private var shown: [TaskSession] {
         let words = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let sorted = sessions.sorted { ($0.updatedAt ?? 0) > ($1.updatedAt ?? 0) }
-        return words.isEmpty ? sorted : sorted.filter { $0.title.localizedCaseInsensitiveContains(words) }
+        return words.isEmpty ? sorted : sorted.filter { session in
+            if session.title.localizedCaseInsensitiveContains(words) { return true }
+            guard let issue = session.issue else { return false }
+            return (issue.ref ?? "#\(issue.id)").localizedCaseInsensitiveContains(words) || issue.parent.matches(words, child: issue.title)
+        }
     }
 
     private func project(of session: TaskSession) -> TaskProject? {
@@ -458,7 +462,8 @@ private struct TaskSessionPicker: View {
             HStack(spacing: 12) {
                 ConversationTile(title: session.title, size: 48)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(session.title).font(.system(size: 16)).foregroundStyle(DuduStyle.ink).lineLimit(1)
+                    BoardConversationTitle(title: session.issue?.title ?? session.title, parent: session.issue?.parent, terms: SearchText.terms(query))
+                        .font(.system(size: 16)).foregroundStyle(DuduStyle.ink).lineLimit(1)
                     if let subtitle = subtitle(for: session) {
                         Text(subtitle).font(.system(size: 13)).foregroundStyle(DuduStyle.muted).lineLimit(1)
                     }
@@ -641,7 +646,8 @@ struct TaskEditorSheet: View {
                 DuduIcon(.message, size: 16, scalesStroke: true)
             }
             if draft.target.mode == "existing" {
-                chip(sessionTitle ?? L10n.text("关联会话"), identifier: "session", picker: .session) {
+                let issue = sessions?.first { $0.id == draft.target.sessionId }?.issue
+                chip(issue?.title ?? sessionTitle ?? L10n.text("关联会话"), parent: issue?.parent, identifier: "session", picker: .session) {
                     DuduIcon(.queue, size: 16, scalesStroke: true)
                 }
             }
@@ -662,15 +668,15 @@ struct TaskEditorSheet: View {
     }
 
     /// A pill that opens the list of what it can be. All but 执行位置 choose among what the computer offers, so they wait for it (the new-issue sheet's pills do the same).
-    private func chip<Icon: View>(_ title: String, identifier: String, picker: TaskPicker, @ViewBuilder icon: @escaping () -> Icon) -> some View {
+    private func chip<Icon: View>(_ title: String, parent: BoardIssueParent? = nil, identifier: String, picker: TaskPicker, @ViewBuilder icon: @escaping () -> Icon) -> some View {
         Button { choose(picker) } label: {
-            ContextChipLabel(title: title, maxTextWidth: 220, icon: icon)
+            ContextChipLabel(title: title, parent: parent, maxTextWidth: 220, icon: icon)
                 .frame(minHeight: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(DuduQuietPressStyle())
         .disabled(picker != .target && options == nil)
-        .accessibilityLabel(title)
+        .accessibilityLabel(parent?.label(for: title) ?? title)
         .accessibilityIdentifier("taskeditor.\(identifier)")
     }
 

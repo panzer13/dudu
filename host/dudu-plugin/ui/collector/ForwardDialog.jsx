@@ -5,6 +5,7 @@ import { Dialog, DialogClose, DialogContent, DialogTitle } from '../components/d
 import { Textarea } from '../components/textarea.jsx';
 import { AgentLogo } from '../issues/AgentLogo.jsx';
 import { ConversationAvatar } from '../issues/ConversationAvatar.jsx';
+import { ConversationTitle } from '../issues/conversation-row.jsx';
 import { T } from '../strings.js';
 import { issueRef } from './ConversationPicker.jsx';
 
@@ -44,7 +45,7 @@ export function ForwardDialog({ records, issue, onForward, onSent, onClose, retu
           <div className="mt-2 flex items-center gap-2.5 text-sm">
             <ConversationAvatar title={issue.title} size={28} />
             <span className="shrink-0 text-muted-foreground tabular-nums">{issueRef(issue)}</span>
-            <span className="min-w-0 flex-1 truncate font-medium">{issue.title}</span>
+            <ConversationTitle issue={issue} className="flex-1 font-medium" />
             <AgentLogo agent={issue.agent} className="size-3.5 shrink-0" />
           </div>
           <div className="mt-3.5 rounded-lg bg-muted px-3 py-2">

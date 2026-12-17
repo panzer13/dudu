@@ -50,7 +50,7 @@ internal sealed interface Completion {
  * its title and its project; every ID takes the room of the widest one in the list and every row the room of a logo when any has one, so that the titles stand in one column (owner, 2026-11-22).
  */
 @Composable
-internal fun AssistantSuggestions(candidates: List<Completion>, status: CompletionStatus, kind: GroupChat.Kind, selected: Int, onSelect: (Completion) -> Unit) {
+internal fun AssistantSuggestions(candidates: List<Completion>, status: CompletionStatus, kind: GroupChat.Kind, query: String, selected: Int, onSelect: (Completion) -> Unit) {
     val measurer = rememberTextMeasurer()
     val density = LocalDensity.current
     val addressWidth = remember(candidates) {
@@ -80,8 +80,8 @@ internal fun AssistantSuggestions(candidates: List<Completion>, status: Completi
                             if (agent != null) AgentLogo(agent, 20) else if (logo) Spacer(Modifier.size(20.dp))
                             Text(item.address, Modifier.widthIn(min = with(density) { addressWidth.toDp() }), fontSize = 12.sp, color = muted,
                                 maxLines = 1, softWrap = false)
-                            Text(item.recipient.optString("title"), Modifier.weight(1f), fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            BoardConversationTitle(item.recipient.optString("title"), item.recipient.optJSONObject("parent")?.nullableString("title"),
+                                14.sp, 20.sp, Modifier.weight(1f), query, color = MaterialTheme.colorScheme.onSurface)
                             item.recipient.optJSONObject("project")?.nullableString("name")?.let { name ->
                                 Row(Modifier.widthIn(max = 96.dp), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                                     Glyph(DuduGlyphs.workspace, size = 14, tint = muted)
