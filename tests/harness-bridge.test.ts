@@ -152,6 +152,29 @@ test('a cold tool-ended session starts the new turn on its native ID without res
   assert.equal(missing.driver.started.length, 0, 'a missing mid-turn process cannot be restarted by repeating work');
 });
 
+test('a cache-affinity digest sessionId keys every store by the real session id carried as dshSessionId', async () => {
+  const driver = fakeDriver();
+  const seen: string[] = [];
+  const bridge = new HarnessBridge({
+    driver,
+    agentOf: (id: string) => { seen.push(id); return { session: { header: { cwd: '/work/project' }, seq: 1 } }; },
+    permissionOf: () => 'workspace-write',
+  });
+  const adapter = createHarnessAdapter(bridge);
+  // ds-bot rewrites sessionId to the h:session: cache-affinity digest and carries the real id
+  // alongside as dshSessionId; every store and run key inside the bridge must be the real one.
+  const pending = collect(adapter.stream({
+    sessionId: 'h:session:' + 'ab'.repeat(27), dshSessionId: 'real-session', messages: [user('u1', 'go')],
+  }));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(seen.length > 0, 'the agent is resolved');
+  assert.ok(seen.every((id) => id === 'real-session'), `store keys use the real session id, got ${JSON.stringify(seen)}`);
+  assert.equal(driver.started[0].cwd, '/work/project');
+  driver.handles[0].push({ type: 'text-delta', text: 'Done.' });
+  driver.handles[0].push({ type: 'turn-end', ok: true });
+  await pending;
+});
+
 test('a turn is replayed step by step: the tool call waits for the harness result and the session id is recorded', async () => {
   const { driver, bridge, adapter } = setup();
   const first = adapter.stream({ sessionId: 's1', messages: [context('c'), user('u1', 'list files')] });

@@ -675,6 +675,12 @@ export function createHarnessAdapter(bridge) {
     },
 
     async *stream(options) {
+      // A cache-affinity rewriter (ds-bot) replaces sessionId with a digest key that is not a
+      // stored session; when it carries the real id as dshSessionId, every store and run key here
+      // must be the real one (historyOf, agentOf, the run map, the input journal, the link bookkeeping).
+      if (typeof options.dshSessionId === 'string' && options.dshSessionId !== options.sessionId) {
+        options = { ...options, sessionId: options.dshSessionId };
+      }
       const { signal } = options;
       try {
         if (options.purpose) {
