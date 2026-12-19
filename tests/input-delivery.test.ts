@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import fs, { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -169,6 +170,36 @@ test('private receipts survive journal recreation, serialize writes and isolate 
     assert.ok(Array.isArray(JSON.parse(await readFile(join(folder, 'receipts', file), 'utf8'))));
   }
   assert.equal((await stat(join(folder, 'receipts'))).mode & 0o777, 0o700);
+});
+
+test('Pi receipts survive unsupported directory sync on Windows', async context => {
+  const folder = await mkdtemp(join(tmpdir(), 'dudu-input-journal-'));
+  context.after(() => rm(folder, { recursive: true, force: true }));
+  const platform = process.platform;
+  const openFile = fs.open;
+  let fileSyncs = 0;
+  context.after(() => {
+    Object.defineProperty(process, 'platform', { value: platform });
+    context.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  Object.defineProperty(process, 'platform', { value: 'win32' });
+  context.mock.method(fs, 'open', async (...args: Parameters<typeof openFile>) => {
+    const file = await openFile(...args);
+    const sync = file.sync.bind(file);
+    context.mock.method(file, 'sync', async () => {
+      if (args[0] === folder) throw Object.assign(new Error('EPERM: operation not permitted, fsync'), { code: 'EPERM' });
+      await sync();
+      fileSyncs++;
+    });
+    return file;
+  });
+  syncBuiltinESMExports();
+
+  const entry = { version: 1, provider: 'pi', attemptId: 'a1', messageIds: ['u1'], state: 'preparing', turn: 1, afterSeq: 2 };
+  await createInputJournal(folder).record('pi', 's1', entry);
+  assert.deepEqual(await createInputJournal(folder).read('pi', 's1'), [entry]);
+  assert.equal(fileSyncs, 1);
 });
 
 test('failed journal reads and writes do not cache phantom admission or prevent a later durable retry', async context => {

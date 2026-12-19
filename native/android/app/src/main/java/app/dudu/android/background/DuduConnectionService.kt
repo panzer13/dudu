@@ -125,17 +125,27 @@ class DuduConnectionService : Service() {
                     return
                 }
                 holding = true
-                keptRaw = null
+                keptRaw = vault.read(BoardChanges.cacheName(computer))
+                client.restoreBoard(keptRaw?.let { runCatching { JSONObject(it) }.getOrNull() })
                 DuduLog.record("notifications.listen.ready")
                 wait = 1_000L
                 var cursor = 0L
+                if (client.supportsBoardSync && !client.hasBoardCursor()) keepBoard(client, vault, computer, null)
                 while (currentCoroutineContext().isActive && !appVisible) {
                     val batch = client.events(cursor)
                     cursor = batch.getLong("cursor")
                     val events = batch.getJSONArray("events").objects()
                     events.filter { it.optString("topic") == "notification" }.forEach { show(it.getJSONObject("params"), computer) }
                     // What the board shows changed: it is read and kept where the app finds it, so that opening the app shows it at once.
-                    if (events.any { BoardChanges.says(it.optString("topic")) }) keepBoard(client, vault, computer)
+                    val boardChange = events.lastOrNull {
+                        val topic = it.optString("topic")
+                        topic != "sessions.changed" && BoardChanges.says(topic)
+                    }
+                    val syncUpdate = batch.optJSONObject("board")
+                    if (syncUpdate != null || boardChange != null && (!client.supportsBoardSync || !client.hasBoardCursor())) {
+                        val update = syncUpdate ?: boardChange?.optJSONObject("params")?.optJSONObject("updates")?.optJSONObject("board")
+                        keepBoard(client, vault, computer, update)
+                    }
                 }
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
@@ -160,13 +170,13 @@ class DuduConnectionService : Service() {
      * `MIN_BOARD_GAP_MS`: what changes meanwhile is read with the next. Only a board that parses is written, and nothing is written once the app is in front (it is the one reading then). A read
      * that fails changes nothing: the poll finds out whether the connection is gone.
      */
-    private suspend fun keepBoard(client: DuduApi, vault: Vault, computer: String) {
+    private suspend fun keepBoard(client: DuduApi, vault: Vault, computer: String, update: JSONObject?) {
         val gap = boardKept + MIN_BOARD_GAP_MS - SystemClock.elapsedRealtime()
         if (gap > 0) delay(gap)
         if (appVisible) return
         val began = SystemClock.elapsedRealtime()
         try {
-            val (home, raw) = client.home()
+            val (home, raw) = client.home(update)
             if (appVisible) return
             val changed = raw != keptRaw
             if (changed) {

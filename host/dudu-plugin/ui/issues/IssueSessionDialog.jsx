@@ -36,7 +36,7 @@ export function CopyResume({ command }) {
 }
 
 /** The host owns the conversation, composer and draft; this window only supplies its size and session binding. */
-export function IssueSessionDialog({ issue, resolveSession, actions, renderConversation, renderSessionHeader, onClose }) {
+export function IssueSessionDialog({ issue, resolveSession, actions, renderConversation, renderSessionHeader, renderSessionUtilities, onClose }) {
   const { request } = useServices();
   const session = useIssueSession(request, issue);
   const [failed, setFailed] = useState(false);
@@ -84,6 +84,7 @@ export function IssueSessionDialog({ issue, resolveSession, actions, renderConve
           <DialogTitle className="min-w-0 truncate text-sm font-medium">{issue.ref ? `${issue.ref} ` : ''}{issue.title}</DialogTitle>
           {reference && renderSessionHeader?.(reference, { onNavigate: onClose, sessionId: reference.sessionId })}
         </div>
+        {reference && renderSessionUtilities?.(reference, { onNavigate: onClose, sessionId: reference.sessionId })}
         {find.button}
         {session?.command && <CopyResume key={session.command} command={session.command} />}
         <Button variant="ghost" size="icon-sm" className="text-muted-foreground" aria-label={T.detail.openSession} title={T.detail.openSession}

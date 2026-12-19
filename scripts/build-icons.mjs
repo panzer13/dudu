@@ -1,4 +1,5 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 
 const names = {
@@ -16,7 +17,10 @@ const names = {
 const icons = {};
 await mkdir(new URL('../src/generated/', import.meta.url), { recursive: true });
 for (const [name, filename] of Object.entries(names)) {
-  const source = await readFile(new URL(`../node_modules/lucide-react-native/dist/esm/icons/${filename}.mjs`, import.meta.url), 'utf8');
+  // Resolve through the package exports instead of a literal node_modules path:
+  // a git-installed harness-mobile has no node_modules/lucide-react-native of its
+  // own under pnpm's isolated layout, but normal resolution still finds it.
+  const source = await readFile(fileURLToPath(import.meta.resolve(`lucide-react-native/icons/${filename}`)), 'utf8');
   const literal = source.match(/const __iconData = (\{[\s\S]*?\n\});/)?.[1];
   if (!literal) throw new Error(`Missing Lucide icon data: ${filename}`);
   // Read the library's data without importing its React Native renderer into Node.

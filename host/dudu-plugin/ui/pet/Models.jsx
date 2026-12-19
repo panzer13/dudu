@@ -3,6 +3,7 @@ import { Check, ChevronDown, ChevronRight, ChevronUp, LoaderCircle } from 'lucid
 import { Button } from '../components/button.jsx';
 import { Popover, PopoverContent, PopoverTrigger } from '../components/popover.jsx';
 import { HARNESS_AGENTS } from '../issues/model.js';
+import { ModelBadge } from '../issues/ModelChoiceList.jsx';
 import { cn } from '../lib/cn.js';
 import { T } from '../strings.js';
 import { ownPetInteraction } from './overlays.js';
@@ -22,10 +23,10 @@ function Row({ label, value, active, onOpen }) {
   </button>;
 }
 
-function Choice({ checked, disabled, onSelect, children }) {
+function Choice({ checked, disabled, onSelect, badge, children }) {
   return <button type="button" role="menuitemradio" aria-checked={checked} disabled={disabled} onClick={onSelect}
     className={cn('flex h-[34px] w-full items-center gap-2 rounded-lg px-2.5 text-left text-sm outline-none hover:bg-accent/60 focus-visible:bg-accent disabled:pointer-events-none disabled:opacity-50', checked && 'bg-accent')}>
-    <span className="min-w-0 flex-1 truncate">{children}</span>{checked && <Check className="size-4 shrink-0" aria-hidden="true" />}
+    <span className="min-w-0 truncate">{children}</span>{badge && <ModelBadge badge={badge} />}<span className="flex-1" />{checked && <Check className="size-4 shrink-0" aria-hidden="true" />}
   </button>;
 }
 
@@ -102,10 +103,10 @@ function Models({ directory, model, actions, onError }) {
       <Row label={P.model} value={name} active={list === 'model'} onOpen={() => setList('model')} />
       {efforts.length > 0 && <Row label={P.effort} value={effortLabel} active={list === 'effort'} onOpen={() => setList('effort')} />}
       {list && <div className="absolute right-full bottom-0 pr-1">
-        <div role="menu" aria-label={list === 'model' ? P.model : P.effort} className="max-h-[260px] w-[212px] overflow-y-auto rounded-xl border bg-popover p-1 text-popover-foreground shadow-lg">
+        <div role="menu" aria-label={list === 'model' ? P.model : P.effort} className="max-h-[260px] w-[260px] overflow-y-auto rounded-xl border bg-popover p-1 text-popover-foreground shadow-lg">
           {list === 'model' && groups.map((group) => <div key={group.id} role="group" aria-label={group.name}>
             {groups.length > 1 && <div className="px-2.5 pt-2 pb-1 text-xs text-muted-foreground">{group.name}</div>}
-            {group.models.map((item) => <Choice key={item.id} checked={group.id === current?.provider && item.id === current?.model} disabled={busy}
+            {group.models.map((item) => <Choice key={item.id} badge={item.badge} checked={group.id === current?.provider && item.id === current?.model} disabled={busy}
               onSelect={() => void pick(group.id === current?.provider && item.id === current?.model
                 ? current
                 : { provider: group.id, model: item.id, ...(item.reasoning?.defaultEffort ? { reasoningEffort: item.reasoning.defaultEffort } : {}) })}>{item.name}</Choice>)}

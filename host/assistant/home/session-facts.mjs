@@ -1,4 +1,5 @@
 import { withAbort } from '../../providers/async.mjs';
+import { scanSessionHistory } from '../../dsh-session-history.mjs';
 import { sessionStorageWitness } from '../../session-storage-witness.mjs';
 
 const textOf = (content) => typeof content === 'string' ? content
@@ -13,48 +14,62 @@ const validFacts = (value) => record(value) && record(value.lastTurn) && record(
     || record(value.latest[side]) && typeof value.latest[side].text === 'string' && Number.isFinite(value.latest[side].at));
 
 /** Small, exact facts used by title reconciliation, lifecycle restore and conversation previews. */
-export function sessionFacts(events) {
+export function createSessionFactsFold() {
   let title = null;
   let start;
-  let startIndex = -1;
+  let startPosition = -1;
   let end;
-  let endIndex = -1;
+  let endPosition = -1;
   let ending;
   const latest = {};
-  for (let index = events.length - 1; index >= 0; index--) {
-    const event = events[index];
-    if (!title && event.type === 'session/title') title = { title: event.data.title, seq: event.seq, at: event.time };
-    if (!end && event.type === 'turn/end') { end = event; endIndex = index; }
-    if (!start && event.type === 'assistant/message' && ending === undefined) {
-      const said = textOf(event.data?.message?.content);
-      if (said.trim()) ending = said;
+  const result = () => {
+    let lastTurn = { last: null, at: null };
+    if (start || end) {
+      const ended = endPosition > startPosition ? end : null;
+      const kind = ended?.data?.reason?.kind;
+      lastTurn = {
+        last: !ended ? 'aborted' : kind === 'completed' || kind === 'max-tokens' ? 'answer' : kind === 'error' ? 'error' : 'aborted',
+        at: (ended ?? start).time ?? null,
+        ...(kind === 'error' ? { error: ended.data.reason.error?.message } : {}),
+        ...(ending ? { ending } : {}),
+      };
     }
-    if (!start && event.type === 'turn/start') {
-      start = event;
-      startIndex = index;
-      // An answer from a previous turn must not become the latest turn's ending.
-      ending ??= '';
-    }
-    const message = event.data?.message ?? event.data;
-    const side = event.type === 'user/message' && message?.source?.kind === 'user' ? 'me' : event.type === 'assistant/message' ? 'agent' : null;
-    if (side && !latest[side]) {
-      const text = textOf(message?.content ?? event.data?.content);
-      if (text.trim()) latest[side] = { text, at: Number.isFinite(event.time) ? event.time : 0 };
-    }
-    if (title && start && end && latest.me && latest.agent) break;
-  }
-  let lastTurn = { last: null, at: null };
-  if (start || end) {
-    const ended = endIndex > startIndex ? end : null;
-    const kind = ended?.data?.reason?.kind;
-    lastTurn = {
-      last: !ended ? 'aborted' : kind === 'completed' || kind === 'max-tokens' ? 'answer' : kind === 'error' ? 'error' : 'aborted',
-      at: (ended ?? start).time ?? null,
-      ...(kind === 'error' ? { error: ended.data.reason.error?.message } : {}),
-      ...(ending ? { ending } : {}),
-    };
-  }
-  return { title, lastTurn, latest };
+    return { title, lastTurn, latest };
+  };
+  return {
+    consume(events, offset = 0) {
+      for (let index = events.length - 1; index >= 0; index--) {
+        const event = events[index];
+        const position = offset + index;
+        if (!title && event.type === 'session/title') title = { title: event.data.title, seq: event.seq, at: event.time };
+        if (!end && event.type === 'turn/end') { end = event; endPosition = position; }
+        if (!start && event.type === 'assistant/message' && ending === undefined) {
+          const said = textOf(event.data?.message?.content);
+          if (said.trim()) ending = said;
+        }
+        if (!start && event.type === 'turn/start') {
+          start = event;
+          startPosition = position;
+          ending ??= '';
+        }
+        const message = event.data?.message ?? event.data;
+        const side = event.type === 'user/message' && message?.source?.kind === 'user' ? 'me' : event.type === 'assistant/message' ? 'agent' : null;
+        if (side && !latest[side]) {
+          const text = textOf(message?.content ?? event.data?.content);
+          if (text.trim()) latest[side] = { text, at: Number.isFinite(event.time) ? event.time : 0 };
+        }
+        if (title && start && end && latest.me && latest.agent) return true;
+      }
+      return false;
+    },
+    finish() { return result(); },
+  };
+}
+
+export function sessionFacts(events) {
+  const fold = createSessionFactsFold();
+  fold.consume(events);
+  return fold.finish();
 }
 
 /**
@@ -85,11 +100,14 @@ export function createSessionFacts({ read, persistence, live, cache, log = conso
         return saved.facts;
       }
     }
-    const history = await read(id, lifetime.signal);
-    const facts = sessionFacts(history.events);
+    const fold = createSessionFactsFold();
+    const scanned = await scanSessionHistory({ id, persistence, live, signal: lifetime.signal, direction: 'backward',
+      visit: (events, offset) => fold.consume(events, offset) });
+    const history = scanned ? { ...scanned } : await read(id, lifetime.signal);
+    const facts = scanned ? fold.finish() : sessionFacts(history.events);
     const encoded = JSON.stringify(facts);
     if (encoded.length > 256 * 1024) return facts; // preserve unusually large text, without retaining it
-    if (source && live(id) === source && source.seq === current.seq) remember(id, { ...current, source, facts });
+    if (source && live(id) === source && source.seq === current.seq) remember(id, { ...current, source: new WeakRef(source), facts });
     else if (!source && current && history.source === 'prepared' && history.revision === current.revision
       && JSON.stringify(history.header) === current.header) {
       const storage = persistence();
@@ -117,7 +135,7 @@ export function createSessionFacts({ read, persistence, live, cache, log = conso
       const current = source ? { seq: source.seq } : typeof stored?.revision === 'string'
         ? { revision: stored.revision, header: JSON.stringify(stored.header), witness, storage: storage?.identity ?? storage } : null;
       const saved = memory.get(id);
-      if (source ? saved?.source === source && saved.seq === source.seq : current && !saved?.source && same(saved, current)) return saved.facts;
+      if (source ? saved?.source?.deref() === source && saved.seq === source.seq : current && !saved?.source && same(saved, current)) return saved.facts;
       const version = source ?? JSON.stringify(current && [current.revision, current.header, current.witness]);
       let flight = flights.get(id);
       if (!flight || flight.version !== version || flight.storage !== current?.storage || source && flight.seq !== source.seq) {

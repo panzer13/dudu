@@ -178,6 +178,7 @@ fun CollectorScreen(model: DuduViewModel, back: () -> Unit = model::backRoute,
     val totals = remember(computer) { mutableStateMapOf<String, Int>() }
     val cursors = remember(computer) { mutableStateMapOf<String, String?>() }
     val loads = remember(computer) { mutableStateMapOf<String, ListLoad>() }
+    val adopted = remember(computer) { mutableMapOf<String, JSONObject>() }
     val refreshing = remember(computer) { mutableSetOf<String>() }
     var loadingMore by remember(computer) { mutableStateOf(false) }
     // The records with a mark or a forward on their way: their swipe waits, and they cannot be marked again meanwhile.
@@ -199,6 +200,25 @@ fun CollectorScreen(model: DuduViewModel, back: () -> Unit = model::backRoute,
     val list = memory?.list ?: rememberLazyListState()
     /** A handled record that went to an issue is the issue's: nothing to choose it for. */
     fun canChoose(record: JSONObject) = tab != "done" || record.optJSONObject("issue") == null
+    fun adoptPage(target: String, result: JSONObject) {
+        val before = adopted[target]
+        if (before?.toString() == result.toString()) return
+        val fresh = result.rows("items")
+        val nextCursor = result.nullableString("nextCursor")
+        val sameBoundary = before != null && before.nullableString("nextCursor") == nextCursor
+        val heldIds = before?.rows("items").orEmpty().mapTo(mutableSetOf()) { it.getLong("id") }
+        val freshIds = fresh.mapTo(mutableSetOf()) { it.getLong("id") }
+        val tail = if (sameBoundary) itemsByTab[target].orEmpty().filter {
+            val id = it.getLong("id")
+            id !in heldIds && id !in freshIds
+        } else emptyList()
+        adopted[target] = result
+        itemsByTab[target] = fresh + tail
+        totals[target] = result.optInt("total", fresh.size)
+        if (tail.isEmpty()) cursors[target] = nextCursor
+        loads[target] = ListLoad.Loaded
+        if (target == tab) selected = selected.intersect((fresh + tail).map { it.getLong("id") }.toSet())
+    }
     /** Read the first page of a tab again, keeping what is shown meanwhile. */
     suspend fun refresh(target: String = tab) {
         if (target in refreshing) return
@@ -208,12 +228,7 @@ fun CollectorScreen(model: DuduViewModel, back: () -> Unit = model::backRoute,
             val result = retryConnectionRead(isCurrent = { computer == model.state.value.computerId }) {
                 model.inboxList(json("tab" to target))
             }
-            val fresh = result.rows("items")
-            itemsByTab[target] = fresh
-            totals[target] = result.optInt("total", fresh.size)
-            cursors[target] = result.nullableString("nextCursor")
-            loads[target] = ListLoad.Loaded
-            if (target == tab) selected = selected.filter { id -> fresh.any { it.getLong("id") == id } }.toSet()
+            adoptPage(target, result)
         } catch (error: Exception) {
             if (error is kotlinx.coroutines.CancellationException) throw error
             DuduLog.failure("inbox.load.fail", error)
@@ -229,6 +244,7 @@ fun CollectorScreen(model: DuduViewModel, back: () -> Unit = model::backRoute,
             val result = retryConnectionRead(isCurrent = { computer == model.state.value.computerId }) {
                 model.inboxList(json("tab" to wanted, "cursor" to cursor))
             }
+            if (cursors[wanted] != cursor) return
             val known = itemsByTab[wanted].orEmpty().map { it.getLong("id") }.toSet()
             itemsByTab[wanted] = itemsByTab[wanted].orEmpty() + result.rows("items").filter { it.getLong("id") !in known }
             cursors[wanted] = result.nullableString("nextCursor")
@@ -240,21 +256,13 @@ fun CollectorScreen(model: DuduViewModel, back: () -> Unit = model::backRoute,
     LaunchedEffect(tab) { selecting = false; selected = emptySet(); revealed = null; memory?.tab = tab }
     // Read when the tab is shown and when the computer connects (a read before that would leave the list empty until it was pulled).
     LaunchedEffect(tab, refreshKey, active, computer, connected) { if (active && connected) refresh() }
-    // 待处理 as the app reads it every 5 s (`HomeRoots`, the read that keeps the badge): a new record shows by itself, as on the iPhone, so the list has no pull to refresh
-    // (owner, 2026-11-23: a swipe on a row also pulled the list down; 「如果会自动更新，你把下拉刷新去掉就好了」).
-    val latestTodo by model.inboxTodo.collectAsState()
-    var adoptedTodo by remember(computer) { mutableStateOf("") }
-    LaunchedEffect(latestTodo, computer) {
-        val (from, result) = latestTodo ?: return@LaunchedEffect
-        val rows = result.optJSONArray("items")?.toString().orEmpty()
-        if (from != computer || "todo" in refreshing || rows == adoptedTodo) return@LaunchedEffect
-        adoptedTodo = rows
-        val fresh = result.rows("items")
-        itemsByTab["todo"] = fresh
-        totals["todo"] = result.optInt("total", fresh.size)
-        cursors["todo"] = result.nullableString("nextCursor")
-        loads["todo"] = ListLoad.Loaded
-        if (tab == "todo") selected = selected.filter { id -> fresh.any { it.getLong("id") == id } }.toSet()
+    // First pages appear from the local cache and are updated by the paired computer's events.
+    LaunchedEffect(computer, model) {
+        model.state.map { it.computerId to it.inboxPages }.distinctUntilChanged().collect { (from, pages) ->
+            if (from == computer) for (target in listOf("todo", "done")) {
+                pages.optJSONObject(target)?.let { adoptPage(target, it) }
+            }
+        }
     }
     // An issue made of a record: it has left the to-do tab.
     val inboxChanges by model.inboxChanges.collectAsState()
@@ -305,9 +313,8 @@ fun CollectorScreen(model: DuduViewModel, back: () -> Unit = model::backRoute,
                 null
             }
             val draft = result?.optJSONObject("draft")
-            model.editDraft(IssueDraft(title = draft?.optString("title") ?: record.optString("title"),
+            model.beginIssueDraft(IssueDraft(title = draft?.optString("title") ?: record.optString("title"),
                 description = draft?.optString("brief") ?: result?.optJSONObject("record")?.optString("text").orEmpty(), record = id))
-            model.show(Panel.Create)
         }
     }
     /** 打开事项: the issue's conversation, as the iPhone's `openIssueConversation(id:)`; an issue that has none opens nothing. */
@@ -355,13 +362,13 @@ fun CollectorScreen(model: DuduViewModel, back: () -> Unit = model::backRoute,
                 val id = record.getLong("id")
                 val choosable = canChoose(record)
                 // The board list's swipe (owner, 2026-11-19: "右滑已处理，左滑点击转发，参考看板列表"; 删除 was in the swipe and stays): on the to-do list the right is 已处理, the left 转发
-                // and 删除; on 已处理 the left is 恢复 and 删除 and the right nothing. Not while rows are being chosen, and not on a record an issue holds.
-                val swipes = !selecting && choosable
+                // and 删除; on 已处理 the left is 恢复, plus 删除 for an unlinked record, and the right nothing. Not while rows are being chosen.
+                val swipes = !selecting
                 val handle = if (swipes && tab == "todo") RevealAction(w("已处理"), R.drawable.home_swipe_complete, SwipeColors.complete) { mark("done", listOf(record)) } else null
                 val swipe = if (!swipes) emptyList() else buildList {
                     if (tab != "todo") add(RevealAction(w("恢复"), DuduGlyphs.restore, SwipeColors.blue) { mark("restore", listOf(record)) })
                     else if (record.optJSONObject("issue") == null) add(RevealAction(w("转发"), DuduGlyphs.forward, SwipeColors.blue) { forwarding = listOf(record) })
-                    add(RevealAction(w("删除"), DuduGlyphs.trash, SwipeColors.delete) { revealed = null; deleting = listOf(record) })
+                    if (record.optJSONObject("issue") == null) add(RevealAction(w("删除"), DuduGlyphs.trash, SwipeColors.delete) { revealed = null; deleting = listOf(record) })
                 }
                 Box(Modifier.onSizeChanged { rowHeights[id] = (it.height / density.density).roundToInt() }) {
                 LibraryRowGroup(index == 0, index == items.lastIndex, grouped = sheet, inset = 16,
@@ -386,8 +393,12 @@ fun CollectorScreen(model: DuduViewModel, back: () -> Unit = model::backRoute,
                         leadingIcon = { InboxGlyph(DuduGlyphs.selectRows, 18) },
                         onClick = { selecting = true; selected = setOf(id); rowMenu = null })
                     val issue = record.optJSONObject("issue")
-                    if (issue != null) DropdownMenuItem(text = { Text(w("打开事项")) },
-                        leadingIcon = { InboxGlyph(DuduGlyphs.open, 18) }, onClick = { rowMenu = null; openIssue(issue) })
+                    if (issue != null) {
+                        DropdownMenuItem(text = { Text(w("打开事项")) },
+                            leadingIcon = { InboxGlyph(DuduGlyphs.open, 18) }, onClick = { rowMenu = null; openIssue(issue) })
+                        if (tab == "done") DropdownMenuItem(text = { Text(w("恢复")) },
+                            leadingIcon = { InboxGlyph(DuduGlyphs.restore, 18) }, onClick = { rowMenu = null; mark("restore", listOf(record)) })
+                    }
                     else if (tab != "done") {
                         DropdownMenuItem(text = { Text(w("转发")) },
                             leadingIcon = { InboxGlyph(DuduGlyphs.forward, 18) }, onClick = { rowMenu = null; forwarding = listOf(record) })
@@ -449,7 +460,7 @@ enum class ListLoad { Loading, Loaded, Failed }
 /**
  * One record in full, pushed over the list (‹ and ✕) or on its own (✕): the header is only the frame (owner, 2026-11-18, the inbox redesign: no ↗ and no ⋯), the words are one white card
  * (`RecordCard`), and what can be done is the labelled bar at the bottom: 转发 and 新建事项, the mark that is done with the record (已处理, or 恢复 on a handled one), and 更多, a menu of
- * filling in the context and deleting it (in red). A record an issue holds has 打开事项 and 补全上下文 and no 更多. As the iPhone's `CollectorRecordSheet`: the list's row is shown until the record
+ * filling in the context and deleting it (in red). A linked record has 打开事项, 恢复 and 补全上下文. As the iPhone's `CollectorRecordSheet`: the list's row is shown until the record
  * in full has come, one action at a time with a spinner in its place, a mark that went goes back to the list (a failure is the toast 更改没能保存), and a completion of the context is followed
  * until it is over (`InboxCompletions`), its failure said under the title.
  */
@@ -532,9 +543,8 @@ fun RecordScreen(route: Route, model: DuduViewModel, back: () -> Unit = model::b
     fun complete() { if (!completing) model.inboxCompletions.complete(id) }
     fun create() {
         val item = record ?: listed ?: return
-        model.editDraft(IssueDraft(title = draft?.optString("title") ?: item.optString("title"),
+        model.beginIssueDraft(IssueDraft(title = draft?.optString("title") ?: item.optString("title"),
             description = draft?.optString("brief") ?: record?.optString("text").orEmpty(), record = id))
-        model.show(Panel.Create)
     }
     Page(w("收件箱"), { if (activeAction == null) back() }, nested = close != null,
         close = close?.let { action -> { if (activeAction == null) action() } }) {
@@ -573,7 +583,9 @@ fun RecordScreen(route: Route, model: DuduViewModel, back: () -> Unit = model::b
                             val session = model.issueSession(issueId) ?: return@launch
                             (leave ?: { go -> go() }) { model.openSession(session, linked.optString("title"), issueId) }
                         }
-                    }.waiting("issue"), fillIn.waiting("complete"))
+                    }.waiting("issue"),
+                    BarItem(w("恢复"), DuduGlyphs.restore, "record-restore") { mark("restore") }.waiting("restore"),
+                    fillIn.waiting("complete"))
                 else listOf(BarItem(w("恢复"), DuduGlyphs.restore, "record-restore") { mark("restore") }.waiting("restore"), more.waiting("more"))
             } else listOf(
                 BarItem(w("转发"), DuduGlyphs.forward, "record-forward") { forwarding = true }.waiting("forward"),

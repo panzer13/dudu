@@ -120,7 +120,7 @@ export function RecordDialog({ card, tab, request, actions, marking, completing,
       {/* The buttons on the left carry the icons of the same actions in the row's menu (owner, 2026-11-18): delete with its icon and the destructive colour, fill in the context with its icon (a spinner while it runs), restore with its icon. */}
       <div className="flex shrink-0 flex-wrap items-center gap-2 border-t px-5 py-3">
         {!record.issue && <Button variant="ghost" className="text-destructive hover:text-destructive" disabled={marking} onClick={markThen(actions.remove)}><MenuIcon icon={Trash2} />{T.collector.remove}</Button>}
-        {tab === 'done' && !record.issue && <Button variant="ghost" disabled={marking} onClick={markThen(actions.restore)}><MenuIcon icon={RotateCcw} />{T.collector.restore}</Button>}
+        {tab === 'done' && <Button variant="ghost" disabled={marking} onClick={markThen(actions.restore)}><MenuIcon icon={RotateCcw} />{T.collector.restore}</Button>}
         <Button variant="ghost" disabled={completing} aria-busy={completing || undefined} onClick={() => { void actions.complete(record); }}>{completing ? <LoaderCircle className="animate-spin" /> : <MenuIcon icon={RefreshCw} />}{T.collector.complete}</Button>
         <span className="flex-1" />
         {tab !== 'done' && <>

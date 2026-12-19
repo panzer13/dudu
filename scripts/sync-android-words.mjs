@@ -8,8 +8,6 @@ const words = {};
 for (const [zh, value] of Object.entries(native)) {
   const en = value.localizations?.en?.stringUnit?.value ?? value.localizations?.en?.variations?.plural?.other?.stringUnit?.value;
   if (en) words[zh] = en;
-  // A source-language phrase already used by the iPhone stays that way until its English is reviewed.
-  else if (value.localizations?.['zh-Hans']?.stringUnit?.value === zh) words[zh] = zh;
 }
 // The words of 嘟嘟's settings pages. The app lays those pages out itself (`data/SettingsPages.kt`, 2026-11-21), so it says them in the English the computer used to send for the app
 // (host/native-strings.mjs; awaiting the owner's review in docs/native-localization-wording.md). A key that the iPhone's catalog already has with an English keeps that one; the desktop's

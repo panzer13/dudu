@@ -65,7 +65,15 @@ jobs:
         run: cp LICENSE README.md host/dudu-plugin/
 
       - name: Package the plugin
-        run: npm run package:desktop
+        env:
+          GOTOOLCHAIN: go1.26.1
+          DUDU_RELAY_RELEASE_SEED: ${{ github.ref_type == 'tag' && secrets.DUDU_RELAY_RELEASE_SEED || '' }}
+          DUDU_RELAY_REQUIRE_ENROLLMENT: '1'
+        run: |
+          if [ "$GITHUB_REF_TYPE" != tag ]; then
+            export DUDU_RELAY_RELEASE_SEED="$(openssl rand -hex 32)"
+          fi
+          node scripts/package-desktop.mjs
 
       - name: Check what npm would publish
         env:
@@ -223,7 +231,7 @@ jobs:
           fi
           notes_file="$RUNNER_TEMP/dudu-release-notes.md"
           node scripts/release-body.mjs "$VERSION" "$GITHUB_REF_NAME" "$GITHUB_REPOSITORY" > "$notes_file"
-          args=(--repo "$GITHUB_REPOSITORY" --verify-tag --notes-file "$notes_file")
+          args=(--repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --notes-file "$notes_file")
           # A version with a hyphen (0.2.0-rc.1, say) is a pre-release.
           case "$VERSION" in *-*) args+=(--prerelease) ;; esac
           cd assets

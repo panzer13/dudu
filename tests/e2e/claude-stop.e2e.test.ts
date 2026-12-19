@@ -107,6 +107,8 @@ for (const waiting of ['startup', 'model', 'tool']) test(`Claude Stop cancels a 
   await probe({ action: 'prompt', sessionId, prompt: `Prepare ${waiting} cancellation.` });
   const initial = await until(() => probe({ sessionId }), data => data.events.some((event: any) => event.type === 'turn/end'));
   const nativeId = initial.events.findLast((event: any) => event.type === 'assistant/message').data.message.source.replayState.nativeSessionId;
+  // The resident Claude process does not run SessionStart again on a second prompt.
+  if (waiting === 'startup') await dudu.restart();
   const page = await dudu.openPanel({ selectPanel: false });
   context.after(() => page.close());
   const tree = page.getByRole('tree', { name: 'Sessions' });
@@ -156,9 +158,9 @@ for (const waiting of ['startup', 'model', 'tool']) test(`Claude Stop cancels a 
     context.diagnostic(`${waiting}: Stop to durable turn/end ${end.time - stopped} ms`);
     await page.getByRole('button', { name: 'Send message', exact: true }).waitFor();
     assert.equal(await page.getByRole('button', { name: 'Stop generating', exact: true }).count(), 0);
-    if (hook) assert.throws(() => process.kill(hook!.pid, 0), { code: 'ESRCH' }, 'OAR has released the startup hook process too');
-    if (toolPid) await until(async () => {
-      try { process.kill(toolPid!, 0); return false; }
+    const childPid = hook?.pid ?? toolPid;
+    if (childPid) await until(async () => {
+      try { process.kill(childPid, 0); return false; }
       catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH'; }
     }, value => value, 5000);
     if (waiting === 'startup') assert.equal(dudu.model!.requests.length, requests);

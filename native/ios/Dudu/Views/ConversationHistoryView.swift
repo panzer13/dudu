@@ -4,24 +4,20 @@ enum ConversationHistoryItem: Identifiable, Equatable {
     case transcript(TranscriptRow, Double?)
     case running(turnID: String, startedAt: Double?)
     case message(ChatMessage)
-    case controls(isLoading: Bool, failure: String?)
     case approval(Approval, isResponding: Bool)
     case questions(ConversationQuestions)
+    /// 待交接: another agent is chosen and no message has carried it yet, after the last message (the Desktop's row).
+    case handoffPending(TranscriptHandoff)
 
     var id: String {
         switch self {
         case let .transcript(row, _): return "transcript:\(row.id)"
         case let .running(turnID, _): return "running:\(turnID)"
         case let .message(message): return "message:\(message.id)"
-        case .controls: return "history.controls"
         case let .approval(approval, _): return "approval:\(approval.id)"
         case let .questions(questions): return "questions:\(questions.id)"
+        case .handoffPending: return "handoff-pending"
         }
-    }
-
-    var isControls: Bool {
-        if case .controls = self { return true }
-        return false
     }
 
     /// A card (the 待办 list) that ends the thread is shown from its top when it is taller than what can be seen: what the owner asked for starts with its title and its first rows, not its last.
@@ -43,7 +39,7 @@ enum ConversationHistoryItem: Identifiable, Equatable {
             }
             items.append(.transcript(row, timeSeparators[row.id]))
             if case let .turn(turn) = row, turn.outcome == .running {
-                running = .running(turnID: turn.id, startedAt: turn.startedAt)
+                running = .running(turnID: turn.turn.map { "turn-\($0)" } ?? turn.id, startedAt: turn.startedAt)
             }
         }
         items += trailing
@@ -77,7 +73,10 @@ struct ConversationHistoryView<Content: View>: View {
     let canLoadAttachments: Bool
     let keyboardVisible: Bool
     let isCovered: Bool
-    var isPreparingForPresentation = false
+    let earlierBoundary: Double?
+    let loadingEarlier: Bool
+    var presentationRequest: UUID?
+    var onPresentationLayout: (UUID) -> Void = { _ in }
     @Binding var followsLatest: Bool
     /// Whether the reader is far enough above the end for the jump-to-latest button to show.
     @Binding var awayFromLatest: Bool
@@ -94,17 +93,38 @@ struct ConversationHistoryView<Content: View>: View {
 
     @State private var scroll = ChatScrollFollowState()
     @State private var olderHistory = ChatOlderHistoryReader()
+    @State private var fillFrame = PagePresentationFrame()
     @State private var lastGeometry = HistoryGeometryRecord()
     @State private var dragBeganFollowingWithKeyboard = false
     @State private var dragViewportWithoutKeyboard: CGFloat?
+    @State private var reportedPresentationRequest: UUID?
 
     var body: some View {
         Group {
-            if items.isEmpty {
+            if items.isEmpty && earlierBoundary == nil && !loadingEarlier {
                 Color.clear
             } else {
                 history
             }
+        }
+        .onChange(of: presentationRequest) { _, request in
+            if request != nil { olderHistory = ChatOlderHistoryReader() }
+        }
+        .onChange(of: earlierBoundary, initial: true) { _, _ in scheduleFill() }
+        .onDisappear { fillFrame.cancel() }
+    }
+
+    // Folding a whole page of tools can leave both the row count and height unchanged.
+    // Recheck after each new boundary has been laid out, even without a geometry change.
+    private func scheduleFill() {
+        fillFrame.cancel()
+        guard let earlierBoundary, followsLatest else { return }
+        fillFrame.afterLayout {
+            guard let geometry = lastGeometry.value, !scroll.isUserScrolling, followsLatest,
+                  olderHistory.fillIfNeeded(before: earlierBoundary, contentHeight: geometry.contentHeight,
+                                            visibleHeight: geometry.visibleHeight) else { return }
+            record("chat.history.fill")
+            onReachedStart()
         }
     }
 
@@ -116,19 +136,37 @@ struct ConversationHistoryView<Content: View>: View {
         .equatable()
         .padding(.top, item.id == items.first?.id ? topInset : 0)
         .padding(.bottom, item.id == items.last?.id ? bottomInset : 0)
+        // Inserting a spinner row during a drag makes List reset its offset before the page arrives.
+        .overlay(alignment: .top) {
+            if loadingEarlier, !followsLatest, item.id == items.first?.id {
+                DuduLoadingRing(size: 16)
+                    .frame(maxWidth: .infinity, minHeight: 28)
+                    .offset(y: topInset - 14)
+                    .allowsHitTesting(false)
+                    .accessibilityLabel(L10n.text("加载更早"))
+                    .accessibilityIdentifier("chat.history.loading")
+            }
+        }
         // In a List a button with the automatic style takes the whole row; in the ScrollView the rows came from it was borderless.
         .buttonStyle(.borderless)
         .background {
-            // The spinner row of older history never holds the position (OpenClaw's boundary row is unkeyed too).
-            if !item.isControls {
-                ChatReadingRowMarker(key: .cell(item.id), owner: scroll.readingPosition)
-            }
+            ChatReadingRowMarker(
+                key: .cell(item.id), owner: scroll.readingPosition,
+                paddingTop: item.id == items.first?.id ? topInset : 0, paddingBottom: item.id == items.last?.id ? bottomInset : 0)
         }
         .chatBehaviorProbe(.row(item.id))
     }
 
     private var history: some View {
         List {
+            // With no visible messages iOS 17 has no row marker to attach the scroll observer to.
+            if items.isEmpty && DuduCompat.usesLegacyPaths {
+                Color.clear.frame(height: 1)
+                    .chatLegacyScrollProbe(scroll.legacyScroll)
+                    .listRowInsets(EdgeInsets())
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+            }
             // OpenClaw `ChatView.messageListScrollContent` (iOS): the List's own look is taken off all its rows at once. Written on each row, inside the probe's
             // conditional wrapper, they did not reach the List: the rows got List's white background, separators and insets.
             ForEach(items) { item in historyRow(item) }
@@ -140,11 +178,11 @@ struct ConversationHistoryView<Content: View>: View {
         .scrollContentBackground(.hidden)
         .environment(\.defaultMinListRowHeight, 0)
         .environment(\.openClawReadingPosition, scroll.readingPosition)
-        .chatOlderHistoryTrigger(olderHistory, canLoad: { !isCovered }, scroll: scroll, load: onReachedStart)
+        .chatOlderHistoryTrigger(olderHistory, canLoad: { earlierBoundary != nil }, scroll: scroll, load: onReachedStart)
         .scrollDismissesKeyboard(.interactively)
         .accessibilityIdentifier("chat.history")
         // OpenClaw `ChatView.handleTranscriptDistanceChange`.
-        .onScrollGeometryChange(for: CGFloat.self) { geometry in
+        .onChatScrollGeometryChange(hub: scroll.legacyScroll, key: "history.distance", for: CGFloat.self) { geometry in
             geometry.contentSize.height - geometry.visibleRect.maxY
         } action: { _, distanceFromBottom in
             let isAtLiveEdge = distanceFromBottom <= 48
@@ -152,9 +190,13 @@ struct ConversationHistoryView<Content: View>: View {
             scroll.isAtLiveEdge = isAtLiveEdge
             scroll.hasNewerContentBelow = !isAtLiveEdge
         }
-        .onScrollGeometryChange(for: Bool.self) { geometry in
-            ChatScrollPosition.isAwayFromEnd(
-                contentHeight: geometry.contentSize.height, containerHeight: geometry.visibleHeight,
+        .onChatScrollGeometryChange(hub: scroll.legacyScroll, key: "history.away", for: Bool.self) { geometry in
+            // While the keyboard is up, a reader who is not following must be measured against the viewport
+            // they were actually reading at, not the one the keyboard just shrank it to: shrinking alone must
+            // not swing this away-from-end reading across its threshold over content that never moved.
+            let height = keyboardVisible ? max(geometry.visibleHeight, scroll.stableViewportHeight) : geometry.visibleHeight
+            return ChatScrollPosition.isAwayFromEnd(
+                contentHeight: geometry.contentSize.height, containerHeight: height,
                 contentOffset: geometry.contentOffset.y, topInset: geometry.contentInsets.top
             )
         } action: { _, away in
@@ -162,16 +204,25 @@ struct ConversationHistoryView<Content: View>: View {
         }
         // Every change of the geometry, the first one of a conversation that opens at its end included: a `Bool` of its own is told only when it flips, and a history that
         // opens and stays at its end would never say so (the read receipt waits for it).
-        .onScrollGeometryChange(for: HistoryGeometry.self) { HistoryGeometry($0) } action: { _, geometry in
+        .onChatScrollGeometryChange(hub: scroll.legacyScroll, key: "history.geometry", for: HistoryGeometry.self) { HistoryGeometry($0) } action: { _, geometry in
+            lastGeometry.recordChange(from: lastGeometry.value, to: geometry, itemCount: items.count)
+            let wasShort = lastGeometry.value?.needsFill == true
             lastGeometry.value = geometry
+            if !wasShort, geometry.needsFill { scheduleFill() }
+            if !keyboardVisible { scroll.stableViewportHeight = geometry.visibleHeight }
             let atEnd = geometry.isAtEnd
             if lastGeometry.reportedAtEnd != atEnd {
                 lastGeometry.reportedAtEnd = atEnd
                 onLatestVisibilityChange(atEnd)
             }
         }
-        .onScrollPhaseChange { _, phase, context in
-            handleScrollPhase(phase, geometry: context.geometry)
+        .onChatScrollGeometryChange(hub: scroll.legacyScroll, key: "history.presentation", for: HistoryPresentationLayout.self) {
+            HistoryPresentationLayout(request: presentationRequest, metrics: $0)
+        } action: { _, layout in
+            reportPresentationLayout(layout)
+        }
+        .onChatScrollPhaseChange(hub: scroll.legacyScroll, key: "history.phase") { _, phase, metrics in
+            handleScrollPhase(phase, geometry: metrics)
         }
         .chatBehaviorProbeScroll()
         .onChange(of: jumpToken) { _, _ in jumpToLatest() }
@@ -185,6 +236,11 @@ struct ConversationHistoryView<Content: View>: View {
             scroll.readingPosition.keyboardFrameChanged()
         }
         .onAppear { scrollGate?.readingPosition = scroll.readingPosition }
+        .onChange(of: presentationRequest) { _, request in
+            guard DuduCompat.usesLegacyPaths, let request,
+                  let metrics = scroll.legacyScroll.currentMetrics() else { return }
+            reportPresentationLayout(HistoryPresentationLayout(request: request, metrics: metrics))
+        }
         .onChange(of: scenePhase) { _, next in
             if next == .active, !isCovered { record("chat.foreground") }
         }
@@ -195,9 +251,27 @@ struct ConversationHistoryView<Content: View>: View {
         }
     }
 
+    private func reportPresentationLayout(_ layout: HistoryPresentationLayout) {
+        guard let request = layout.request, layout.isReady,
+              reportedPresentationRequest != request else { return }
+        reportedPresentationRequest = request
+        DuduLog.record(
+            "board.open.history_layout", requestId: request.uuidString,
+            counts: ["itemCount": items.count],
+            geometry: ["contentHeight": Double(layout.contentHeight), "contentWidth": Double(layout.contentSize.width),
+                       "contentOffsetX": Double(layout.contentOffsetX), "viewportHeight": Double(layout.viewportSize.height),
+                       "viewportWidth": Double(layout.viewportSize.width)],
+            state: "history"
+        )
+        onPresentationLayout(request)
+    }
+
     /// OpenClaw `ChatView.handleTranscriptScrollPhase` (iOS), with Dudu's rule for where a drag lands.
-    private func handleScrollPhase(_ phase: ScrollPhase, geometry: ScrollGeometry) {
+    private func handleScrollPhase(_ phase: ChatScrollPhase, geometry: ChatScrollMetrics) {
         if phase == .interacting {
+            fillFrame.cancel()
+            let bottom = max(0, geometry.contentSize.height - geometry.visibleHeight)
+            olderHistory.beginDrag(topDistance: min(bottom, geometry.contentOffset.y + geometry.contentInsets.top))
             // The owner takes the chat in hand: the end of the thread is the end again.
             if cardFromTop { cardFromTop = false }
             dragBeganFollowingWithKeyboard = followsLatest && keyboardVisible
@@ -255,10 +329,30 @@ struct ConversationHistoryView<Content: View>: View {
     }
 }
 
-private extension ScrollGeometry {
+private extension ChatScrollMetrics {
     /// The frame less the top bar and the keyboard (`ChatScrollPosition.visibleHeight`).
     var visibleHeight: CGFloat {
         ChatScrollPosition.visibleHeight(containerHeight: containerSize.height, topInset: contentInsets.top, bottomInset: contentInsets.bottom)
+    }
+}
+
+private struct HistoryPresentationLayout: Equatable {
+    let request: UUID?
+    let contentSize: CGSize
+    let contentHeight: CGFloat
+    let contentOffsetX: CGFloat
+    let viewportSize: CGSize
+
+    init(request: UUID?, metrics: ChatScrollMetrics) {
+        self.request = request
+        contentSize = metrics.contentSize
+        contentHeight = metrics.contentSize.height
+        contentOffsetX = metrics.contentOffset.x
+        viewportSize = metrics.containerSize
+    }
+
+    var isReady: Bool {
+        request != nil && contentHeight > 0 && viewportSize.width > 0 && viewportSize.height > 0
     }
 }
 
@@ -267,6 +361,38 @@ private final class HistoryGeometryRecord {
     var value: HistoryGeometry?
     /// What the chat was last told about the end being in view.
     var reportedAtEnd: Bool?
+    private var changeCount = 0
+    private var lastSignificantChangeAt: TimeInterval = 0
+
+    func recordChange(from previous: HistoryGeometry?, to current: HistoryGeometry, itemCount: Int) {
+        guard let previous else {
+            self.changeCount += 1
+            DuduLog.record(
+                "chat.history.geometry",
+                counts: ["layoutChangeCount": self.changeCount, "itemCount": itemCount],
+                geometry: current.fields,
+                state: "initial")
+            return
+        }
+
+        let contentDelta = current.contentHeight - previous.contentHeight
+        let viewportDelta = current.viewportHeight - previous.viewportHeight
+        let topInsetDelta = current.topInset - previous.topInset
+        let bottomInsetDelta = current.bottomInset - previous.bottomInset
+        guard abs(contentDelta) >= 2 || abs(viewportDelta) >= 2 || abs(topInsetDelta) >= 2 || abs(bottomInsetDelta) >= 2 else { return }
+
+        self.changeCount += 1
+        let now = ProcessInfo.processInfo.systemUptime
+        let significant = max(abs(contentDelta), abs(viewportDelta), abs(topInsetDelta), abs(bottomInsetDelta)) >= 48
+        guard self.changeCount <= 12 || (significant && now - self.lastSignificantChangeAt >= 1) else { return }
+        if significant { self.lastSignificantChangeAt = now }
+
+        DuduLog.record(
+            "chat.history.geometry",
+            counts: ["layoutChangeCount": self.changeCount, "itemCount": itemCount],
+            geometry: current.fields,
+            state: "content:\(Int(contentDelta)),viewport:\(Int(viewportDelta)),insets:\(Int(topInsetDelta)):\(Int(bottomInsetDelta))")
+    }
 }
 
 private struct HistoryGeometry: Equatable {
@@ -276,7 +402,7 @@ private struct HistoryGeometry: Equatable {
     let topInset: CGFloat
     let bottomInset: CGFloat
 
-    init(_ geometry: ScrollGeometry) {
+    init(_ geometry: ChatScrollMetrics) {
         contentHeight = geometry.contentSize.height
         contentOffset = geometry.contentOffset.y
         viewportHeight = geometry.containerSize.height
@@ -284,11 +410,18 @@ private struct HistoryGeometry: Equatable {
         bottomInset = geometry.contentInsets.bottom
     }
 
+    /// The frame less the top bar and the keyboard (`ChatScrollPosition.visibleHeight`).
+    var visibleHeight: CGFloat {
+        ChatScrollPosition.visibleHeight(containerHeight: viewportHeight, topInset: topInset, bottomInset: bottomInset)
+    }
+
+    var needsFill: Bool { visibleHeight > 0 && contentHeight <= visibleHeight }
+
     /// The end of the history is in view (Dudu's rule for the read receipt: within 1 pt).
     var isAtEnd: Bool {
         ChatScrollPosition.isAtEnd(
             contentHeight: contentHeight,
-            containerHeight: ChatScrollPosition.visibleHeight(containerHeight: viewportHeight, topInset: topInset, bottomInset: bottomInset),
+            containerHeight: visibleHeight,
             contentOffset: contentOffset, topInset: topInset, tolerance: 1
         )
     }

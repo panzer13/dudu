@@ -371,7 +371,7 @@ test('forget previews and deletes the indexed source; restarting cannot restore 
   await chat(page, 'CHAT-PRIVATE：记一下海棠专用代码是 AX8129', '已记下这条。');
   await page.getByRole('dialog', { name: 'Dudu', exact: true }).getByRole('button', { name: 'Close', exact: true }).click();
   await panelAction(page, 'Settings');
-  const settings = page.getByRole('dialog', { name: 'Dudu settings', exact: true });
+  const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
   await settings.getByRole('button', { name: 'Memory', exact: true }).click();
   await settings.getByRole('button', { name: 'Forget: 海棠专用代码是 AX8129', exact: true }).click();
   const preview = page.getByRole('dialog', { name: 'This will be deleted', exact: true });
@@ -411,19 +411,25 @@ test('the conversation cannot apply its forget preview until the owner replies i
   await page.close();
 });
 
-test('the two keyboard settings are saved independently; disabled pet removes the entry point', async () => {
+test('the two keyboard settings are saved independently; disabled pet removes the entry point', async context => {
   const page = await dudu.openPanel();
+  const { pet } = (await dudu.api('assistant/settings')).settings;
+  context.after(() => dudu.api('assistant/settings', { patch: { pet } }));
+  await page.getByRole('button', { name: 'Open conversation', exact: true }).waitFor();
   await panelAction(page, 'Settings');
-  const dialog = page.getByRole('dialog', { name: 'Dudu settings', exact: true });
-  const double = dialog.getByRole('switch', { name: 'Double Space to open conversation' });
-  await double.click();
-  await page.waitForFunction(() => document.querySelector('[role="switch"][aria-label="Double Space to open conversation"]')?.getAttribute('aria-checked') === 'false');
+  const dialog = page.getByRole('dialog', { name: 'Settings', exact: true });
+  const doubleSpace = { name: 'Double Space to open conversation', exact: true };
+  await dialog.getByRole('switch', { ...doubleSpace, checked: true }).click();
+  await dialog.getByRole('switch', { ...doubleSpace, checked: false }).waitFor();
   const settings = (await dudu.api('assistant/settings')).settings.pet;
   assert.equal(settings.doubleSpace, false);
-  assert.equal(settings.voice, true);
-  await dialog.getByRole('switch', { name: 'Show pet' }).click();
+  assert.equal(settings.voice, pet.voice);
+  const showPet = { name: 'Show pet', exact: true };
+  await dialog.getByRole('switch', { ...showPet, checked: true }).click();
+  await dialog.getByRole('switch', { ...showPet, checked: false }).waitFor();
   await page.keyboard.press('Escape');
+  await dialog.waitFor({ state: 'hidden' });
   await page.getByRole('button', { name: 'Open conversation', exact: true }).waitFor({ state: 'hidden' });
-  await dudu.api('assistant/settings', { patch: { pet: { enabled: true, doubleSpace: true } } });
+  assert.equal((await dudu.api('assistant/settings')).settings.pet.enabled, false);
   await page.close();
 });

@@ -193,19 +193,34 @@ for (const provider of ['codex', 'claude']) test(`manual ${provider} compaction 
     assert.equal(done.length, 1);
     assert.equal(done[0].data.kind, 'success');
     assert.equal(done[0].data.commandId, execution.commandId);
-    assert.deepEqual(events.filter((event: any) => event.type === 'user/message'), before.filter((event: any) => event.type === 'user/message'), 'the command adds no boss message or runtime context');
+    const previousMessages = before.filter((event: any) => event.type === 'user/message');
+    const messages = events.filter((event: any) => event.type === 'user/message');
+    assert.deepEqual(messages.slice(0, previousMessages.length), previousMessages);
+    const added = messages.slice(previousMessages.length);
+    if (provider === 'claude' && added.length === 1) {
+      // Claude can record the native slash command as a transcript echo.
+      assert.ok(added[0].data.id.startsWith(`dudu-native:claude:${nativeId}:`));
+      assert.deepEqual(added[0].data.content, [{ type: 'text', text: '/compact' }]);
+    } else {
+      assert.deepEqual(added, [], 'compaction adds no chat message or runtime context');
+    }
     assert.equal(events.filter((event: any) => event.type === 'compaction/summary').length, 0, 'native compaction does not replace the DSH mirror');
     const transcript = await nativeTranscript(provider, nativeId);
     assert.ok(transcript.some(record => provider === 'codex' ? record.type === 'compacted' : record.type === 'system' && record.subtype === 'compact_boundary'), 'the native history contains a real compaction receipt');
-    replies(provider, [{ say: `AFTER_MANUAL_COMPACTION_${provider}` }]);
-    await page.locator('[contenteditable="true"][role="textbox"]').fill(`FOLLOWUP_${provider}`);
+    // Reopening can import Claude's /compact echo as its own turn.
+    const followUpTurn = events.findLast((event: any) => event.type === 'turn/start').data.turn + 1;
+    const prompt = `FOLLOWUP_${provider}`;
+    const answer = `AFTER_MANUAL_COMPACTION_${provider}`;
+    replies(provider, [{ when: prompt, say: answer }]);
+    await page.locator('[contenteditable="true"][role="textbox"]').fill(prompt);
     await page.getByRole('button', { name: 'Send message', exact: true }).click();
-    await page.getByText(`AFTER_MANUAL_COMPACTION_${provider}`, { exact: true }).waitFor({ timeout: 20_000 });
-    assert.equal((await ended(sessionId, 2)).kind, 'completed');
-    const request = dudu.model!.requests.filter((entry: any) => entry.api === (provider === 'codex' ? 'responses' : 'anthropic')).at(-1);
-    assert.ok(JSON.stringify(request.messages).includes(summary), 'the next turn actually uses the native compacted context');
-    const latest = (await probe({ sessionId })).events.findLast((event: any) => event.type === 'assistant/message');
-    assert.equal(latest.data.message.source.replayState.nativeSessionId, nativeId);
+    await page.getByText(answer, { exact: true }).waitFor({ timeout: 20_000 });
+    assert.equal((await ended(sessionId, followUpTurn)).kind, 'completed');
+    const api = provider === 'codex' ? 'responses' : 'anthropic';
+    const request = dudu.model!.requests.findLast((entry: any) => entry.api === api && entry.prompt.includes(prompt));
+    assert.ok(request && JSON.stringify(request.messages).includes(summary), 'the next turn actually uses the native compacted context');
+    const reply = (await probe({ sessionId })).events.findLast((event: any) => event.type === 'assistant/message' && event.data.turn === followUpTurn);
+    assert.equal(reply.data.message.source.replayState.nativeSessionId, nativeId);
     assert.equal(await page.getByText(/active writer|No conversation found|UNKNOWN/).count(), 0);
   } finally {
     release.resolve();

@@ -36,7 +36,7 @@ function ToggleLine({ label, checked, onChange, disabled }) {
   return (
     <div className="flex h-9 items-center justify-between px-2 text-sm">
       <span>{label}</span>
-      <Switch checked={checked} onCheckedChange={onChange} aria-label={label} disabled={disabled} />
+      <Switch size="sm" checked={checked} onCheckedChange={onChange} aria-label={label} disabled={disabled} />
     </div>
   );
 }
@@ -94,20 +94,33 @@ export function DisplayMenu({ tab, view, onChange, onReset, variant = 'outline',
         <div className="px-2 pt-1 pb-0.5 text-sm font-medium">{board ? D.boardOptions : D.listOptions}</div>
         <ToggleLine label={board ? D.showEmptyColumns : D.showEmptyGroups} checked={!chat && view.showEmpty} disabled={chat} onChange={(checked) => onChange({ showEmpty: checked })} />
         <div className="px-2 pt-2 pb-1.5 text-sm">{D.properties}</div>
-        <div className="flex flex-wrap gap-1.5 px-2 pb-2">
-          {PROPERTY_ORDER.map((property) => {
-            const on = chat ? ['id', 'agent', 'updated'].includes(property) : property === 'updated' && !board ? view.listUpdated !== false : view.properties[property];
-            return (
-              <button
-                key={property} type="button" aria-pressed={on} disabled={chat}
-                onClick={() => onChange(property === 'updated' && !board ? { listUpdated: !on } : { properties: { ...view.properties, [property]: !on } })}
-                className={cn('inline-flex h-7 items-center rounded-full px-3 text-xs outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50', on ? 'bg-secondary font-medium text-foreground' : 'border text-muted-foreground')}
-              >
-                {D.property[property]}
-              </button>
-            );
-          })}
-        </div>
+        {chat ? (
+          <div className="pb-2">
+            {['project', 'priority'].map((property) => (
+              <ToggleLine
+                key={property}
+                label={D.property[property]}
+                checked={view.chatProperties?.[property] ?? false}
+                onChange={(checked) => onChange({ chatProperties: { ...view.chatProperties, [property]: checked } })}
+              />
+            ))}
+          </div>
+        ) : (
+          <div className="flex flex-wrap gap-1.5 px-2 pb-2">
+            {PROPERTY_ORDER.map((property) => {
+              const on = property === 'updated' && !board ? view.listUpdated !== false : view.properties[property];
+              return (
+                <button
+                  key={property} type="button" aria-pressed={on}
+                  onClick={() => onChange(property === 'updated' && !board ? { listUpdated: !on } : { properties: { ...view.properties, [property]: !on } })}
+                  className={cn('inline-flex h-7 items-center rounded-full px-3 text-xs outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50', on ? 'bg-secondary font-medium text-foreground' : 'border text-muted-foreground')}
+                >
+                  {D.property[property]}
+                </button>
+              );
+            })}
+          </div>
+        )}
         <Separator />
         <div className="flex h-9 items-center justify-end px-2">
           <Button variant="ghost" size="sm" onClick={onReset}>{D.reset}</Button>

@@ -453,7 +453,7 @@ private struct SwipeToReply: ViewModifier {
         content
             .offset(x: direction.sign * pull)
             .background(alignment: direction.alignment) { replyCircle }
-            .gesture(ReplyPanGesture(enabled: enabled, direction: direction, onChanged: updatePull, onEnded: finishPull))
+            .replyPanGesture(enabled: enabled, direction: direction, onChanged: updatePull, onEnded: finishPull)
             .task {
                 // `-dudu-review-swipe-pull 76` shows the row pulled that far (the simulator has no finger).
                 guard initialPull > 0 else { return }
@@ -530,15 +530,114 @@ private struct SwipeToReply: ViewModifier {
     }
 }
 
+extension View {
+    /// The pull to the side that answers a message: iOS 18's recognizer representable, or on iOS 17 the same recognizer and rules on the list's scroll view (`LegacyPanGesture`).
+    @ViewBuilder
+    fileprivate func replyPanGesture(
+        enabled: Bool, direction: ReplySwipeDirection, onChanged: @escaping (CGFloat) -> Void, onEnded: @escaping (Bool) -> Void
+    ) -> some View {
+        if #available(iOS 18.0, *), !DuduCompat.usesLegacyPaths {
+            gesture(ReplyPanGesture(enabled: enabled, direction: direction, onChanged: onChanged, onEnded: onEnded))
+        } else {
+            background(LegacyPanGesture(
+                enabled: enabled,
+                makeRules: { ReplyPanRules(direction: direction) },
+                update: { $0.direction = direction },
+                handle: { pan, rules in
+                    ReplyPanHandling(direction: direction, onChanged: onChanged, onEnded: onEnded).handle(pan, rules: rules)
+                }
+            ))
+        }
+    }
+}
+
 /// Reject vertical movement and the direction opposite to this reply before recognition.
 /// A tall expanded answer can fill the viewport; its reply recognizer must leave that whole area available to the history's native scroll.
+/// The rules are a class of their own so that iOS 17 (`LegacyPanGesture`) uses the same ones as iOS 18's recognizer representable.
+private final class ReplyPanRules: NSObject, UIGestureRecognizerDelegate {
+    var isTracking = false
+    var direction: ReplySwipeDirection
+
+    init(direction: ReplySwipeDirection) {
+        self.direction = direction
+        super.init()
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return false }
+        let velocity = pan.velocity(in: nil)
+        let accepted = direction.sign * velocity.x > abs(velocity.y) * 1.5
+        if !accepted {
+            DuduLog.record(
+                "chat.reply.reject", geometry: ["dragVelocityX": velocity.x, "dragVelocityY": velocity.y],
+                state: "direction"
+            )
+        }
+        return accepted
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        // Code blocks and tables have their own horizontal scrolling. Let a touch starting inside them stay there.
+        var current = touch.view
+        while let view = current, view !== gestureRecognizer.view {
+            if let scroll = view as? UIScrollView {
+                let width = scroll.bounds.width - scroll.adjustedContentInset.left - scroll.adjustedContentInset.right
+                if scroll.isScrollEnabled && scroll.contentSize.width > width + 1 { return false }
+            }
+            current = view.superview
+        }
+        return true
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        otherGestureRecognizer.view is UIScrollView
+    }
+}
+
+private struct ReplyPanHandling {
+    let direction: ReplySwipeDirection
+    let onChanged: (CGFloat) -> Void
+    let onEnded: (Bool) -> Void
+
+    func handle(_ pan: UIPanGestureRecognizer, rules: ReplyPanRules) {
+        // Window coordinates do not move with the bubble's offset.
+        let translation = pan.translation(in: nil)
+        switch pan.state {
+        case .began:
+            rules.isTracking = true
+            DuduLog.record("chat.reply.begin")
+            onChanged(direction.sign * translation.x)
+        case .changed:
+            onChanged(direction.sign * translation.x)
+        case .ended, .cancelled, .failed:
+            guard rules.isTracking else { return }
+            rules.isTracking = false
+            let completed = pan.state == .ended
+            DuduLog.record(
+                "chat.reply.end", geometry: ["dragX": translation.x, "dragY": translation.y],
+                state: completed ? "ended" : "cancelled"
+            )
+            if completed { onChanged(direction.sign * translation.x) }
+            onEnded(completed)
+        default:
+            break
+        }
+    }
+}
+
+@available(iOS 18.0, *)
 private struct ReplyPanGesture: UIGestureRecognizerRepresentable {
+    typealias Coordinator = ReplyPanRules
+
     let enabled: Bool
     let direction: ReplySwipeDirection
     let onChanged: (CGFloat) -> Void
     let onEnded: (Bool) -> Void
 
-    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator { Coordinator(direction: direction) }
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> ReplyPanRules { ReplyPanRules(direction: direction) }
 
     func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
         let pan = UIPanGestureRecognizer()
@@ -556,70 +655,6 @@ private struct ReplyPanGesture: UIGestureRecognizerRepresentable {
     }
 
     func handleUIGestureRecognizerAction(_ pan: UIPanGestureRecognizer, context: Context) {
-        // Window coordinates do not move with the bubble's offset.
-        let translation = pan.translation(in: nil)
-        switch pan.state {
-        case .began:
-            context.coordinator.isTracking = true
-            DuduLog.record("chat.reply.begin")
-            onChanged(direction.sign * translation.x)
-        case .changed:
-            onChanged(direction.sign * translation.x)
-        case .ended, .cancelled, .failed:
-            guard context.coordinator.isTracking else { return }
-            context.coordinator.isTracking = false
-            let completed = pan.state == .ended
-            DuduLog.record(
-                "chat.reply.end", geometry: ["dragX": translation.x, "dragY": translation.y],
-                state: completed ? "ended" : "cancelled"
-            )
-            if completed { onChanged(direction.sign * translation.x) }
-            onEnded(completed)
-        default:
-            break
-        }
-    }
-
-    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
-        var isTracking = false
-        var direction: ReplySwipeDirection
-
-        init(direction: ReplySwipeDirection) {
-            self.direction = direction
-            super.init()
-        }
-
-        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return false }
-            let velocity = pan.velocity(in: nil)
-            let accepted = direction.sign * velocity.x > abs(velocity.y) * 1.5
-            if !accepted {
-                DuduLog.record(
-                    "chat.reply.reject", geometry: ["dragVelocityX": velocity.x, "dragVelocityY": velocity.y],
-                    state: "direction"
-                )
-            }
-            return accepted
-        }
-
-        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-            // Code blocks and tables have their own horizontal scrolling. Let a touch starting inside them stay there.
-            var current = touch.view
-            while let view = current, view !== gestureRecognizer.view {
-                if let scroll = view as? UIScrollView {
-                    let width = scroll.bounds.width - scroll.adjustedContentInset.left - scroll.adjustedContentInset.right
-                    if scroll.isScrollEnabled && scroll.contentSize.width > width + 1 { return false }
-                }
-                current = view.superview
-            }
-            return true
-        }
-
-        func gestureRecognizer(
-            _ gestureRecognizer: UIGestureRecognizer,
-            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
-        ) -> Bool {
-            otherGestureRecognizer.view is UIScrollView
-        }
+        ReplyPanHandling(direction: direction, onChanged: onChanged, onEnded: onEnded).handle(pan, rules: context.coordinator)
     }
 }

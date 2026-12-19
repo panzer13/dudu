@@ -26,8 +26,7 @@
 //       Writes at once. file 'USER' (preferences) or 'MEMORY' (facts and decisions, the default). supersedes = the id of an
 //       active entry (m3, u2): it must exist, the new entry goes into its file and it is marked superseded in place. src =
 //       'turn:<id>' (or a list): where it came from, it must be the owner's own words, so at least one owner turn or 'owner'
-//       (default: the latest owner turn). Refused with needs_clarification: text that looks like a password, key, token or card
-//       number (secrets.mjs lists the patterns; the value is never echoed), text over 800 characters or containing <!-- or -->,
+//       (default: the latest owner turn). Refused with needs_clarification: text over 800 characters or containing <!-- or -->,
 //       an unknown supersedes, a source that is not the owner's conversation (sessions, connectors), a file over its budget.
 //       -> { record: { id, file, since, status, src, text }, superseded? }; the same text twice is a no_op.
 //   context()                                                 sync
@@ -41,7 +40,7 @@
 //       lists what would go: the raw turns, the entries that cite them, lines of the day's flow, review items, skills, staged notes
 //       and the search index rows. preview: false deletes all of it, then rebuilds the index and compacts the file. A record
 //       source also takes the turns it cites. -> a preview { preview: true, turns, entries, logLines, skills, reviews, staged,
-//       indexRows, counts, next } (each list shows at most 50 items with short excerpts, secrets blanked; `counts` are the true
+//       indexRows, counts, next } (each list shows at most 50 items with short excerpts; `counts` are the true
 //       numbers), a deletion { preview: false, deleted: { turns, indexRows, entries, logLines, skills, reviews, staged } }.
 //       DSH's own conversation log (and its compaction summary) is outside this library: the caller has to deal with it.
 //   records({ file?, status?, q? })                           sync     -> { records: [{ id, file, since, status, src, text }], total, budget }
@@ -53,7 +52,6 @@
 //   close()
 import { join } from 'node:path';
 import { checkEntryText, CURATED, curatedOf, dayOf, EntryTextError, FileError, findEntry, createFiles, nextId, parseCurated, renderContext, renderEntry, serializeCurated, stripComments } from './files.mjs';
-import { redact } from './secrets.mjs';
 import { createSkills } from './skills.mjs';
 import { createTidy, flowLine, turnRefs, WORD } from './tidy.mjs';
 import { CONVERSATION, createTurns, MAX_TURN_CHARS, queryTerms, SchemaTooNew } from './turns.mjs';
@@ -77,7 +75,7 @@ class Missing extends Error {}
 
 const normText = (text) => String(text).toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
 const excerpt = (text, max = 60) => {
-  const flat = redact(text).replace(/\s+/g, ' ').trim();
+  const flat = text.replace(/\s+/g, ' ').trim();
   return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 };
 const success = (extra) => ({ outcome: 'success', ...extra });

@@ -1,7 +1,6 @@
 // The collector's tool arguments: the schema shown to the model and the check at the write boundary come from the same definition.
 import * as z from 'zod/v4';
 import { KINDS, RECORD_LIMITS as L } from './records.mjs';
-import { redact } from '../memory/secrets.mjs';
 
 export const COLLECTOR_SUBMIT = 'collector_submit';
 const text = (max) => z.string().max(max).describe(`At most ${max} characters.`);
@@ -57,7 +56,7 @@ export function checkCollectorResult(value) {
   return checked.success ? { ok: true, value: checked.data } : {
     ok: false, code: 'invalid_arguments',
     errors: checked.error.issues.slice(0, 20).map((issue) => ({
-      path: issue.path.map(String).join('.') || '$', message: redact(issue.message),
+      path: issue.path.map(String).join('.') || '$', message: issue.message,
     })),
   };
 }

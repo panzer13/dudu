@@ -8,10 +8,11 @@
 import { randomUUID } from 'node:crypto';
 import { createDshContentSearch } from './session-search.mjs';
 import { withAbort } from '../../providers/async.mjs';
-import { readSessionHistory } from '../../dsh-session-history.mjs';
+import { readSessionHistory, scanSessionHistory } from '../../dsh-session-history.mjs';
 import { isHarness } from '../../providers/catalog.mjs';
 import { createReplyStream } from './reply-stream.mjs';
 import { createSessionFacts } from './session-facts.mjs';
+import { dshModelCatalog } from '../../dudu-plugin/dsh-compat.mjs';
 
 const textOf = (content) => (typeof content === 'string' ? content : (Array.isArray(content) ? content : []).filter((block) => block?.type === 'text').map((block) => block.text).join('\n'));
 
@@ -78,6 +79,14 @@ export function approvalText(request) {
   return `${said}\n回复“允许”放开这一次，其他回复都不放开。`;
 }
 
+export async function nativeSessionDefaults(driver, agent, { cwd, model, reasoningEffort }) {
+  if (!driver?.configuration) return null;
+  const access = agent === 'claude' ? { access: 'workspace-write' } : {};
+  if (model && reasoningEffort) return { model, effort: reasoningEffort, ...access };
+  const configured = await driver.configuration({ cwd, timeoutMs: 2400, ...(model && model !== 'default' ? { model } : {}) });
+  return { model: model ?? configured.model, effort: configured.effort, ...access };
+}
+
 export function createDshSessions(ctx, { hidden = () => false, nativeDefaults, cacheFile, diagnostics, historyFacts } = {}) {
   const service = (name) => {
     let found;
@@ -96,6 +105,8 @@ export function createDshSessions(ctx, { hidden = () => false, nativeDefaults, c
     diagnostics,
     controller: () => service('sessionController'),
     query: () => optional('sessionQuery'),
+    persistence: () => optional('sessionPersistence'),
+    live: (id) => optional('sessions')?.get(id),
     watch: (receive) => ctx.on?.('session/event', (session, event) => {
       if (!session?.id) return;
       if (['user/message', 'assistant/message', 'session/title'].includes(event.type)) catalogDirty = true;
@@ -111,6 +122,7 @@ export function createDshSessions(ctx, { hidden = () => false, nativeDefaults, c
   let cachedCatalog;
   let restoredCatalog = false;
   let readingCatalog;
+  const settledDefaults = new Map(); // sessionId -> { access?: boolean, model?: boolean } permanently ineligible once firstInput exists
   const catalogLifetime = new AbortController();
   async function catalogItems(refresh, signal) {
     await contentSearch.ready;
@@ -142,34 +154,75 @@ export function createDshSessions(ctx, { hidden = () => false, nativeDefaults, c
     async close() {
       catalogLifetime.abort();
       await readingCatalog?.catch(() => {});
+      settledDefaults.clear();
       if (!historyFacts) await facts.close();
       await contentSearch.close();
     },
     /** Repair only defaults Dudu originally wrote, before any user input or later owner selection. */
     async repairDefaults(sessionId, initial, { access = false, model = false } = {}) {
-      if (!nativeDefaults || initial?.provider !== 'claude' || optional('agents')?.get(sessionId)?.status === 'running') return;
-      const inspect = () => inspectSession(sessionId);
-      const eligible = ({ events }) => {
-        const firstInput = events.find((event) => event.type === 'user/message' && (event.data?.message?.source ?? event.data?.source)?.kind === 'user');
+      const done = settledDefaults.get(sessionId);
+      const wantAccess = access && initial?.access === 'read-only' && !done?.access;
+      const wantModel = model && initial?.model === 'default' && !done?.model;
+      if (!nativeDefaults || initial?.provider !== 'claude' || (!wantAccess && !wantModel)
+        || optional('agents')?.get(sessionId)?.status === 'running') return;
+      const markSettled = (field) => {
+        const entry = settledDefaults.get(sessionId) ?? {};
+        entry[field] = true;
+        settledDefaults.delete(sessionId);
+        settledDefaults.set(sessionId, entry);
+        if (settledDefaults.size > 512) settledDefaults.delete(settledDefaults.keys().next().value);
+      };
+      const eligibleOf = ({ firstInput, permission, selection }) => {
         if (!firstInput) return null;
-        const permission = events.findLast((event) => event.type === 'permission/preset');
-        const selection = events.findLast((event) => event.type === 'model/selection');
         return {
           permission, selection,
-          access: access && initial.access === 'read-only' && permission?.seq < firstInput.seq && permission.data.preset === 'read-only',
-          model: model && initial.model === 'default' && selection?.seq < firstInput.seq && selection.data.provider === 'claude' && selection.data.model === 'default',
+          access: wantAccess && permission?.seq < firstInput.seq && permission.data.preset === 'read-only',
+          model: wantModel && selection?.seq < firstInput.seq && selection.data.provider === 'claude' && selection.data.model === 'default',
         };
       };
-      const before = eligible(await inspect());
-      if (!before?.access && !before?.model) return;
+      const inspect = async () => {
+        let firstInput;
+        let permission;
+        let selection;
+        const consume = (events) => {
+          for (const event of events) {
+            if (!firstInput && event.type === 'user/message' && (event.data?.message?.source ?? event.data?.source)?.kind === 'user') firstInput = event;
+            if (event.type === 'permission/preset') permission = event;
+            if (event.type === 'model/selection') selection = event;
+            if (firstInput) {
+              const maybe = eligibleOf({ firstInput, permission, selection });
+              if (!maybe.access && !maybe.model) return true;
+            }
+          }
+          return false;
+        };
+        const scanned = await scanSessionHistory({
+          id: sessionId, persistence: () => optional('sessionPersistence'), live: (id) => optional('sessions')?.get(id),
+          direction: 'forward', visit: consume,
+        });
+        if (!scanned) consume((await inspectSession(sessionId)).events);
+        return eligibleOf({ firstInput, permission, selection });
+      };
+      const before = await inspect();
+      if (!before) return;
+      if (wantAccess && !before.access) markSettled('access');
+      if (wantModel && !before.model) markSettled('model');
+      if (!before.access && !before.model) return;
       const agent = optional('agents')?.get(sessionId);
       const defaults = await nativeDefaults('claude', { cwd: initial.cwd ?? agent?.session?.header?.cwd });
       if (!defaults || optional('agents')?.get(sessionId)?.status === 'running') return;
-      const current = eligible(await inspect());
-      if (before.access && current?.access && current.permission.seq === before.permission.seq && defaults.access) await this.setAccess(sessionId, defaults.access);
-      if (before.model && current?.model && current.selection.seq === before.selection.seq && defaults.model) await this.selectModel(sessionId, {
-        provider: 'claude', model: defaults.model, ...(defaults.effort ? { reasoningEffort: defaults.effort } : {}),
-      });
+      const current = await inspect();
+      if (!current) return;
+      if (before.access && current.access && current.permission.seq === before.permission.seq && defaults.access) {
+        await this.setAccess(sessionId, defaults.access);
+        markSettled('access');
+      }
+      if (before.model && current.model && current.selection.seq === before.selection.seq && defaults.model) {
+        await this.selectModel(sessionId, {
+          provider: 'claude', model: defaults.model, ...(defaults.effort ? { reasoningEffort: defaults.effort } : {}),
+        });
+        markSettled('model');
+      }
     },
     isRunning: (sessionId) => optional('agents')?.get(sessionId)?.status === 'running',
     projects: () => (optional('workspaceRegistry')?.list() ?? []).map((item) => ({ name: item.title, path: item.path, id: item.id })),
@@ -187,6 +240,7 @@ export function createDshSessions(ctx, { hidden = () => false, nativeDefaults, c
 
     async catalog({ query = '', refresh = false, contentIndexOnly = false, signal = AbortSignal.timeout(12_000) } = {}) {
       const controller = service('sessionController');
+      contentSearch.watch();
       await contentSearch.ready;
       const items = await catalogItems(refresh, signal);
       const registry = optional('workspaceRegistry');
@@ -227,8 +281,9 @@ export function createDshSessions(ctx, { hidden = () => false, nativeDefaults, c
           ...(hits.has(id) ? { evidence: { text: hits.get(id) } } : {}),
         };
       });
-      // Prepare every conversation on the first list open, before the owner searches. Later opens reuse durable text and only read changed logs.
-      contentSearch.update(rows, { refresh });
+      if (terms.length && (contentIndexOnly || contentSearch.state().searchable || fallbackSearch || typeof controller.search !== 'function')) {
+        contentSearch.update(rows, { refresh });
+      }
       if (terms.length) hits = new Map([...hits, ...await contentSearch.find(terms)]);
       return rows.map((item) => hits.has(item.id) ? { ...item, evidence: typeof hits.get(item.id) === 'string' ? { text: hits.get(item.id) } : hits.get(item.id) } : item)
         .filter((item) => !terms.length || hits.has(item.id) || terms.every((term) => `${item.title} ${item.cwd} ${item.id}`.toLowerCase().includes(term)));
@@ -258,8 +313,7 @@ export function createDshSessions(ctx, { hidden = () => false, nativeDefaults, c
     },
 
     async models() {
-      const catalog = await service('sessionController').modelCatalog();
-      return { default: catalog.default, groups: catalog.groups.map((group) => ({ id: group.id, models: group.models.map((model) => ({ id: model.id })) })) };
+      return dshModelCatalog(ctx);
     },
 
     /** A session in the workspace of `cwd` (the workspace is made when there is none), named `title` in the sidebar. */
@@ -276,8 +330,11 @@ export function createDshSessions(ctx, { hidden = () => false, nativeDefaults, c
      * Claude; so the default is put back. A session that is on the model already is left alone.
      */
     async selectModel(sessionId, { provider, model, reasoningEffort }) {
-      const options = optional('agents')?.get(sessionId)?.options;
-      if (options?.provider === provider && options?.model === model && (reasoningEffort === undefined || options.reasoningEffort === reasoningEffort)) return;
+      // What the session is on now (its recorded selection), not what it was created with: a conversation switched to another
+      // agent and back to its first model would otherwise be told it is there already.
+      const agent = optional('agents')?.get(sessionId);
+      const current = typeof agent?.model?.current === 'function' ? agent.model.current() : agent?.options;
+      if (current?.provider === provider && current?.model === model && (reasoningEffort === undefined || current.reasoningEffort === reasoningEffort)) return;
       const defaults = optional('agentDefaultModel');
       const previous = defaults?.currentSelection?.();
       try {

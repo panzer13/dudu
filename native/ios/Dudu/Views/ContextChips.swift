@@ -34,6 +34,7 @@ struct ContextChipLabel<Icon: View>: View {
     var showsChevron = false
     var maxTextWidth: CGFloat? = nil
     var iconOnly = false
+    var detail: String? = nil
     @ViewBuilder var icon: () -> Icon
 
     var body: some View {
@@ -45,6 +46,11 @@ struct ContextChipLabel<Icon: View>: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .frame(maxWidth: maxTextWidth)
+                if let detail, !detail.isEmpty {
+                    Text(detail)
+                        .font(.system(size: 13))
+                        .foregroundStyle(DuduStyle.muted)
+                }
             }
             if showsChevron && !iconOnly {
                 Image("ContextChevron")

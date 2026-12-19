@@ -39,6 +39,7 @@ struct RevealSwipeRow<Content: View>: View {
     let isRevealed: Bool
     let onReveal: (Bool) -> Void
     var event = "row.swipe"
+    var bottomSpacing: CGFloat = 0
     @ViewBuilder let content: () -> Content
 
     @State private var offset: CGFloat = 0
@@ -59,8 +60,7 @@ struct RevealSwipeRow<Content: View>: View {
             .compositingGroup()
             .offset(x: offset)
             .background { blocks }
-            .onGeometryChange(for: CGSize.self) { $0.size } action: { size = $0 }
-            .gesture(SwipeRowPanGesture(
+            .swipeRowPanGesture(
                 event: event, enabled: enabled && !isCompleting && (completion != nil || !trailing.isEmpty),
                 allowsCompletion: completion != nil || isRevealed,
                 onBegan: { start = offset },
@@ -77,7 +77,9 @@ struct RevealSwipeRow<Content: View>: View {
                         settle(end)
                         onReveal(end != 0)
                     }
-                }))
+                })
+            .padding(.bottom, bottomSpacing)
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { size = $0 }
             // The row keeps its own height while its band closes over it, towards the middle.
             .fixedSize(horizontal: false, vertical: true)
             .frame(height: isCompleting ? (collapsed ? 0 : size.height) : nil, alignment: .center)

@@ -682,18 +682,34 @@ test('a linked session that is no longer in the list is looked for in a fresh li
   const codex = await codexFake({ threads: [] });
   let clock = Date.parse('2026-11-17T10:00:00.000Z');
   const { service, stored, links } = await setup(t, { now: () => clock, codex: { id: 'codex', name: 'Codex', command: 'codex', spawnProcess: codex.spawnProcess } });
-  stored.set('session-gone', { header: { id: 'session-gone' }, events: [] });
-  links.record({ route: 'claude', nativeSessionId: 'vanished', sessionId: 'session-gone' });
+  for (const [sessionId, route, nativeSessionId] of [
+    ['session-gone-claude-1', 'claude', 'vanished-c1'],
+    ['session-gone-claude-2', 'claude', 'vanished-c2'],
+    ['session-gone-codex-1', 'codex', 'vanished-x1'],
+    ['session-gone-codex-2', 'codex', 'vanished-x2'],
+  ] as const) {
+    stored.set(sessionId, { header: { id: sessionId }, events: [] });
+    links.record({ route, nativeSessionId, sessionId });
+  }
+  const allMissing = ['session-gone-claude-1', 'session-gone-claude-2', 'session-gone-codex-1', 'session-gone-codex-2'];
   for (let step = 0; step < 8; step++) {
-    assert.deepEqual(await service.sync({ sessionIds: ['session-gone'] }), { updated: [] });
+    assert.deepEqual(await service.sync({ sessionIds: allMissing }), { updated: [] });
     clock += 4000;
   }
-  assert.equal(codex.state.starts, 2, 'one listing, and one more to look for it: not one for each of the eight');
-  assert.equal(warnings.filter((line) => /Could not synchronize/.test(line)).length, 1, 'and the log says so once, not eight times');
+  assert.equal(codex.state.starts, 1, 'initial listing covers all missing links without spawning Codex again per vanished session');
+  assert.equal(warnings.filter((line) => /Could not synchronize/.test(line)).length, 4, 'and the log says so once per vanished session, not eight times');
+  // After LOOKUP_EVERY, syncing only missing Claude sessions must never spawn Codex.
   clock += 3 * 60_000;
-  await service.sync({ sessionIds: ['session-gone'] });
+  await service.sync({ sessionIds: ['session-gone-claude-1', 'session-gone-claude-2'] });
+  // Note: the background LIST_TTL refresh from scan({ refresh: false }) will run once settled; check before that or let all missing run together:
   await service.settled();
-  assert.ok(codex.state.starts > 2 && codex.state.starts <= 4, `a few minutes on it is looked for again (${codex.state.starts})`);
+  const afterClaude = codex.state.starts;
+  assert.equal(afterClaude, 2, 'at most one background Codex refresh after CODEX_LIST_TTL');
+  // Syncing multiple missing Codex sessions in one pass coalesces to at most one Codex listing per LOOKUP_EVERY window.
+  clock += 3 * 60_000;
+  await service.sync({ sessionIds: allMissing });
+  await service.settled();
+  assert.equal(codex.state.starts, 3, `multiple vanished Codex and Claude links share one Codex refresh (${codex.state.starts})`);
 });
 
 // A thread of a gigabyte answers `thread/read` with a hundred megabytes of JSON. The background reads (the search, a preview) take its newest turns instead.

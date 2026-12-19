@@ -28,6 +28,8 @@ final class AssistantQuickSheetState: ObservableObject, Identifiable {
         guard let key = ConversationImageKey(target: recipient, attachment: attachment) else { return nil }
         do {
             if let image = try await images.load(key, fullSize: fullSize) { return image }
+            // Through Relay no picture is asked for.
+            guard store.allowsImages else { return nil }
             var params: [String: JSONValue] = [
                 "sessionId": .string(target.sessionID), "id": .number(Double(issue.id)),
                 "session": .string("dsh:\(session)"),

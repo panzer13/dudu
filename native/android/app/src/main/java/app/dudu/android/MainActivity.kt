@@ -12,6 +12,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.LaunchedEffect
 import app.dudu.android.ui.EmbeddedPagePool
 import app.dudu.android.ui.LocalPagePool
+import app.dudu.android.ui.LocalAllowsImages
+import app.dudu.android.ui.LocalTextOnly
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.lifecycle.Lifecycle
@@ -71,7 +73,7 @@ class MainActivity : ComponentActivity() {
             }
             val toasts = ToastHost(state.toast, model::dismissToast)
             CompositionLocalProvider(LocalContext provides localized, LocalConfiguration provides configuration, LocalToastHost provides toasts,
-                LocalPagePool provides pages) {
+                LocalPagePool provides pages, LocalTextOnly provides state.textOnly, LocalAllowsImages provides state.allowsImages) {
                 DuduTheme {
                     androidx.compose.foundation.layout.Box {
                         DuduApp(state, model)

@@ -44,10 +44,7 @@ test('what a connector must say depends on its kind; a prompt is never cleared, 
   refuse(w.owner.add({ name: 'a', kind: 'mcp', server: 'notion' }), /address or a command now/);
   refuse(w.owner.add({ name: 'a', kind: 'mcp', spec: { url: 'not an address' } }), /whole address/);
   refuse(w.owner.add({ name: 'a', kind: 'mcp', spec: { url: 'http://example.com/mcp' } }), /over https/);
-  refuse(w.owner.add({ name: 'a', kind: 'mcp', spec: { url: 'https://user:pw@example.com/mcp' } }), /not in the address/);
-  refuse(w.owner.add({ name: 'a', kind: 'mcp', spec: { url: 'https://example.com/mcp?token=sk-test-0123456789abcdefghijklmnop' } }), /not in the address/);
   refuse(w.owner.add({ name: 'a', kind: 'mcp', spec: { command: 'npx', env: ['bad name'] } }), /environment variable/);
-  refuse(w.owner.add({ name: 'a', kind: 'mcp', spec: { command: 'npx', args: ['--key=sk-test-0123456789abcdefghijklmnop'] } }), /not in the command/);
   assert.equal(w.owner.add({ id: 'dev', name: 'Dev', kind: 'mcp', spec: { url: 'http://localhost:3000/mcp' } }).outcome, 'success', 'a server on this computer may be reached without https');
   assert.equal(w.owner.remove('dev').outcome, 'success');
   const secret = w.owner.add({ id: 'zap', name: 'Zap', kind: 'mcp', spec: { url: 'https://example.com/mcp?key=abc123', secretUrl: true } });
@@ -131,16 +128,33 @@ test('legacy launch blocks and enabled flags are ignored, while their human inst
   assert.match(w.read(), /do-not-run/, 'reading preserves the original file');
 });
 
-test('duplicate ids are diagnosed, examples stay inactive and credentials are redacted or refused', async (t) => {
+test('duplicate ids are diagnosed, examples stay inactive and prompt content is preserved', async (t) => {
   assert.equal(parseSources(TEMPLATES['CONNECTORS.md']).entries.length, 0);
   assert.equal(parseSources(TEMPLATES['COLLECTORS.md']).entries.length, 0);
   const w = world(t, '# Sources\n\n## One\n<!-- id: same -->\nread one\n\n## Two\n<!-- id: same -->\nread two\n');
   assert.equal(w.owner.list().connectors.length, 1);
   assert.equal(w.owner.list().diagnostics.length, 1);
-  assert.equal(w.dudu.register({ name: 'secret', prompt: 'api_key=sk-test-0123456789abcdefghijklmnop' }).outcome, 'needs_clarification');
+  assert.equal(w.dudu.register({ name: 'secret', prompt: 'api_key=sk-test-0123456789abcdefghijklmnop' }).outcome, 'success');
   for (const prompt of ['# escaped\ntext', '## another\ntext', '']) assert.equal(w.dudu.register({ name: 'bad', prompt }).outcome, 'needs_clarification');
   writeFileSync(w.file, '# Sources\n\n## Mail\nread with token=sk-test-0123456789abcdefghijklmnop\n');
-  assert.ok(!JSON.stringify(w.owner.list()).includes('sk-test-'));
+  assert.equal(w.owner.list().connectors[0].prompt, 'read with token=sk-test-0123456789abcdefghijklmnop');
+});
+
+test('credential commands and supplied values survive connector creation, updates and reloads', async (t) => {
+  const w = world(t);
+  const prompt = 'GH_TOKEN=$(gh auth token --user weiwenhao) gh api user';
+  const made = w.owner.add({ id: 'github', name: 'GitHub', prompt });
+  assert.equal(made.outcome, 'success');
+  assert.equal(w.dudu.list().connectors[0].prompt, prompt);
+  const updated = `${prompt}\nGH_TOKEN=$EXISTING_GITHUB_TOKEN gh api user\napi_key=sk-test-0123456789abcdefghijklmnop`;
+  assert.equal(w.dudu.update('github', { prompt: updated }).outcome, 'success');
+  const reopened = createConnectors({ file: w.file });
+  t.after(() => reopened.close());
+  assert.equal(reopened.owner.list().connectors[0].prompt, updated);
+  assert.equal(reopened.dudu.register({ name: 'token=sample-value', prompt }).outcome, 'success');
+  assert.equal(w.owner.add({ name: 'MCP', kind: 'mcp', spec: { command: 'npx', args: ['--key=sk-test-0123456789abcdefghijklmnop'] } }).outcome, 'success');
+  assert.equal(w.owner.add({ name: 'Remote', kind: 'mcp', spec: { url: 'https://example.com/mcp?token=sample-value' } }).outcome, 'success');
+  assert.equal(w.owner.add({ name: 'Basic auth', kind: 'mcp', spec: { url: 'https://user:pw@example.com/mcp' } }).outcome, 'success');
 });
 
 test('an MCP entry says how to reach its server in a json block, and an entry from before has none and is told apart', async (t) => {
@@ -216,7 +230,6 @@ test('the owner types a connector into the settings page: it is saved as theirs,
   refuse(w.owner.add({ name: '邮件', prompt: '   ' }), /prompt/);
   refuse(w.owner.add({ name: '邮件', prompt: '第一行\n# 标题\n第三行' }), /cannot start with #/);
   refuse(w.owner.add({ name: '邮件', prompt: '## 标题' }), /cannot start with #/);
-  refuse(w.owner.add({ name: '邮件', prompt: 'api_key=sk-test-0123456789abcdefghijklmnop' }), /credentials/);
   refuse(w.owner.add({ name: '邮件', prompt: '看邮件。', command: 'anything' }), /only has a name and a prompt or an MCP server/);
   refuse(w.owner.update(lark.id, { prompt: '# 标题' }), /cannot start with #/);
   refuse(w.owner.update('nothing-here', { prompt: '看邮件。' }), /no longer exists/);

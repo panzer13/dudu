@@ -33,6 +33,24 @@ final class ReadRecoveryTests: XCTestCase {
     }
 
     @MainActor
+    func testAReadCanStopRetryingForAnUnavailableResource() async {
+        var attempts = 0
+        var waits: [Duration] = []
+        do {
+            let _: String = try await ReadRecovery.read(while: { true }, wait: { waits.append($0) },
+                shouldRetry: { ($0 as? DuduFailure) != .remote("NOT_FOUND") }) {
+                    attempts += 1
+                    throw DuduFailure.remote("NOT_FOUND")
+                }
+            XCTFail("Expected the unavailable resource error")
+        } catch {
+            XCTAssertEqual(error as? DuduFailure, .remote("NOT_FOUND"))
+        }
+        XCTAssertEqual(attempts, 1)
+        XCTAssertTrue(waits.isEmpty)
+    }
+
+    @MainActor
     func testSwitchingTargetsStopsBeforeAnotherRequest() async {
         var current = true
         var attempts = 0

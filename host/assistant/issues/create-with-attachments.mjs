@@ -1,6 +1,6 @@
 /** Keep creation attachments before assignment, so the first turn cannot start with text alone. */
-export async function createWithAttachments({ fields, add, prepare, assign }) {
-  const made = await add(prepare ? { ...fields, agent: null } : fields);
+export async function createWithAttachments({ fields, selection, add, prepare, assign }) {
+  const made = await add(prepare ? { ...fields, agent: null } : fields, prepare ? undefined : selection);
   if (made?.outcome !== 'success' || !made.issue || !prepare) return made;
   try {
     const saved = await prepare(made.issue);
@@ -10,6 +10,6 @@ export async function createWithAttachments({ fields, add, prepare, assign }) {
     return { ...made, attachmentsFailed: true };
   }
   if (!fields.agent) return made;
-  const assigned = await assign(made.issue.id, fields.agent);
+  const assigned = await assign(made.issue.id, fields.agent, selection);
   return { ...assigned, issue: assigned?.issue ?? made.issue };
 }

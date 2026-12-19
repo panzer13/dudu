@@ -1,0 +1,28 @@
+--- a/dist/shared/same-directory.js
++++ b/dist/shared/same-directory.js
+@@ -13,9 +13,22 @@
+ /** The same directory, spelled or linked differently. */
+ export function sameDirectory(left, right, platform = process.platform) {
+     const paths = platform === "win32" ? path.win32 : path.posix;
+-    // agy 1.5.0 reports Windows session/list cwd as /D:/path. Only remove
+-    // that URI-style drive prefix on Windows; POSIX paths remain literal.
+-    const normalize = (dir) => platform === "win32" && /^\/[A-Za-z]:\//u.test(dir) ? dir.slice(1) : dir;
++    // agy 1.5.0 reports Windows session/list cwd as /D:/path, percent-encoded when the
++    // directory has non-ASCII characters (dudu #21, 2026-12-02). Decode first so the
++    // comparison sees the real characters, then remove that URI-style drive prefix on
++    // Windows; POSIX paths remain literal. A literal "%" that is not valid percent-encoding
++    // is kept as-is.
++    const normalize = (dir) => {
++        if (platform !== "win32") return dir;
++        let decoded = dir;
++        try {
++            decoded = decodeURIComponent(dir);
++        }
++        catch {
++            // not valid percent-encoding: keep the original text
++        }
++        return /^\/[A-Za-z]:\//u.test(decoded) ? decoded.slice(1) : decoded;
++    };
+     const a = normalize(left);
+     const b = normalize(right);
+     return paths.resolve(a) === paths.resolve(b) || real(a, paths) === real(b, paths);

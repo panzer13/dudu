@@ -33,9 +33,9 @@ struct NativeSettingsToolbarActions: View {
     var body: some View {
         if let model = displayedModel ?? navigator.current, model.hasToolbarActions {
             HStack(spacing: 8) {
-                if let save = model.page?.save, model.page?.saveWhenChanged != true || model.isChanged || model.busy {
+                if let save = model.page?.save {
                     if usesGlass {
-                        saveButton(save, model: model).buttonStyle(DuduGlassCapsuleButtonStyle())
+                        saveButton(save, model: model).buttonStyle(DuduGlassButtonStyle())
                     } else {
                         saveButton(save, model: model)
                     }
@@ -55,7 +55,8 @@ struct NativeSettingsToolbarActions: View {
     }
 
     private func saveButton(_ save: SettingsButton, model: SettingsPageModel) -> some View {
-        Button {
+        let size = usesGlass ? DuduLayout.toolbarButtonSize : 20
+        return Button {
             Task {
                 if await model.act(save.act, form: true, using: store, report: report),
                    navigator.current?.id == model.id {
@@ -67,12 +68,16 @@ struct NativeSettingsToolbarActions: View {
                 if model.busy || model.isPreviewing {
                     DuduLoadingRing(color: DuduStyle.ink)
                 } else {
-                    Text(save.title).font(.system(size: 15, weight: .medium))
+                    DuduBarGlyph(.check).frame(width: 20, height: 20)
                 }
             }
-            .frame(minWidth: 44, minHeight: 44)
+            .frame(width: size, height: size)
+            .contentShape(Circle())
         }
-        .disabled(!model.canSave || store.status != .connected)
+        .controlSize(.small)
+        .buttonBorderShape(.circle)
+        .disabled(!model.canSave || store.status != .connected
+                  || model.page?.saveWhenChanged == true && !model.isChanged)
         .accessibilityLabel(save.title)
         .accessibilityIdentifier("settings.save")
     }
@@ -741,17 +746,10 @@ private struct SettingsPageView: View {
                 if let color = shown?.color.flatMap(Color.init(settingsHex:)) {
                     Circle().fill(color).frame(width: 12, height: 12)
                 }
-                VStack(alignment: .trailing, spacing: 3) {
-                    Text(shown?.title ?? "")
-                        .font(.system(size: 15))
-                        .lineLimit(1)
-                    // The group's name is dropped when the model's own name already starts with it ("DeepSeek" under "DeepSeek Flash").
-                    if row.id == "model", let source = shown?.subtitle, let name = shown?.title,
-                       !name.lowercased().hasPrefix(source.lowercased()) {
-                        Text(source).font(.system(size: 13)).lineLimit(1)
-                    }
-                }
-                .foregroundStyle(DuduStyle.muted)
+                Text(shown?.title ?? "")
+                    .font(.system(size: 15))
+                    .lineLimit(1)
+                    .foregroundStyle(DuduStyle.muted)
                 Image(systemName: "chevron.up.chevron.down")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(DuduStyle.muted.opacity(0.7))
@@ -775,13 +773,20 @@ private struct SettingsPageView: View {
     private func optionButton(_ option: SettingsOption, row: SettingsItem, selected: String) -> some View {
         Button { choose(row, option) } label: {
             if option.id == selected {
-                Label { Text(option.title) } icon: { Image(systemName: "checkmark") }
+                Label { optionTitle(option) } icon: { Image(systemName: "checkmark") }
             } else if let color = option.color.flatMap(Color.init(settingsHex:)) {
-                Label { Text(option.title) } icon: { Image(uiImage: Self.swatch(UIColor(color))).renderingMode(.original) }
+                Label { optionTitle(option) } icon: { Image(uiImage: Self.swatch(UIColor(color))).renderingMode(.original) }
             } else {
-                Text(option.title)
+                optionTitle(option)
             }
         }
+    }
+
+    /// The name and, as the line under it, the catalog's label of a model.
+    @ViewBuilder
+    private func optionTitle(_ option: SettingsOption) -> some View {
+        Text(option.title)
+        if let badge = option.badge { Text(badge.label) }
     }
 
     private static func swatch(_ color: UIColor) -> UIImage {

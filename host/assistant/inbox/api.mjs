@@ -11,7 +11,8 @@
 //   done { id | ids } / delete { id | ids } / restore { id | ids }     one record, or up to 200 at once -> { outcome, changed, record? }
 //            The owner's marks, on a record that has no issue: dealt with by themselves (listed under Handled, no issue needed), wrong (in no
 //            list; the row is kept, so the same message is not collected again). `restore` takes a mark off: a deleted record is back where it was, a
-//            handled one is waiting again.
+//            handled one is waiting again, and one shared or made into an issue by mistake is unlinked and waiting again too — the issue it went to
+//            keeps its own note of it; `restore` never touches another issue's activity.
 //   share    { id | ids, issue, to?, note? }  to 'issue' (the default): adds the record to an open issue's activity as a note of the owner's.
 //            to 'session': appends it to the session of that issue as a message to its agent, with where it came from, when and what was around it
 //            (the issue needs an agent and a session: the same checks and the same note in its activity as the owner's own message to the agent);
@@ -89,7 +90,7 @@ export function sessionMessage(records, name, budget = MESSAGE_CHARS) {
     if (record.from) head.push(`发送人：${cut(record.from, 100)}`);
     const at = stamp(record.at ?? record.collectedAt);
     if (at) head.push(`时间：${at}`);
-    head.push(`来源：${[name(record), record.sourceId, record.url].filter(Boolean).join(' · ')}`);
+    head.push(`来源：${[name(record), record.sourceId].filter(Boolean).join(' · ')}`);
     const parts = [head.join('\n')];
     if (record.text) parts.push(cut(record.text, Math.floor(share * 0.7)));
     const around = (record.context ?? []).filter((entry) => entry?.text);
@@ -145,8 +146,9 @@ export function createInboxApi({ issues, collectors = () => null, forward = null
     return got?.record ?? null;
   }
 
-  function list({ tab = 'todo', filter = {}, limit, cursor } = {}) {
+  function list({ tab = 'todo', filter = {}, limit, cursor, summary = false } = {}) {
     if (!TABS.includes(tab)) return needs('Choose todo or done.', 'invalid_tab');
+    if (summary === true) return { outcome: 'success', total: inbox.tabCount(tab), unreadCount: inbox.unreadCount() };
     const span = SPAN[filter?.date?.[0]];
     // Counted back from the hour, so that the request, and with it the list, does not change at every look.
     const since = span ? Math.floor(now() / HOUR) * HOUR - span : undefined;
@@ -263,8 +265,7 @@ export function createInboxApi({ issues, collectors = () => null, forward = null
     if (!fresh.length) return { outcome: 'no_op', message: 'It is in this issue already.' };
     for (const record of fresh) {
       const name = clip(called.get(record.connector) ?? record.connector, 100);
-      const where = record.url ? `\n\n${W.sourceLine(name, record.url)}` : '';
-      const text = `${name}: ${clip(record.title, 300)}${record.text ? `\n\n${clip(record.text, 3000).trimEnd()}` : ''}${where}`;
+      const text = `${name}: ${clip(record.title, 300)}${record.text ? `\n\n${clip(record.text, 3000).trimEnd()}` : ''}`;
       const logged = issues.log(issue.id, {
         kind: 'note', text, actor: 'owner',
         data: { source: 'connector', ref: `${record.connector}:${record.sourceId}`, record: record.id, ...(record.url ? { url: record.url } : {}) },

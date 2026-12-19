@@ -29,8 +29,8 @@ export function Row({ session, selected, terms, now, optionRef, onSelect, onKeyD
       <span className="block truncate text-xs/4 text-muted-foreground" title={session.cwd}>{projectOf(session)} · {when(session.updatedAt, now)}</span>
       {session.evidence?.text && <span className="block truncate text-xs/4 text-muted-foreground"><Highlighted text={searchSnippet(session.evidence.text, terms)} terms={terms} /></span>}
     </span>
-    <AgentLogo agent={agentOf(session)} className="size-4 shrink-0" />
     {session.issue && <span className="shrink-0 rounded-md border px-1.5 text-[11px]/4 text-muted-foreground tabular-nums">{session.issue.ref}</span>}
+    <AgentLogo agent={agentOf(session)} className="size-4 shrink-0" />
     {checked && <Check className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />}
   </button>;
 }

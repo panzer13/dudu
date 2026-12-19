@@ -83,7 +83,9 @@ const ARGUMENTS = Object.freeze({
   'account/getBalance': ['client'],
   'account/getUnnotifiedBonuses': ['client'],
   'pluginManager/inspect': ['spec', 'options'],
+  'pluginManager/listVersions': ['name', 'options'],
   'pluginMarket/search': ['url', 'query'],
+  'forgePanel/reviewLists': ['query'],
   'credentials/describe': ['refs'],
   'commands/list': ['agent', 'agentId'],
   'skills/list': ['request'],
@@ -136,6 +138,19 @@ function validMarketQuery(query) {
     && ownKeys(sort, ['kind', 'id', 'direction'])
     && boundedString(sort.id, 256)
     && ['asc', 'desc'].includes(sort.direction);
+}
+
+function validReviewListsQuery(query) {
+  if (!record(query) || !ownKeys(query, ['repository', 'states', 'order', 'author'])) return false;
+  if (query.repository !== undefined && query.repository !== null) {
+    if (!record(query.repository) || !ownKeys(query.repository, ['host', 'owner', 'name'])
+      || !shortString(query.repository.host, 256) || !shortString(query.repository.owner, 256)
+      || !shortString(query.repository.name, 256)) return false;
+  }
+  if (query.states !== undefined && (!Array.isArray(query.states)
+    || !query.states.every((state) => ['open', 'closed', 'merged'].includes(state)))) return false;
+  if (query.order !== undefined && !['updated', 'newest', 'oldest'].includes(query.order)) return false;
+  return query.author === undefined || query.author === null || boundedString(query.author, 256);
 }
 
 function safeJSON(value, depth = 0) {
@@ -208,6 +223,16 @@ export function allowPageCall(page, endpoint, args, stream = false) {
     && (stream || STREAMS.has(endpoint) || WRITES.has(endpoint) || !READS.has(endpoint))) return false;
   if (!(stream ? STREAMS : READS).has(endpoint) && (stream || !WRITES.has(endpoint))) return false;
   if (!ownKeys(args, ARGUMENTS[endpoint] ?? [])) return false;
+  if (endpoint === 'forgePanel/reviewCount' || endpoint === 'forgePanel/reviewLists') {
+    return (page.kind === 'plugins' || page.kind === 'panel' && page.target === 'forge-review')
+      && (endpoint === 'forgePanel/reviewCount'
+      ? Object.keys(args).length === 0
+      : validReviewListsQuery(args.query));
+  }
+  if (endpoint === 'pluginManager/listVersions') {
+    return page.kind === 'plugins' && shortString(args.name, 256)
+      && (args.options === undefined || record(args.options) && Object.keys(args.options).length === 0);
+  }
   if (WRITES.has(endpoint) && !CONFIG_PAGES.has(page.kind)) return false;
 
   if (THIRD_PARTY_MARKET_READS.has(endpoint)) return CONFIG_PAGES.has(page.kind);
@@ -391,10 +416,15 @@ export function pageStreamItem(page, endpoint, item) {
       };
     }
     if (item?.type === 'projection' && !page.sessionIds.has(item.sessionId)) return undefined;
-    if (page.kind === 'team' && item?.type === 'projection'
-      && ['agentTeam', 'subagentCatalog'].includes(item.key)) {
-      acceptPageResult(page, 'session/projections', { ok: true, value: { values: { [item.key]: item.value } } },
-        { request: { sessionId: item.sessionId } });
+    if (page.kind === 'team' && item?.type === 'projection') {
+      // DSH 0.2.2 and newer: `changes: [{ key, val }]`; 0.2.1: one `key` and `value` per frame.
+      const changes = Array.isArray(item.changes) ? item.changes.filter((change) => change && typeof change === 'object').map((change) => [change.key, change.val])
+        : [[item.key, item.value]];
+      for (const [key, value] of changes) {
+        if (!['agentTeam', 'subagentCatalog'].includes(key)) continue;
+        acceptPageResult(page, 'session/projections', { ok: true, value: { values: { [key]: value } } },
+          { request: { sessionId: item.sessionId } });
+      }
     }
   }
   return item;

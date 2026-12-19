@@ -12,7 +12,7 @@ import { useConnectors } from './use-connectors.js';
 const P = T.settings.connectorsPage;
 const S = P.sheet;
 const C = T.settings.connectors;
-const ORDER = ['here', 'work', 'projects', 'dev', 'web']; // the catalog's groups, in the order they are drawn
+const ORDER = ['ai-native', 'here', 'work', 'projects', 'dev', 'web']; // the catalog's groups, in the order they are drawn (ai-native first, owner 2026-12-02: "放在最前面")
 
 const succeeded = (answer) => ['success', 'no_op'].includes(answer?.outcome);
 const matches = (needle, ...fields) => fields.some((field) => String(field ?? '').toLowerCase().includes(needle));

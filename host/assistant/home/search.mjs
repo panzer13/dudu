@@ -54,8 +54,8 @@ function sessionPage(matches, limit, filters, includeAssistant) {
  * native-board.mjs `boardRow`).
  */
 export function createSearch({ conversations, sessions, inbox, tasks, row: shownAs = (issue) => issue }) {
-  async function findSessions(query, limit, row, ownMessages, filters, includeAssistant) {
-    const listed = await conversations(row, { ownMessages });
+  async function findSessions(query, limit, row, ownMessages, filters, includeAssistant, messagePositions) {
+    const listed = await conversations(row, { ownMessages, messagePositions });
     const entries = listed?.conversations;
     if (!Array.isArray(entries)) throw new Error('The conversation list is not available.');
     if (!query) return sessionPage(entries, limit, filters, includeAssistant);
@@ -103,7 +103,7 @@ export function createSearch({ conversations, sessions, inbox, tasks, row: shown
 
   return {
     /** `row` is what the conversations are shown as (the default one, or the Desktop's whole issue); `ownMessages` is the board's own switch (home/chat-home.mjs). */
-    async query(body = {}, { row = shownAs, ownMessages = true, includeAssistant = true } = {}) {
+    async query(body = {}, { row = shownAs, ownMessages = true, includeAssistant = true, messagePositions = false } = {}) {
       const query = typeof body.q === 'string' ? body.q.trim() : '';
       if (query.length > MAX_QUERY) return { outcome: 'needs_clarification', code: 'invalid_request', message: `The query may have at most ${MAX_QUERY} characters.` };
       if (body.scope !== undefined && !SEARCH_SCOPES.includes(body.scope)) return { outcome: 'needs_clarification', code: 'invalid_request', message: 'Choose sessions, inbox or tasks.' };
@@ -111,7 +111,7 @@ export function createSearch({ conversations, sessions, inbox, tasks, row: shown
       if (!validSearchFilters(body.scope, body.filters)) return { outcome: 'needs_clarification', code: 'invalid_request', message: 'Use the filters for the selected search scope.' };
       const limit = Number.isSafeInteger(body.limit) ? Math.max(1, Math.min(MAX_LIMIT, body.limit)) : DEFAULT_LIMIT;
       const places = {
-        sessions: () => findSessions(query, limit, row, ownMessages, body.filters, includeAssistant),
+        sessions: () => findSessions(query, limit, row, ownMessages, body.filters, includeAssistant, messagePositions),
         inbox: () => findInbox(query, limit, body),
         tasks: () => findTasks(query, limit, body.filters),
       };

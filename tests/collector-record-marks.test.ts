@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { applyRecordMarks, createRecordMarks } from '../host/dudu-plugin/ui/collector/record-marks.js';
+import { shownRead } from '../host/dudu-plugin/ui/collector/shown-read.js';
 
 const NOW = Date.UTC(2026, 10, 10, 12);
 const row = (id: number, extra: any = {}) => ({ id, connector: 'mail', connectorName: 'Mail', at: NOW - id, done: false, issue: null, ...extra });
@@ -63,4 +64,13 @@ test('optimistic moves respect the active tab, filters and loaded page, includin
   marks.begin('inbox/done', [old]);
   assert.deepEqual(shown(marks, page([]), 'done', { date: ['month'] }), []);
   assert.deepEqual(shown(marks, page([row(3, { done: true })], 'next'), 'done').map((item: any) => item.id), [3], 'an older moved row stays beyond the loaded page');
+});
+
+test('asking for the next page keeps the rows on the screen; another tab or filter does not (the white screen at the bottom of the handled tab)', () => {
+  const firstPage = { key: 'done|1', scope: 'done', status: 'ready', value: page([row(1)], 'next') };
+  assert.equal(shownRead(firstPage, 'done|1', 'done'), firstPage, 'its own read is shown');
+  assert.equal(shownRead(firstPage, 'done|2', 'done'), firstPage, 'the first page stays while the longer read is on its way');
+  assert.deepEqual(shownRead(firstPage, 'todo|1', 'todo'), { key: 'todo|1', scope: 'todo', status: 'loading', value: null }, 'another tab says loading');
+  assert.equal(shownRead(firstPage, 'done-filtered|1', 'done-filtered').status, 'loading', 'another filter says loading');
+  assert.equal(shownRead({ key: 'done|1', scope: 'done', status: 'error', value: null }, 'done|2', 'done').status, 'loading', 'a failed read has no rows to keep');
 });

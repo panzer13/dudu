@@ -7,6 +7,8 @@ sealed interface TranscriptRow {
 
     data class Entry(val message: Message) : TranscriptRow {
         override val id = message.id
+        /** The agent switch this message of the owner carried, drawn as one line above it; read with the row, off the UI thread (`conversation.handoff`). */
+        val handoff: Handoff? = if (message.role == "user") Handoff.parse(message.raw.optJSONObject("handoff")) else null
     }
 
     data class Turn(
@@ -31,6 +33,28 @@ sealed interface TranscriptRow {
 
 /** The iPhone's `LiveStatus`: the kind of the latest running call and its detail, or thinking and the first line of the newest paragraph of reasoning. */
 data class LiveStatus(val activity: String, val detail: String)
+
+/** One end of an agent switch: the app's id of the agent (the key of its mark in `agentMarks`) and the name a person knows it by (Claude, ChatGPT, Antigravity), both as the computer sent them. */
+data class HandoffSide(val agent: String, val name: String)
+
+/**
+ * The agent switch that an owner's message carried: the agent before it and the agent now, drawn as one line above that message. The computer puts it on a `user` entry as `handoff`, and only for
+ * an app that declared `conversation.handoff`. It is optional, and anything but two named agents is no handoff: a transcript from an older computer or an older cache has none, and a malformed one
+ * draws no line rather than half of one.
+ */
+data class Handoff(val from: HandoffSide, val to: HandoffSide) {
+    companion object {
+        fun parse(raw: JSONObject?): Handoff? {
+            fun side(key: String): HandoffSide? {
+                val side = raw?.optJSONObject(key)
+                val agent = (side?.opt("agent") as? String)?.trim().orEmpty()
+                val name = (side?.opt("name") as? String)?.trim().orEmpty()
+                return if (agent.isEmpty() || name.isEmpty()) null else HandoffSide(agent, name)
+            }
+            return Handoff(side("from") ?: return null, side("to") ?: return null)
+        }
+    }
+}
 
 sealed interface ProcessMember {
     val id: String

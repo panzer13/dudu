@@ -1,0 +1,81 @@
+--- a/dist/shared/stream-json/session.js
++++ b/dist/shared/stream-json/session.js
+@@ -32,6 +32,7 @@
+     let turnRevision = 0;
+     let observingCancellation = null;
+     let cancellation = null;
++    let stopSettlement;
+     const waitForCancellation = async () => {
+         try {
+             await observingCancellation?.result;
+@@ -44,10 +45,16 @@
+         cancellation = null;
+         sentInterrupts.clear();
+     };
++    const settleStop = (exited = false) => {
++        if (!stopSettlement || (!exited && child.stopping())) return;
++        stopSettlement.resolve();
++        stopSettlement = undefined;
++    };
+     const refuseCancellation = (requestId) => {
+         sentInterrupts.delete(requestId);
+         if (sentInterrupts.size === 0) {
+             completeCancellation();
++            settleStop();
+         }
+     };
+     function drainHeld() {
+@@ -156,6 +163,7 @@
+             state.spontaneous = false;
+         }
+         if (ended || (dropped && !busy())) {
++            settleStop();
+             drainHeld();
+         }
+     };
+@@ -195,6 +203,7 @@
+             kernel.respond(requestId, { kind: "rejected", code: "runtime_exited", reason: "runtime exited" });
+         }
+         tasks?.end();
++        settleStop(true);
+     };
+     messages.listen();
+     try {
+@@ -304,6 +313,7 @@
+             }
+             cancellation = observation;
+             state.projection = streamJsonAbortRequested(state.projection);
++            stopSettlement ??= Promise.withResolvers();
+             const { promise, resolve } = Promise.withResolvers();
+             const unsubscribe = kernel.rawEvents((record) => {
+                 if (record.kind === "response" && record.requestId === requestId) {
+@@ -328,6 +338,9 @@
+             unsubscribe();
+             return result;
+         },
++        // An interrupt acknowledgement does not end the native turn. If
++        // shutdown has started, only the actual exit permits a new writer.
++        waitForStop: () => stopSettlement?.promise,
+         rawEvents: (observer, cursor) => kernel.rawEvents(observer, cursor),
+         records: () => kernel.records(),
+         graph: () => kernel.graph(),
+--- a/dist/contracts/session.d.ts
++++ b/dist/contracts/session.d.ts
+@@ -160,6 +160,8 @@
+     taskOutput?(taskId: string): Promise<{ text: string; total: number; truncated: boolean }>;
+     configure?(options: SessionOptions): Promise<ControlResult>;
+     abort(): Promise<ControlResult>;
++    /** The pending native interruption settles on turn end or process exit. */
++    waitForStop?(): Promise<void> | undefined;
+     rawEvents(observer: RawEventObserver, cursor?: Cursor): Unsubscribe;
+     records(): readonly RawEvent[];
+     graph(): SessionGraph;
+@@ -190,6 +192,8 @@
+     stopTask?(taskId: string): Promise<ControlOutcome>;
+     configure?(options: SessionOptions): Promise<ControlOutcome>;
+     abort(): Promise<ControlOutcome>;
++    /** The pending native interruption settles on turn end or process exit. */
++    waitForStop?(): Promise<void> | undefined;
+     /**
+      * The consumer face of the stream: every fact oar read, flat and attributed
+      * (`eventsOf` applied to each record). One frame with three readings is

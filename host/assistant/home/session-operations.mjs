@@ -1,11 +1,11 @@
 import { createNativeSessionActivity } from '../../native-session-activity.mjs';
-import { mapPresets, streamHandle, summaryFrom } from '../../native-bridge.mjs';
+import { mapPresets, respondToPlanReview, streamHandle, summaryFrom } from '../../native-bridge.mjs';
 import { validateAnswers } from '../../native-conversation.mjs';
 
 const fail = (code) => { throw Object.assign(new Error(code), { code }); };
 
 /** The same bounded host operations used by native session controls. No caller-selected RPC or raw command line. */
-export function createAssistantSessionOperations({ rpc, dsh, controller, questionBridge }) {
+export function createAssistantSessionOperations({ rpc, dsh, controller, questionBridge, modelCatalog = () => controller.modelCatalog() }) {
   const remote = {
     async call(endpoint, ...args) {
       const answer = await rpc.call('/api', endpoint, ...args);
@@ -22,11 +22,11 @@ export function createAssistantSessionOperations({ rpc, dsh, controller, questio
     },
   });
   return {
-    models: () => controller.modelCatalog(),
+    models: modelCatalog,
     async execute(action, args) {
       if (action === 'catalog') {
         const [models, permissions, presets] = await Promise.all([
-          controller.modelCatalog(), remote.call('permissionPresets/catalog'), remote.call('agentPresets/list'),
+          modelCatalog(), remote.call('permissionPresets/catalog'), remote.call('agentPresets/list'),
         ]);
         return { outcome: 'success', models, permissions: permissions?.options ?? [], presets: mapPresets(presets) };
       }
@@ -77,11 +77,16 @@ export function createAssistantSessionOperations({ rpc, dsh, controller, questio
           const accepted = await remote.call('userQuestions/answer', id, args.callId, answer);
           return { outcome: accepted === true ? 'success' : 'error', ...(accepted === true ? {} : { code: 'stale_question' }) };
         }
+        case 'plan-review':
+          await respondToPlanReview({ remote, questionBridge, watch: (sessionId) => questionBridge.watch(sessionId) }, {
+            sessionId: id, id: args.callId, decision: args.decision,
+          });
+          return { outcome: 'success' };
         case 'rename':
           await dsh.renameTitle(id, args.title);
           return { outcome: 'success' };
         case 'model': {
-          const catalog = await controller.modelCatalog();
+          const catalog = await modelCatalog();
           const model = catalog.groups.find((group) => group.id === args.provider)?.models.find((model) => model.id === args.model);
           if (!model || args.reasoningEffort && !model.reasoning?.efforts?.some((effort) => effort.id === args.reasoningEffort)) return { outcome: 'needs_clarification', code: 'invalid_model' };
           await dsh.selectModel(id, args);

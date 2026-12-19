@@ -322,6 +322,8 @@ export function createConnections({
     const item = catalog.byId(id);
     let made;
     if (item?.how === 'oauth' || item?.how === 'open' || item?.how === 'device') made = owner().add({ id: item.id, name: item.name, kind: 'mcp', spec: { url: item.url }, via: item.id });
+    // A catalog item dudu starts itself (`how: 'local'`, e.g. Cua Driver): its own MCP tools, the same as a hosted one, not a prompt (owner, 2026-12-02).
+    else if (item?.how === 'local') made = owner().add({ id: item.id, name: item.name, kind: 'mcp', spec: { command: item.command, args: item.args ?? [] }, via: item.id });
     else if (item) made = owner().add({ id: item.id, name: item.name, kind: 'prompt', prompt: item.prompt, via: item.id });
     else {
       const server = (await found().catch(() => [])).find((candidate) => candidate.id === id);

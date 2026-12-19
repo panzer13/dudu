@@ -51,6 +51,10 @@
     "yesterday": "昨天",
     "image": "图片",
     "save": "保存",
+    "handoff": "已交接",
+    "handoff_description": "已交接，从 {0} 到 {1}",
+    "handoff_pending": "待交接",
+    "handoff_pending_description": "待交接，从 {0} 到 {1}",
     "workflow_backlog": "待规划",
     "workflow_todo": "待办",
     "workflow_in_progress": "处理中",
@@ -60,6 +64,8 @@
   },
   "englishAwaitingOwnerReview": {
     "mark_unread": "Mark as unread",
-    "clear_unread": "Clear unread"
+    "clear_unread": "Clear unread",
+    "handoff_description": "Context handoff, from {0} to {1}",
+    "handoff_pending_description": "Context handoff pending, from {0} to {1}"
   }
 }

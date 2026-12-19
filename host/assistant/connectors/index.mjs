@@ -14,7 +14,6 @@
 // `legacy`, is listed so that it can be removed, and cannot be made or changed any more. A connector that is still in use by a collector is not removed.
 // Every answer is { outcome: 'success' | 'no_op' | 'needs_clarification' | 'error', ... }.
 import { randomBytes } from 'node:crypto';
-import { findSecret } from '../memory/secrets.mjs';
 import { createEntriesFile, wrong } from './entries-file.mjs';
 
 export const KINDS = ['prompt', 'mcp'];
@@ -42,11 +41,9 @@ function checkSpec(spec) {
     let url;
     try { url = new URL(spec.url.trim()); } catch { return { problem: wrong('Give a whole address, such as https://mcp.example.com/mcp.') }; }
     if (url.protocol !== 'https:' && !(url.protocol === 'http:' && LOOPBACK.has(url.hostname))) return { problem: wrong('An MCP server away from this computer is reached over https.') };
-    if (url.username || url.password) return { problem: wrong('Keep credentials in the credential store, not in the address.') };
     const out = { url: url.toString() };
     // An address that holds a secret is kept whole in the credential store; the file keeps only where it is.
     if (spec.secretUrl === true) { url.search = ''; url.hash = ''; return { spec: { url: url.toString(), secretUrl: true } }; }
-    if (findSecret(out.url)) return { problem: wrong('Keep credentials in the credential store, not in the address.') };
     return { spec: out };
   }
   if (typeof spec.command === 'string' && spec.command.trim()) {
@@ -56,7 +53,6 @@ function checkSpec(spec) {
     if (command.length > 1000 || /[\r\n]/.test(command)) return { problem: wrong('The command is one line.') };
     if (args.length > 60 || args.some((arg) => arg.length > 2000 || /[\r\n]/.test(arg))) return { problem: wrong('The command has too many arguments.') };
     if (env.length > 40 || env.some((name) => !ENV_NAME.test(name))) return { problem: wrong('An environment variable has a name of letters, digits and underscores.') };
-    if (findSecret([command, ...args].join(' '))) return { problem: wrong('Keep credentials in the credential store, not in the command.') };
     return { spec: { command, args, env } };
   }
   return { problem: wrong('Give the address or the command of the MCP server.') };
@@ -77,7 +73,6 @@ export function createConnectors({ file, inUse = () => [] }) {
     name = String(name ?? '').trim();
     if (!name || name.length > 200 || /[\r\n<>]/.test(name)) return { problem: wrong('Give the source a short name.') };
     if (!KINDS.includes(kind)) return { problem: wrong('A connector is a Prompt or an MCP server.') };
-    if (findSecret(name)) return { problem: wrong('Keep credentials in the existing tools, not in source prompts.') };
     via = via === undefined || via === null ? '' : String(via);
     if (via && !ID.test(via)) return { problem: wrong('Use a short catalog id.') };
     if (kind === 'mcp') {
@@ -89,7 +84,6 @@ export function createConnectors({ file, inUse = () => [] }) {
     if (!prompt && !keepEmptyPrompt) return { problem: wrong('Give a prompt saying how to reach the service.') };
     if (prompt.length > 20_000) return { problem: wrong('The prompt is too long.') };
     if (/^ {0,3}##?\s/m.test(prompt)) return { problem: wrong('A line of the prompt cannot start with # or ## (it would be read as a heading).') };
-    if (findSecret(prompt)) return { problem: wrong('Keep credentials in the existing tools, not in source prompts.') };
     return { fields: { name, kind, prompt, server: '', spec: null, via } };
   }
 

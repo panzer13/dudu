@@ -93,7 +93,7 @@ struct ConnectorSheet: View {
         .frame(maxWidth: .infinity)
         .background(Color.white)
         .presentationDragIndicator(.visible)
-        .presentationSizing(.fitted)
+        .modifier(FittedSheetSizing())
         .presentationCornerRadius(34)
         .sheet(item: $signIn) { page in
             SignInBrowser(page: page) { callback in

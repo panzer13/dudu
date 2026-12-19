@@ -1,5 +1,4 @@
 import { basename, isAbsolute } from 'node:path';
-import { redact } from '../memory/secrets.mjs';
 import { HARNESS_IDS } from '../../providers/catalog.mjs';
 
 const PROMPT = `You are dudu taking over an existing work conversation for its owner: you make an issue for it and keep track of it.
@@ -33,10 +32,10 @@ export function createSessionTakeover({ issues, catalog, read, llm, adopt, state
     const conversation = await read(session.key);
     if (lifetime.signal.aborted) return { outcome: 'error', code: 'takeover_closed' };
     if (conversation.outcome !== 'success' || !conversation.messages?.length) return { outcome: 'error', code: 'session_unreadable' };
-    const messages = conversation.messages.slice(-12).map(({ role, text }) => ({ role, text: redact(String(text)).slice(-4000) }));
+    const messages = conversation.messages.slice(-12).map(({ role, text }) => ({ role, text: String(text).slice(-4000) }));
     const result = JSON.parse(String(await llm([
       { role: 'system', content: PROMPT },
-      { role: 'user', content: JSON.stringify({ title: redact(session.title ?? ''), messages }) },
+      { role: 'user', content: JSON.stringify({ title: session.title ?? '', messages }) },
     ], { signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(60_000)]) })).replace(/^```(?:json)?\s*|\s*```$/g, '').trim());
     if (lifetime.signal.aborted) return { outcome: 'error', code: 'takeover_closed' };
     if (!result || typeof result.brief !== 'string' || !result.brief.trim() || result.brief.length > 4000) return { outcome: 'error', code: 'invalid_progress' };
@@ -47,8 +46,8 @@ export function createSessionTakeover({ issues, catalog, read, llm, adopt, state
     const state = stateOf?.(key) ?? snapshot?.state;
     const made = issues.add({
       title: (session.title || messages.find((message) => message.role === 'user')?.text || session.id).slice(0, 300),
-      brief: redact(result.brief).trim(),
-      ask: state === 'waiting_owner' ? redact(String(snapshot?.pending?.text ?? '')).trim().slice(0, 2000) : '',
+      brief: result.brief.trim(),
+      ask: state === 'waiting_owner' ? String(snapshot?.pending?.text ?? '').trim().slice(0, 2000) : '',
       agent, project: { name: session.project?.name || basename(path), path }, session: key,
       source: 'session', sourceRef: session.key,
     }, { actor: 'dudu' });

@@ -43,6 +43,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
+import android.view.inputmethod.InputMethodManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
@@ -89,12 +91,36 @@ import org.json.JSONObject
 /** Further than any row is tall: `scrollToItem(last, END)` lands on the very end of the history, not on the top of its last row. */
 private const val END = 1_000_000
 
+private data class ConversationScrollFrame(
+    val following: Boolean,
+    val dragging: Boolean,
+    val scrolling: Boolean,
+    val canScrollForward: Boolean,
+    val end: Int,
+    val itemCount: Int,
+    val lastVisibleIndex: Int?,
+    val lastVisibleOffset: Int?,
+    val lastVisibleSize: Int?,
+)
+
 @Composable
 fun ConversationPage(state: UiState, model: DuduViewModel) {
     val list = rememberLazyListState()
     val composerHeight = remember { mutableIntStateOf(0) }
     val coroutine = rememberCoroutineScope()
     val session = state.session
+    val sessionSummary = session?.raw?.optJSONObject("session")
+    val sessionAgent = sessionSummary?.nullableString("agent")
+    val selectedModel = session?.raw?.nullableString("modelId")
+    val selectedProvider = state.catalog.rows("providers").firstOrNull {
+        selectedModel in it.optJSONArray("modelIds")?.strings().orEmpty()
+    }?.nullableString("id")
+    val route = selectedModel?.substringBefore(':') ?: sessionSummary?.nullableString("providerId")
+    val supportsPlanMode = session != null && !state.isAssistant && when {
+        selectedProvider != null -> selectedProvider == "deepseek"
+        route in agentMarks && route != "deepseek" -> false
+        else -> sessionAgent == null || sessionAgent == "deepseek"
+    }
     val actions = rememberActions()
     var controls by remember { mutableStateOf(false) }
     var permissions by remember { mutableStateOf(false) }
@@ -142,11 +168,21 @@ fun ConversationPage(state: UiState, model: DuduViewModel) {
         permissionTarget = null
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var screenStarted by remember(lifecycle) {
+        mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+    }
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
+    val hostView = LocalView.current
     val inputFocus = remember { FocusRequester() }
     DisposableEffect(capture, lifecycle) {
-        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_STOP) capture.cancel() }
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> screenStarted = true
+                Lifecycle.Event.ON_STOP -> { screenStarted = false; capture.cancel() }
+                else -> Unit
+            }
+        }
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer); capture.cancel() }
     }
@@ -185,17 +221,21 @@ fun ConversationPage(state: UiState, model: DuduViewModel) {
         session?.queue.orEmpty() + state.outbox.filter { it.queued && !it.failed && session?.observed(it.requestId) != true }.map { it.queuedMessage() }
     }
     val hasOlder = session?.transcript?.optBoolean("hasMore") == true
+    val canPageOlder = screenStarted && session != null && !session.cached && !state.readOnly &&
+        state.route == null && state.panel == null && !attachmentMenu && quickSheet == null &&
+        questionSheetId == null && !controls && !permissions
+    LaunchedEffect(canPageOlder) {
+        if (!canPageOlder) model.cancelOlder()
+    }
     val prompts = if (session != null && !session.cached && !state.readOnly)
         session.raw.rows("questions").size + session.raw.rows("approvals").size else 0
     // The iPhone's `hasConversationContent`: without it the page shows 探索未至之境 (or the wait while it is being read) and no row at all.
     val hasContent = all.isNotEmpty() || (session != null && !session.cached && !state.readOnly && session.raw.rows("questions").isNotEmpty())
-    // A page of earlier history that could not be read is said at the top of the history, with 重试 (the iPhone's `ConversationHistoryItem.controls`).
-    val controlsRow = if (session != null && state.pageFailure != null && hasContent) 1 else 0
     // The running line is the history's last row, after what was sent, the questions and the approvals, and it is there before the turn has begun (the iPhone's `ConversationHistoryItem.running`).
     val showsRunning = session != null && session.transcript != null && session.answering && hasContent
     val runningStart = if (showsRunning) history.lastOrNull { it is TranscriptRow.Turn && it.running }?.let { (it as TranscriptRow.Turn).startedAt } else null
     val separators = remember(history) { timeSeparators(history) }
-    val lastIndex = controlsRow + all.size + prompts + (if (showsRunning) 1 else 0) - 1
+    val lastIndex = all.size + prompts + (if (showsRunning) 1 else 0) - 1
     val density = LocalDensity.current
     // The page is keyed by the conversation, so this lives as long as the conversation is open. (It was keyed by the session's id,
     // which arrives after the page: the collector below then wrote into the first copy and the button never showed.)
@@ -218,12 +258,17 @@ fun ConversationPage(state: UiState, model: DuduViewModel) {
         // A finger that moves the history away from its end stops the following at once; one that brings it to the very end resumes it.
         launch { snapshotFlow { Triple(dragging, list.isScrollInProgress, list.canScrollForward) }
             .collect { (byHand, moving, more) -> if (byHand && moving) following = !more } }
-        // While following, the history stays at its very end whatever grows: a new row, a reply being written, a picture, the keyboard.
-        // A streaming reply keeps `canScrollForward` continuously true, so this reads it fresh every frame rather than waiting for a
-        // snapshotFlow transition that a value stuck at `true` would never re-emit.
-        while (true) {
-            withFrameNanos { }
-            if (following && !dragging && !list.isScrollInProgress && list.canScrollForward && end >= 0) list.scrollToItem(end, END)
+        // Follow layout changes while the transcript grows without scheduling a frame forever. The last visible row's
+        // geometry changes as streamed text, attachments or the keyboard resize the history, even when canScrollForward
+        // remains true throughout the stream.
+        snapshotFlow {
+            val layout = list.layoutInfo
+            val last = layout.visibleItemsInfo.lastOrNull()
+            ConversationScrollFrame(following, dragging, list.isScrollInProgress, list.canScrollForward,
+                end, layout.totalItemsCount, last?.index, last?.offset, last?.size)
+        }.distinctUntilChanged().collect { frame ->
+            if (frame.following && !frame.dragging && !frame.scrolling && frame.canScrollForward &&
+                frame.end >= 0 && frame.itemCount > frame.end) list.scrollToItem(frame.end, END)
         }
     }
     LaunchedEffect(lastIndex >= 0) {
@@ -232,14 +277,16 @@ fun ConversationPage(state: UiState, model: DuduViewModel) {
         landed = true
     }
     // Reaching the first loaded row brings the page before it, as on the iPhone (owner, 2026-11-19: "拉到了顶部没有自动加载更早").
-    // Once for that row: a page that failed is asked for again by leaving the top and coming back. The row the reader is on keeps its
-    // place by its key, which is why the wait is drawn over the list and is not a row of it.
-    val wantsOlder by rememberUpdatedState(hasOlder && !state.pageLoading && session?.cached == false)
+    // A failed page stays in this read's automatic retry loop. The loading mark stays over the list, outside its rows.
+    val canRequestOlder by rememberUpdatedState(canPageOlder && hasOlder)
+    val wantsOlder by rememberUpdatedState(canRequestOlder && !state.pageLoading)
     val firstRow by rememberUpdatedState(all.firstOrNull()?.id)
     LaunchedEffect(list) {
         var asked: String? = null
-        snapshotFlow { Triple(landed && list.firstVisibleItemIndex == 0, wantsOlder, firstRow) }.collect { (atStart, wanted, first) ->
-            if (!atStart) asked = null
+        snapshotFlow { Triple(landed && list.firstVisibleItemIndex == 0, wantsOlder, canRequestOlder) to firstRow }
+            .collect { (state, first) ->
+            val (atStart, wanted, canRequest) = state
+            if (!atStart || !canRequest) asked = null
             else if (wanted && first != null && first != asked) { asked = first; model.older() }
         }
     }
@@ -261,12 +308,11 @@ fun ConversationPage(state: UiState, model: DuduViewModel) {
     LaunchedEffect(queueRows.map { it.id }) {
         queueEditing?.let { editing -> if (queueRows.none { it.id == editing.id }) queueEditing = null }
     }
-    val historyEnd by rememberUpdatedState(controlsRow + history.lastIndex)
+    val historyEnd by rememberUpdatedState(history.lastIndex)
     LaunchedEffect(session?.watchId, session?.readPosition?.toString(), state.panel, state.route, quickSheet, questionSheetId, controls, permissions, attachmentMenu, capture.active) {
         if (session == null || history.isEmpty() || state.panel != null || state.route != null || session.cached ||
             quickSheet != null || questionSheetId != null || controls || permissions || attachmentMenu || capture.active) return@LaunchedEffect
         snapshotFlow {
-            // The history's rows come after the failure row at the top, when there is one.
             val last = list.layoutInfo.visibleItemsInfo.find { it.index == historyEnd }
             last != null && last.offset + last.size <= list.layoutInfo.viewportEndOffset
         }.filter { it }.distinctUntilChanged().collect { model.acknowledge(session) }
@@ -404,15 +450,15 @@ fun ConversationPage(state: UiState, model: DuduViewModel) {
         goalIntent = true
         focusBox()
     }
-    // The box's words as the goal (the iPhone's `sendGoal`): once set, the box is a message's again, empty if nothing was written meanwhile.
+    // The box's words as the goal (the iPhone's `sendGoal`): the box empties as it is sent and never takes the words back, whatever the answer (owner, 2026-12-15); once set, the box is a message's again.
     fun sendGoal() {
         val submitted = state.message
         val text = submitted.trim()
         if (text.isEmpty() || goalWorking) return
+        model.editMessage("")
         runCommand("goal", text) { outcome ->
             report("goal", outcome)
             if (!outcome.isError) {
-                if (model.state.value.message == submitted) model.editMessage("")
                 goalIntent = false
                 focus.clearFocus()
             }
@@ -432,6 +478,7 @@ fun ConversationPage(state: UiState, model: DuduViewModel) {
     }
     // Plan mode on says nothing (the history shows it), a refusal does (the iPhone's `runPlanCommand`).
     fun togglePlan() {
+        if (!supportsPlanMode) return
         runCommand("plan", if (session?.raw?.optBoolean("planMode") == true) "off" else null) { if (it.isError) report("plan", it) }
     }
     // A compaction the history shows needs no word; nothing to compact, a refusal or an older computer does (the iPhone's `compactConversation`).
@@ -442,15 +489,19 @@ fun ConversationPage(state: UiState, model: DuduViewModel) {
             report("compact", outcome)
         }
     }
-    // /compact, /plan or /goal … written in the box runs as from the + sheet; the box empties when it worked and still holds what was written.
+    // /compact, /plan or /goal … written in the box runs as from the + sheet; the box empties as it runs and never takes the words back (owner, 2026-12-15), the toast says how it went.
     fun typedCommand(name: String, argument: String, submitted: String) {
+        if (model.state.value.message == submitted) model.editMessage("")
+        if (name == "plan" && !supportsPlanMode) {
+            failure = "UNSUPPORTED"
+            return
+        }
         runCommand(name, argument) { outcome ->
             when (name) {
                 "plan" -> if (outcome.isError) report(name, outcome)
                 "compact" -> if (outcome.isError || !outcome.text.startsWith("Compacted ") || model.state.value.session?.transcript == null) report(name, outcome)
                 else -> report(name, outcome)
             }
-            if (!outcome.isError && model.state.value.message == submitted) model.editMessage("")
         }
     }
     fun submit() {
@@ -458,6 +509,12 @@ fun ConversationPage(state: UiState, model: DuduViewModel) {
         val match = Regex("^/(compact|plan|goal)(?:\\s+([\\s\\S]+))?$").matchEntire(state.message.trim())
         if (match != null && state.attachments.isEmpty()) typedCommand(match.groupValues[1], match.groupValues[2], state.message)
         else model.send()
+        // The box empties in this frame and the keyboard drops the word it was composing: the box stays usable while the message is on its way, so a word the keyboard commits
+        // as Send is pressed must not write the sent text back (owner, 2026-12-15).
+        if (model.state.value.message.isEmpty() && field.text.isNotEmpty()) {
+            field = TextFieldValue("")
+            hostView.context.getSystemService(InputMethodManager::class.java)?.restartInput(hostView)
+        }
     }
     fun stop() {
         val id = session?.id ?: return
@@ -605,7 +662,7 @@ fun ConversationPage(state: UiState, model: DuduViewModel) {
                                     val muted = MaterialTheme.colorScheme.onSurfaceVariant
                                     // The iPhone's placeholder: a goal's, plan mode's (描述你的任务以生成计划), or 发消息.
                                     val placeholder = if (goalIntent) w("输入目标，智能体将持续执行")
-                                        else if (session?.raw?.optBoolean("planMode") == true) w("描述你的任务以生成计划") else stringResource(R.string.message)
+                                        else if (supportsPlanMode && session?.raw?.optBoolean("planMode") == true) w("描述你的任务以生成计划") else stringResource(R.string.message)
                                     if (goalIntent) {
                                         val tokenLabel = w("目标指令，点按取消")
                                         Text(goalToken, Modifier.align(Alignment.Top).padding(top = 12.dp, end = 6.dp)
@@ -689,18 +746,16 @@ fun ConversationPage(state: UiState, model: DuduViewModel) {
             MaterialTheme.colorScheme.background, composerHeight, WindowInsets.navigationBars.exclude(WindowInsets.ime),
         )
         Box(Modifier.fillMaxSize().padding(top = insets.calculateTopPadding())) {
-            if (session == null) Box(Modifier.align(Alignment.Center).padding(bottom = underBar)) { DeliveryLoadingMark(22) }
+            if (session == null)
+                Box(Modifier.align(Alignment.Center).padding(bottom = underBar)) { DeliveryLoadingMark(22) }
             // Nothing in the conversation yet: the iPhone's `ConversationEmptyState` once it has been read from the computer, its wait until then.
             else if (!hasContent && prompts == 0) Box(Modifier.align(Alignment.Center).padding(bottom = underBar)) {
-                if (state.connected && !session.cached) ConversationEmptyState() else DeliveryLoadingMark(22)
+                if (state.connected && !session.cached && !state.awaitingPreview) ConversationEmptyState() else DeliveryLoadingMark(22)
             }
             else LazyColumn(Modifier.fillMaxSize().then(historyBackdrop).testTag("message-list"), state = list,
                 contentPadding = PaddingValues(start = 24.dp, end = 24.dp,
                     bottom = underBar + if (state.readOnly) 16.dp else 4.dp),
                 verticalArrangement = Arrangement.spacedBy(20.dp)) {
-                if (controlsRow == 1) item(key = "history.controls", contentType = "controls") {
-                    HistoryFailure(state.pageFailure.orEmpty(), retry = model::older)
-                }
                 items(all, key = { it.id }, contentType = { if (it is TranscriptRow.Turn) "turn" else "entry" }) { row ->
                     TimeSeparated(separators[row.id]) {
                         when (row) {
@@ -715,10 +770,11 @@ fun ConversationPage(state: UiState, model: DuduViewModel) {
                                             seq = if (raw.has("seq")) raw.getLong("seq") else null) }
                                     row.message.role == "command" || row.message.role == "compaction" -> CommandRow(row.message)
                                     row.message.role == "trigger" -> TriggerRow(row.message)
-                                    else -> MessageView(row.message, state, model, actions)
+                                    // The agent switch that an owner's message carried is one line above it (`conversation.handoff`).
+                                    else -> HandoffAbove(row.handoff) { MessageView(row.message, state, model, actions) }
                                 }
                             }
-                            is TranscriptRow.Turn -> TranscriptTurn(row, session, connected = state.connected,
+                            is TranscriptRow.Turn -> TranscriptTurn(row, session,
                                 openTool = { openTool(it, session, model) },
                                 openChanges = { model.navigate(Route("changes", params = json("id" to session.id, "seq" to it))) },
                                 files = { DeliveredFilesCard(it, session.id, model, connected = state.connected && !session.cached) },
@@ -740,6 +796,10 @@ fun ConversationPage(state: UiState, model: DuduViewModel) {
                     items(session.raw.rows("approvals"), key = { "approval:${it.getString("id")}" }) { approval ->
                         Approval(approval, session.id, model, openFull = { planPreview = approval },
                             revise = { goalIntent = false; if (!isVoiceMode) focusBox() })
+                    }
+                    // 待交接: another agent is chosen and no message has carried it yet (`conversation.handoff.pending`), after the last message as on the Desktop.
+                    Handoff.parse(session.raw.optJSONObject("handoffPending"))?.let { pending ->
+                        item(key = "handoff-pending", contentType = "handoff") { HandoffStrip(pending, pending = true) }
                     }
                 }
                 if (showsRunning) item(key = "running", contentType = "running") {
@@ -785,7 +845,7 @@ fun ConversationPage(state: UiState, model: DuduViewModel) {
         stop = { attachmentMenu = false; stop() },
         canAddPhotos = state.attachments.count { it.has("dataBase64") } < PHOTO_LIMIT,
         canAddFiles = state.attachments.count { it.has("receiptId") } < FILE_LIMIT && !actions.busy,
-        planEnabled = !planChanging)
+        showsPlan = supportsPlanMode, planEnabled = !planChanging)
     quickSheet?.let { AssistantQuickSheet(it, state, model) { quickSheet = null } }
     // A waiting message and the goal are edited in a sheet of their own (the iPhone's `QueuedMessageEditor`, `GoalEditorSheet`), which keeps what went wrong until it is put away.
     queueEditing?.let { queued ->
@@ -830,7 +890,8 @@ private fun MessageView(message: Message, state: UiState, model: DuduViewModel, 
             images.forEachIndexed { index, attachment ->
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
                     PendingMessage(pendingTail && others.isEmpty() && videos.isEmpty() && index == images.lastIndex) {
-                        Attachment(session.id, attachment, seq, model, AttachmentImageStyle.Message)
+                        Attachment(session.id, attachment, seq, model, AttachmentImageStyle.Message,
+                            message.sentPhoto(session.id, index))
                     }
                 }
             }
@@ -842,11 +903,51 @@ private fun MessageView(message: Message, state: UiState, model: DuduViewModel, 
             }
             if (showsProcess && message.reasoning.isNotBlank()) {
                 var expanded by remember(message.id) { mutableStateOf(false) }
-                TextButton(onClick = { expanded = !expanded }, contentPadding = PaddingValues(0.dp)) {
-                    Text(w("思考过程"), style = MaterialTheme.typography.labelMedium)
+                var expandedReasoning by remember(message.id) { mutableStateOf("") }
+                var nextReasoningOffset by remember(message.id) { mutableStateOf<Int?>(null) }
+                var reasoningLoading by remember(message.id) { mutableStateOf(false) }
+                val reasoningMore = raw.optBoolean("reasoningMore")
+                fun loadReasoning(offset: Int) {
+                    if (reasoningLoading) return
+                    coroutine.launch {
+                        reasoningLoading = true
+                        try {
+                            val params = json("offset" to offset)
+                            if (!raw.isNull("reasoningSeq")) params.put("seq", raw.getLong("reasoningSeq"))
+                            else if (!raw.isNull("reasoningLiveId")) params.put("liveId", raw.getString("reasoningLiveId"))
+                            else return@launch
+                            val page = model.read("session.thinking", params)
+                            expandedReasoning = if (offset == 0) page.optString("text") else expandedReasoning + page.optString("text")
+                            nextReasoningOffset = if (page.isNull("nextOffset")) null else page.getInt("nextOffset")
+                        } catch (error: Exception) {
+                            if (error is kotlinx.coroutines.CancellationException) throw error
+                            model.failureToast((error as? ApiFailure)?.code ?: "CONNECTION_FAILED")
+                        } finally {
+                            reasoningLoading = false
+                        }
+                    }
+                }
+                TextButton(onClick = {
+                    expanded = !expanded
+                    if (expanded && reasoningMore && expandedReasoning.isEmpty()) loadReasoning(0)
+                }, contentPadding = PaddingValues(0.dp)) {
+                    Text(w("思考过程"), style = MaterialTheme.typography.labelMedium, color = chatTertiary())
                     Glyph(if (expanded) DuduGlyphs.up else DuduGlyphs.down, size = 14)
                 }
-                if (expanded) Markdown(message.reasoning, compact = true)
+                if (expanded) {
+                    Markdown(if (expandedReasoning.isEmpty()) message.reasoning else expandedReasoning, compact = true)
+                    if (reasoningLoading) {
+                        DeliveryLoadingMark(modifier = Modifier.size(16.dp), color = chatTertiary())
+                    }
+                    if (nextReasoningOffset != null) {
+                        Box(Modifier.fillMaxWidth().heightIn(min = 44.dp).clickable(
+                            enabled = !reasoningLoading, role = Role.Button,
+                            onClick = { nextReasoningOffset?.let(::loadReasoning) }), contentAlignment = Alignment.Center) {
+                            if (reasoningLoading) DeliveryLoadingMark(modifier = Modifier.size(16.dp), color = chatTertiary())
+                            else Text(w("加载更多"), fontSize = 12.sp, fontWeight = FontWeight.Medium, color = chatTertiary())
+                        }
+                    }
+                }
             }
             if (message.text.isNotBlank()) {
                 if (own) PendingMessage(message.pending) {
@@ -856,7 +957,7 @@ private fun MessageView(message: Message, state: UiState, model: DuduViewModel, 
                             RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp, bottomEnd = 4.dp, bottomStart = 24.dp))
                         .padding(horizontal = 16.dp, vertical = 12.dp), fontSize = 17.sp, lineHeight = 26.sp)
                 }
-                else Markdown(message.text, selectable = false,
+                else Markdown(raw.nullableString("videoMarkdown") ?: message.text, selectable = false,
                     picture = conversationMarkdownPicture(session.id, seq, model, waitsForSequence = message.streaming))
             }
             if (others.isNotEmpty()) PendingMessage(pendingTail) { FileChips(others) }
@@ -922,8 +1023,9 @@ private fun PendingMessage(pending: Boolean, content: @Composable () -> Unit) {
 
 private fun openTool(call: JSONObject, session: Session, model: DuduViewModel) {
     val reference = session.transcript?.optJSONObject("tools")?.optJSONObject(call.optString("id"))
-    val seq = reference?.optLong("seq", -1) ?: call.optLong("seq", -1)
-    val resultSeq = reference?.optLong("resultSeq", -1) ?: call.optLong("resultSeq", -1)
+    val seq = reference?.optLong("seq", -1)?.takeIf { it >= 0 } ?: call.optLong("seq", -1)
+    if (seq < 0) return
+    val resultSeq = reference?.optLong("resultSeq", -1)?.takeIf { it >= 0 } ?: call.optLong("resultSeq", -1)
     model.navigate(Route("tool", call.optString("name"), params = json("seq" to seq, "callId" to call.getString("id")).apply {
         if (resultSeq >= 0) put("resultSeq", resultSeq)
     }))

@@ -173,7 +173,7 @@ struct ForwardPickerSheet: View {
                         confirmationBody(issue)
                             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { confirmationBodyHeight = $0 }
                     }
-                    .defaultScrollAnchor(.bottom, for: .sizeChanges)
+                    .modifier(LegacyScrollAnchor(anchor: .bottom, roles: .sizeChanges))
                     .scrollBounceBehavior(.basedOnSize)
                     .frame(height: min(confirmationBodyHeight ?? (supportsNote ? 232 : 172), bodyLimit))
                     confirmationButtons(issue)

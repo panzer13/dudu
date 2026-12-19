@@ -152,7 +152,7 @@ test('an update finds a conversation by its thread and has the last word of an a
   assert.deepEqual([w.inbox.get(own.id).record.title, w.inbox.get(chat.id).record.title], ['改了自己的', '群聊']);
 });
 
-test('a record is checked field by field; secrets are blanked, a link must be http(s), and nothing a model wrote is trusted as it is', () => {
+test('a record is checked field by field; content is preserved as given (owner, 2026-12-02), a link must be http(s), and nothing a model wrote is trusted as it is', () => {
   const out = normalizeRecords([
     raw('m1', { text: `第 3 条请确认 ${SECRET}`, url: 'https://mail.test/m1', kind: 'MAIL', at: '2026-11-03T09:00:00+08:00', context: [{ from: 'Bob', text: '前一条', at: '2026-11-03T08:50:00+08:00' }, 'junk'] }),
     raw('m2', { url: 'javascript:alert(1)', kind: 'weird', title: 'a‮b\u0007c' }),
@@ -160,7 +160,7 @@ test('a record is checked field by field; secrets are blanked, a link must be ht
   ]);
   assert.equal(out.records.length, 3);
   const [first, second, third] = out.records;
-  assert.equal(first.text, '第 3 条请确认 [redacted]');
+  assert.equal(first.text, `第 3 条请确认 ${SECRET}`);
   assert.equal(first.kind, 'mail');
   assert.equal(first.url, 'https://mail.test/m1');
   assert.equal(first.at, Date.parse('2026-11-03T09:00:00+08:00'));
@@ -168,10 +168,9 @@ test('a record is checked field by field; secrets are blanked, a link must be ht
   assert.equal(second.url, '', 'a link that is not http(s) is dropped');
   assert.equal(second.kind, 'other');
   assert.equal(second.title, 'abc', 'control and bidirectional characters are removed');
-  assert.match(third.sourceId, /^ref-[0-9a-f]{16}$/, 'an id that holds a secret becomes a stand-in that is the same every time');
-  assert.equal(third.url, '');
-  assert.equal(normalizeRecords([raw(`https://x.test/?token=${SECRET}`)]).records[0].sourceId, third.sourceId);
-  assert.ok(!JSON.stringify(out).includes(SECRET));
+  assert.equal(third.sourceId, `https://x.test/?token=${SECRET}`, 'a record id is kept as given; it is no longer hashed into a ref-<hash> stand-in for looking like a secret');
+  assert.equal(third.url, `https://x.test/?token=${SECRET}`);
+  assert.ok(JSON.stringify(out).includes(SECRET));
 });
 
 test('a bad record is rejected with its reason and the others stay; what was cut or left out is counted, not silent', () => {

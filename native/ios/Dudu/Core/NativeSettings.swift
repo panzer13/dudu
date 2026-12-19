@@ -78,6 +78,8 @@ struct SettingsOption: Codable, Equatable, Sendable, Identifiable {
     var subtitle: String?
     var color: String?
     var status: SettingsStatus?
+    /// A model's catalog label (its text, the Chinese entry, a tone). A system menu draws only words, so it goes under the name.
+    var badge: IssueModelBadge?
 }
 
 struct SettingsItem: Codable, Equatable, Sendable, Identifiable {

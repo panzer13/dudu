@@ -77,12 +77,16 @@ struct TaskSheet: View {
     @State private var editing = false
     @State private var confirmingDelete = false
     @State private var activeAction: TaskAction?
+    @State private var resolvedLinkedSession: SessionSummary?
 
     private static let on = Color(red: 0x17 / 255, green: 0x7a / 255, blue: 0x3c / 255)
 
     /// What the page knows now (a pause, an edit and a run change it); the one that was tapped until the page has read again.
     private var task: ScheduledTask { model.task(id: initial.id) ?? initial }
-    private var linkedSession: SessionSummary? { task.linkedSessionId.flatMap { id in store.sessions.first { $0.id == id } } }
+    private var linkedSession: SessionSummary? {
+        guard let id = task.linkedSessionId else { return nil }
+        return store.sessions.first { $0.id == id } ?? resolvedLinkedSession.flatMap { $0.id == id ? $0 : nil }
+    }
 
     var body: some View {
         Group {
@@ -101,6 +105,11 @@ struct TaskSheet: View {
         }
         .accessibilityIdentifier("task.sheet")
         .task(id: "\(task.lastRun?.id ?? "")/\(task.revision)") { await loadRuns() }
+        .task(id: "\(store.connectionRevision)/\(store.status)/\(task.linkedSessionId ?? "")") {
+            guard let id = task.linkedSessionId, store.status == .connected else { return }
+            let session = await store.findSession(id)
+            if !Task.isCancelled { resolvedLinkedSession = session }
+        }
         .sheet(isPresented: $editing) {
             TaskEditorSheet(model: model, store: store, task: task)
         }
@@ -233,7 +242,7 @@ struct TaskSheet: View {
     }
 
     private func runRow(_ run: TaskRun) -> some View {
-        let session = run.sessionId.flatMap { id in store.sessions.first { $0.id == id } }
+        let sessionID = run.sessionId
         let mark: (String, Color) = {
             switch run.status {
             case "delivered": return ("checkmark.circle", Self.on)
@@ -243,9 +252,9 @@ struct TaskSheet: View {
             }
         }()
         return Button {
-            if let session {
+            if let sessionID {
                 if quickNavigation == nil { dismiss() }
-                onOpenSession(session.id)
+                onOpenSession(sessionID)
             }
         } label: {
             HStack(spacing: 12) {
@@ -260,14 +269,14 @@ struct TaskSheet: View {
                 Text(run.statusText)
                     .font(.system(size: 14))
                     .foregroundStyle(DuduStyle.muted)
-                if session != nil { DuduIcon(.right, size: 16).foregroundStyle(DuduStyle.muted) }
+                if sessionID != nil { DuduIcon(.right, size: 16).foregroundStyle(DuduStyle.muted) }
             }
             .padding(.horizontal, 16)
             .frame(minHeight: 52)
             .contentShape(Rectangle())
         }
         .buttonStyle(DuduRowButtonStyle())
-        .disabled(session == nil)
+        .disabled(sessionID == nil)
     }
 
     private func loadRuns() async {
@@ -480,6 +489,7 @@ struct TaskEditorSheet: View {
     @State private var options: TaskOptions?
     @State private var optionsFailed = false
     @State private var sessions: [TaskSession]?
+    @State private var resolvedTarget: SessionSummary?
     @State private var sessionsFailed = false
     @State private var path: [TaskPicker] = []
     @State private var isSaving = false
@@ -601,6 +611,11 @@ struct TaskEditorSheet: View {
         }
         #endif
         .task(id: "\(store.connectionRevision)/\(store.status)") { await loadOptions() }
+        .task(id: "\(store.connectionRevision)/\(store.status)/\(draft.target.sessionId ?? "")") {
+            guard sameComputer, store.status == .connected, let id = draft.target.sessionId, sessionTitle == nil else { return }
+            let session = await store.findSession(id)
+            if !Task.isCancelled { resolvedTarget = session }
+        }
         .onChange(of: store.activeComputer?.id) { _, id in
             if id != computerID { dismiss() }
         }
@@ -641,7 +656,9 @@ struct TaskEditorSheet: View {
 
     private var sessionTitle: String? {
         guard let id = draft.target.sessionId, !id.isEmpty else { return nil }
-        return sessions?.first { $0.id == id }?.title ?? store.sessions.first { $0.id == id }?.title
+        return sessions?.first { $0.id == id }?.title
+            ?? store.sessions.first { $0.id == id }?.title
+            ?? (resolvedTarget?.id == id ? resolvedTarget?.title : nil)
     }
 
     /// A pill that opens the list of what it can be. All but 执行位置 choose among what the computer offers, so they wait for it (the new-issue sheet's pills do the same).
@@ -977,7 +994,7 @@ struct TaskEditorSheet: View {
     private func loadOptions() async {
         guard sameComputer, store.status == .connected else { return }
         optionsFailed = false
-        guard let fresh = await model.options(includeSessions: draft.target.mode == "existing", using: store), sameComputer, !Task.isCancelled else {
+        guard let fresh = await model.options(includeSessions: false, using: store), sameComputer, !Task.isCancelled else {
             if !Task.isCancelled && sameComputer && options == nil { optionsFailed = true }
             return
         }

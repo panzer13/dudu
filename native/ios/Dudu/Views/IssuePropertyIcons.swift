@@ -70,19 +70,13 @@ struct IssuePriorityIcon: View {
                 bang.addLine(to: CGPoint(x: 8, y: 8.6))
                 context.stroke(bang, with: .color(.white), style: StrokeStyle(lineWidth: 1.7, lineCap: .round))
                 context.fill(Path(ellipseIn: CGRect(x: 7, y: 10, width: 2, height: 2)), with: .color(.white))
-            } else if priority == .none {
-                for x in [2.0, 6.7, 11.4] {
-                    var dash = Path()
-                    dash.move(to: CGPoint(x: x, y: 8))
-                    dash.addLine(to: CGPoint(x: x + 2.6, y: 8))
-                    context.stroke(dash, with: .color(DuduStyle.muted), style: StrokeStyle(lineWidth: 1.7, lineCap: .round))
-                }
             } else {
-                let level = priority == .high ? 3 : priority == .medium ? 2 : 1
+                let level = priority == .high ? 3 : priority == .medium ? 2 : priority == .none ? 0 : 1
+                let ink = priority == .none ? Color(issueHex: "dcdee2")! : DuduStyle.chatSecondary
                 for (index, x) in [2.0, 6.5, 11.0].enumerated() {
                     let height = Double(5 + index * 3)
                     let bar = Path(roundedRect: CGRect(x: x, y: 14 - height, width: 3, height: height), cornerRadius: 1)
-                    context.fill(bar, with: .color(DuduStyle.muted.opacity(index < level ? 1 : 0.28)))
+                    context.fill(bar, with: .color(ink.opacity(level == 0 || index < level ? 1 : 0.28)))
                 }
             }
         }

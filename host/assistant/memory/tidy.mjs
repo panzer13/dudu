@@ -5,7 +5,7 @@
 //   tidy.reviews({ limit }), tidy.reviewsCiting(what), tidy.scrubReviews(what)   what = { turnIds, entryIds, skillNames }
 //
 // One run is one model call over the conversation turns since the last applied run, then plain code:
-//   stage  every note the model proposes is checked (cites turns of this batch, text valid, no secret, a target that exists);
+//   stage  every note the model proposes is checked (cites turns of this batch, text valid, a target that exists);
 //          notes that do not pass the gate are kept in turns.db (`staged`) and shown to the model next time, so that a repeat on
 //          another day can be linked to them
 //   gate   a note is written only if the owner asked in so many words (the model says so AND a cited owner turn says "记一下",
@@ -18,10 +18,8 @@
 //          An entry's `since` is the day the owner first said it (the earliest turn that counts as evidence), not the day of the run
 //   write  reviews/<date>.md gets one section: what changed, with before and after of every touched entry in a comment, so that
 //          a write that fails on the way can be taken back (an older review that was undone says so: `undone`; nothing undoes a review now)
-// Input is ONLY conversation turns (src owner or dudu), with anything that looks like a secret blanked out; whatever else is in the
-// store is never sent. apply: false computes the same plan and writes nothing (not the staged notes, not the cursor).
+// Input is ONLY conversation turns (src owner or dudu). apply: false computes the same plan and writes nothing (not the staged notes, not the cursor).
 import { checkEntryText, CURATED, dayOf, EntryTextError, findEntry, nextId, parseCurated, renderContext, renderEntry, serializeCurated, timeOf } from './files.mjs';
-import { redact } from './secrets.mjs';
 import { segment } from '../segment.mjs';
 import { SkillInvalid } from './skills.mjs';
 import { queryTerms } from './turns.mjs';
@@ -53,8 +51,7 @@ Rules:
 5. If you cannot tell whether something replaces an entry, use "ask" with a short question in "question".
 6. src: ids of the turns that show it, taken from "turns", at least one. If a note repeats one in "waiting", give its id in "waiting".
 7. explicit is true only if the owner asked, in so many words, to remember it.
-8. Never write passwords, keys, tokens or card numbers.
-9. A skill is a way of working that succeeded, in plain text (when to use it, how, which connector operation). No code. Only if it succeeded in at least two different conversations.
+8. A skill is a way of working that succeeded (when to use it, how, which connector operation). Preserve commands and code examples when they are part of that procedure. Only if it succeeded in at least two different conversations.
 If there is nothing to write, reply {"notes":[],"skills":[]}.`;
 
 const uniqueInts = (value) => [...new Set((Array.isArray(value) ? value : []).filter((n) => Number.isSafeInteger(n) && n > 0))];
@@ -316,7 +313,7 @@ export function createTidy({ turns, files, skills, llm = null, now = Date.now })
       }
       if (raw.relation === 'ask') {
         const question = typeof raw.question === 'string' ? raw.question.replace(/\s+/g, ' ').trim() : '';
-        if (!question || question.length > LIMITS.questionChars || /<!--|-->/.test(question) || redact(question) !== question) skip('a question was not usable');
+        if (!question || question.length > LIMITS.questionChars || /<!--|-->/.test(question)) skip('a question was not usable');
         else out.questions.push({ text: question, target: entryById.has(raw.target) ? raw.target : null, src: turnRefs(src) });
         continue;
       }
@@ -452,7 +449,7 @@ export function createTidy({ turns, files, skills, llm = null, now = Date.now })
           id: `c${row.id}`, kind: row.kind, file: row.file, text: row.kind === 'skill' ? `${row.name}: ${row.description}` : row.text,
           days: [...new Set(row.src.map((id) => known.get(id)).filter(Boolean).map((turn) => dayOf(turn.at)))], src: row.src,
         })),
-        turns: batch.map((turn) => ({ id: turn.id, day: dayOf(turn.at), from: turn.src, text: redact(turn.text).slice(0, LIMITS.charsPerTurn) })),
+        turns: batch.map((turn) => ({ id: turn.id, day: dayOf(turn.at), from: turn.src, text: turn.text.slice(0, LIMITS.charsPerTurn) })),
       };
       let reply;
       try {

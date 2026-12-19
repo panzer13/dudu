@@ -4,6 +4,44 @@ import Darwin
 enum ConnectionAddressKind: String, Codable, Sendable {
     case lan
     case internet = "public"
+    /// The free relay server (docs/relay.md): for a computer the phone cannot reach any other way. The App builds its address from the computer's Relay id (`RelayRoute`); it is never typed, shown or copied.
+    case relay
+
+    /// The order the routes are tried in: the local network, then the public address, and Relay last.
+    static let inOrderOfUse: [ConnectionAddressKind] = [.lan, .internet, .relay]
+}
+
+/// Relay's one address shape and its one name. The server's domain is written here and nowhere else in the App (the plugin and `relay/` carry the same); a computer is `<id>.<domain>`, where the id is its Relay id
+/// from the pairing link (`relay=`) or the connect answer. What the person is shown for the route is `name`, never the address.
+enum RelayRoute {
+    static let rootDomain = "dudu-relay.nature-lang.cn"
+    /// A proper name, not a sentence: it is not translated.
+    static let name = "Relay"
+
+    /// The id of a computer's Relay route: the first 16 characters of its key's hash, in lower-case base32.
+    static func isHostID(_ value: String) -> Bool {
+        value.range(of: #"^[a-z2-7]{16}$"#, options: .regularExpression) != nil
+    }
+
+    static func route(hostID: String) -> ConnectionAddress? {
+        isHostID(hostID) ? ConnectionAddress(kind: .relay, url: "https://\(hostID).\(rootDomain)") : nil
+    }
+
+    /// The Relay id in a host name, when the host is one of Relay's.
+    static func hostID(inHost host: String) -> String? {
+        let host = host.lowercased()
+        let suffix = ".\(rootDomain)"
+        guard host.hasSuffix(suffix) else { return nil }
+        let id = String(host.dropLast(suffix.count))
+        return isHostID(id) ? id : nil
+    }
+
+    /// The route a pairing link names with `relay=<id>`: one item only, and an id of the right shape. Anything else is ignored (the link works without it).
+    static func route(inLinkItems items: [URLQueryItem]) -> ConnectionAddress? {
+        let named = items.filter { $0.name == "relay" }
+        guard named.count == 1, let id = named[0].value else { return nil }
+        return route(hostID: id)
+    }
 }
 
 struct ConnectionAddress: Codable, Sendable, Equatable, Hashable, Identifiable {
@@ -21,11 +59,24 @@ struct ConnectionAddress: Codable, Sendable, Equatable, Hashable, Identifiable {
         parts.host = host.lowercased()
         parts.path = ""
         guard let url = parts.string else { throw DuduFailure.invalidLink }
+        // A host of Relay's is the relay route, whatever a link or an old record called it; and only a host of Relay's is: the App connects to no other address as Relay.
+        if RelayRoute.hostID(inHost: host) != nil {
+            guard scheme == "https", parts.port == nil else { throw DuduFailure.invalidLink }
+            return ConnectionAddress(kind: .relay, url: url)
+        }
+        if kind == .relay { throw DuduFailure.invalidLink }
         return ConnectionAddress(kind: kind ?? (ConnectionEndpoint.isLocalHost(host) ? .lan : .internet), url: url)
     }
 
+    /// A computer's addresses after the person edited the LAN and public ones: the edited ones (at least one of them, as before), then the computer's own Relay route, which the person cannot see or edit and
+    /// which saving must not lose.
+    static func edited(_ edited: [ConnectionAddress], keepingRelayOf current: [ConnectionAddress]) throws -> [ConnectionAddress] {
+        let own = try validated(edited.filter { $0.kind != .relay })
+        return try validated(own + current.filter { $0.kind == .relay })
+    }
+
     static func validated(_ addresses: [ConnectionAddress]) throws -> [ConnectionAddress] {
-        guard !addresses.isEmpty, addresses.count <= 32 else { throw DuduFailure.invalidLink }
+        guard !addresses.isEmpty, addresses.count <= 33 else { throw DuduFailure.invalidLink }
         var result: [ConnectionAddress] = []
         for address in addresses {
             let route = try normalized(address.url, kind: address.kind)
@@ -35,6 +86,8 @@ struct ConnectionAddress: Codable, Sendable, Equatable, Hashable, Identifiable {
                 result.append(route)
             }
         }
+        let relayCount = result.filter { $0.kind == .relay }.count
+        guard relayCount <= 1, result.count - relayCount <= 32 else { throw DuduFailure.invalidLink }
         return result
     }
 }
@@ -48,6 +101,29 @@ struct ConnectionEndpoint: Sendable {
     var addresses: [ConnectionAddress]
     var probeId: String?
     var addressesEdited = false
+    /// The limits of the active connection. These are read from `ready` and never saved.
+    var textOnly = false
+    var relayImages = false
+
+    /// The computer's Relay id from its connect answer: the route is added when the computer has none yet (one paired before Relay existed gains it on its next connect, without a new link), and replaces
+    /// the one that names another id (the computer's key changed). An id of the wrong shape is ignored. A computer that does not say one keeps the route it has.
+    mutating func adoptRelay(hostID: String?, enabled: Bool? = nil) {
+        if enabled == false {
+            addresses.removeAll { $0.kind == .relay }
+            return
+        }
+        guard let hostID, let route = RelayRoute.route(hostID: hostID) else { return }
+        addresses.removeAll { $0.kind == .relay && $0 != route }
+        if !addresses.contains(route) { addresses.append(route) }
+    }
+
+    mutating func syncRoutes(from routes: [ConnectionAddress], relayHostID: String?, relayEnabled: Bool?) throws {
+        let known = try ConnectionAddress.validated(routes.filter { $0.kind != .relay })
+        // The current origin can keep serving this connection after it is removed from the saved routes.
+        addresses = try ConnectionAddress.validated(known + addresses.filter { $0.kind == .relay })
+        adoptRelay(hostID: relayHostID, enabled: relayEnabled)
+        addressesEdited = false
+    }
 
     static func parse(_ input: String, name overrideName: String = "") throws -> ConnectionEndpoint {
         guard input.utf8.count <= 128 * 1024 else { throw DuduFailure.invalidLink }
@@ -132,6 +208,10 @@ struct ConnectionEndpoint: Sendable {
         guard let originURL = origin.string else { throw DuduFailure.invalidLink }
         if !routes.contains(where: { $0.url == originURL }) {
             routes.insert(try ConnectionAddress.normalized(originURL), at: 0)
+        }
+        // Relay comes after the LAN and public routes, and only where the routes can be verified (a link with a device id). A link that says it wrongly is still a link.
+        if probeId != nil, let relay = RelayRoute.route(inLinkItems: items), !routes.contains(relay) {
+            routes.append(relay)
         }
         routes = try ConnectionAddress.validated(routes)
         return ConnectionEndpoint(

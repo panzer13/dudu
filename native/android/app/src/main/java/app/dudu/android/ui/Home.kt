@@ -160,7 +160,7 @@ private fun HomeRoots(state: UiState, model: DuduViewModel, active: Boolean, ope
     LaunchedEffect(state.computerId, state.connected, active, lifecycle) {
         if (active && state.connected) lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
-                model.refreshInboxCount()
+                model.refreshInboxCount(ifDue = true)
                 kotlinx.coroutines.delay(5_000)
             }
         }
@@ -191,6 +191,8 @@ private fun HomeRoots(state: UiState, model: DuduViewModel, active: Boolean, ope
 
 @Composable
 private fun BoardPage(state: UiState, model: DuduViewModel, openDrawer: () -> Unit) {
+    var showingProperties by remember(state.computerId) { mutableStateOf(false) }
+    var revealed by remember(state.computerId) { mutableStateOf<String?>(null) }
     Scaffold(containerColor = MaterialTheme.colorScheme.surface,
             topBar = {
                 CenterAlignedTopAppBar(
@@ -203,13 +205,13 @@ private fun BoardPage(state: UiState, model: DuduViewModel, openDrawer: () -> Un
                     colors = TopAppBarDefaults.centerAlignedTopAppBarColors(containerColor = MaterialTheme.colorScheme.surface),
                     title = {}, // no page title on the board (owner, 2026-11-18: "app 顶部的看板两个字不需要了"); the bar is the menu and the two buttons
                     actions = {
-                        // The magnifier opens the search page; 额度 and 事项 are in the ··· menu (owner, 2026-11-27, `.local/designs/phone-search-2026-11-27/`), a drop-down like the conversation's.
+                        // Scheme B keeps 属性 alongside 事项 and 额度 in the native more menu.
                         IconButton(onClick = model::openSearch, enabled = state.connected, modifier = Modifier.testTag("search")) {
                             Glyph(DuduGlyphs.search, w("搜索"))
                         }
                         var menu by remember { mutableStateOf(false) }
                         Box {
-                            IconButton(onClick = { menu = true }, modifier = Modifier.testTag("board-more")) {
+                            IconButton(onClick = { revealed = null; menu = true }, modifier = Modifier.testTag("board-more")) {
                                 Glyph(DuduGlyphs.options, stringResource(R.string.more))
                             }
                             DropdownMenu(menu, { menu = false }) {
@@ -219,6 +221,9 @@ private fun BoardPage(state: UiState, model: DuduViewModel, openDrawer: () -> Un
                                 DropdownMenuItem(text = { Text(stringResource(R.string.quota)) }, leadingIcon = { Glyph(DuduGlyphs.quota, size = 18) },
                                     enabled = state.connected && !state.busy, modifier = Modifier.testTag("quota"),
                                     onClick = { menu = false; model.show(Panel.Quota) })
+                                DropdownMenuItem(text = { Text(w("属性")) }, leadingIcon = { Glyph(DuduGlyphs.properties, size = 18) },
+                                    modifier = Modifier.testTag("board-properties"),
+                                    onClick = { menu = false; showingProperties = true })
                             }
                         }
                     },
@@ -233,7 +238,6 @@ private fun BoardPage(state: UiState, model: DuduViewModel, openDrawer: () -> Un
             var showingFilters by remember(state.computerId) { mutableStateOf(false) }
             var pinsExpanded by remember(state.computerId) { mutableStateOf(false) }
             // One swiped row at a time, as on the iPhone: a scroll, another scope, a menu or leaving the page closes it.
-            var revealed by remember(state.computerId) { mutableStateOf<String?>(null) }
             val pageActive = LocalHomePage.current?.active != false
             val list = rememberLazyListState()
             LaunchedEffect(list) {
@@ -290,7 +294,7 @@ private fun BoardPage(state: UiState, model: DuduViewModel, openDrawer: () -> Un
                             read = { model.read(row) }, pin = { model.pin(row) }, revealed = revealed == row.id, onReveal = { open ->
                                 if (open) revealed = row.id else if (revealed == row.id) revealed = null
                             }) { close ->
-                            Surface { ConversationRow(row, busy(row), onClick = { close(); open(row) },
+                            Surface { ConversationRow(row, busy(row), properties = state.boardDisplayProperties, onClick = { close(); open(row) },
                                 onLongClick = { menu(row, it) }, onChildren = {
                                     revealed = null
                                     model.navigate(Route("subissues", target = row.issue?.id?.toString()))
@@ -302,7 +306,13 @@ private fun BoardPage(state: UiState, model: DuduViewModel, openDrawer: () -> Un
             }
             if (showingFilters) {
                 BoardFilterSheet(home, scoped, filters, close = { showingFilters = false },
-                    reset = model::resetBoardFilters, toggle = model::toggleBoardFilter)
+                    reset = model::resetBoardFilters, toggle = model::toggleBoardFilter, configStatuses = state.configStatuses)
+            }
+            if (showingProperties) {
+                BoardDisplaySheet(state.boardDisplayProperties, close = { showingProperties = false },
+                    project = { model.setBoardDisplay(project = it) },
+                    priority = { model.setBoardDisplay(priority = it) },
+                    reset = { model.setBoardDisplay(project = false, priority = false) })
             }
         }
 
@@ -354,16 +364,18 @@ private fun BoardConnectionNotice() {
  * One row of the board, the iPhone's `BoardConversationRow`: the avatar, the title (a sub-issue's under its parent) and the time, the last message and the agent's logo, which a spinner
  * replaces while the row's own change is saved. The sub-issue progress is a button of its own, 44 dp high, 8 dp before the logo, over the row's own tap.
  * The search page draws its conversations with it too (owner, 2026-11-27: each place in the rows of its own page): `highlight` is what was typed, whose words are coloured, and `snippet` the
- * line of the conversation's text that matched, which takes the place of the last message on two lines at most, so that the row is as tall as it needs; it has no long press and no progress button.
+ * line of the conversation's text that matched, which takes the place of the last message on two lines at most, so that the row is as tall as it needs. Both places use the same long-press menu.
  */
 @Composable
 internal fun ConversationRow(row: Conversation, busy: Boolean, onClick: () -> Unit, onLongClick: ((IntRect) -> Unit)?, onChildren: () -> Unit,
-    highlight: String = "", snippet: String? = null) {
+    highlight: String = "", snippet: String? = null, properties: BoardDisplayProperties = BoardDisplayProperties()) {
     var anchor by remember(row.id) { mutableStateOf(IntRect.Zero) }
     val interaction = remember { MutableInteractionSource() }
     val issue = row.issue
     val tall = snippet != null
     val progress = issue?.takeIf { it.subTotal > 0 && !tall }
+    val projectName = issue?.project?.name?.takeIf { properties.project && it.isNotEmpty() }
+    val project = projectName?.let { boardProjectDisplay(it) }
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     Box(Modifier.fillMaxWidth().then(if (tall) Modifier.heightIn(min = 66.dp) else Modifier.height(66.dp))) {
         Row((if (tall) Modifier.fillMaxWidth() else Modifier.fillMaxSize()).testTag("row-${row.id}")
@@ -377,6 +389,10 @@ internal fun ConversationRow(row: Conversation, busy: Boolean, onClick: () -> Un
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(if (tall) 3.dp else BoardLayout.lineSpacing.dp)) {
                 Row(Modifier.height(BoardLayout.titleLineHeight.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (properties.priority && issue != null) {
+                        IssuePriorityMark(issue.priority)
+                        Spacer(Modifier.width(4.dp))
+                    }
                     BoardConversationTitle(if (row.id == "assistant") stringResource(R.string.dudu) else row.title, issue?.parent,
                         17.sp, 22.sp, Modifier.weight(1f), highlight)
                     if (row.receivedAt > 0) {
@@ -395,13 +411,14 @@ internal fun ConversationRow(row: Conversation, busy: Boolean, onClick: () -> Un
                         color = muted)
                     // Room for the progress button above, which draws the same label.
                     if (progress != null) Box(Modifier.alpha(0f)) { SubIssueProgressLabel(progress.subDone, progress.subTotal) }
+                    if (project != null && projectName != null) BoardProjectChip(projectName, project)
                     if (busy) Box(Modifier.size(BoardLayout.agentSize.dp), contentAlignment = Alignment.Center) { RowSpinner(12) }
                     else if (issue != null) AgentLogo(issue.agent, BoardLayout.agentSize)
                 }
             }
         }
         if (progress != null) Box(Modifier.align(Alignment.CenterEnd)
-            .padding(end = (BoardLayout.horizontalInset + BoardLayout.agentSize).dp)
+            .padding(end = (BoardLayout.horizontalInset + BoardLayout.agentSize).dp + (project?.width?.plus(8.dp) ?: 0.dp))
             .offset(y = ((BoardLayout.titleLineHeight + BoardLayout.lineSpacing) / 2f).dp)
             .height(44.dp).clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = onChildren)
             .padding(horizontal = 8.dp).testTag("subissues-${progress.id}"), contentAlignment = Alignment.Center) {
@@ -564,6 +581,8 @@ fun problemText(code: String): String = when (code) {
     "UNSUPPORTED" -> w("暂不支持此操作。")
     "FORBIDDEN" -> w("电脑拒绝了此操作。")
     "BUSY", "busy" -> w("电脑正在处理其他操作，请稍后重试。")
+    // Relay's own answer (429 QUOTA): this computer has used up its traffic of the month (the iPhone's `DuduFailure.message`).
+    "QUOTA" -> w("本月 Relay 流量已用完")
     "LIMIT_EXCEEDED" -> w("上传失败")
     // A message of 嘟嘟's box to an issue that was not sent or not delivered: the desktop's approved words, as the iPhone's `AssistantRelayResult.errorText`.
     "RELAY_empty_request" -> w("@ 后面还要写要说的话。")

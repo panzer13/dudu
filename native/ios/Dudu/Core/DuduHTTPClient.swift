@@ -2,6 +2,12 @@ import Foundation
 import CryptoKit
 
 protocol DuduTransport: Sendable {
+    func supportsListUpdates() async -> Bool
+    func supportsBoardSync() async -> Bool
+    func supportsNativeConfig() async -> Bool
+    func supportsConversationSync() async -> Bool
+    func confirmBoardCursor(_ cursor: String, generation: Int) async
+    func confirmConversationCursor(_ cursor: String?, generation: Int) async
     func connect(
         endpoint: ConnectionEndpoint,
         expectedComputerId: String?,
@@ -13,6 +19,8 @@ protocol DuduTransport: Sendable {
     #if !DUDU_APP_EXTENSION
     func uploadFile(_ file: PickedFile, sessionID: String) async throws -> JSONValue
     func downloadVideo(_ parameters: [String: JSONValue]) async throws -> URL
+    func videoCover(_ parameters: [String: JSONValue]) async throws -> ConversationImagePayload?
+    func videoStream(_ parameters: [String: JSONValue]) async throws -> URL
     #endif
     func disconnect() async
     func disconnect(throughGeneration: Int) async
@@ -21,9 +29,17 @@ protocol DuduTransport: Sendable {
 }
 
 extension DuduTransport {
+    func supportsListUpdates() async -> Bool { false }
+    func supportsBoardSync() async -> Bool { false }
+    func supportsNativeConfig() async -> Bool { false }
+    func supportsConversationSync() async -> Bool { false }
+    func confirmBoardCursor(_ cursor: String, generation: Int) async {}
+    func confirmConversationCursor(_ cursor: String?, generation: Int) async {}
     #if !DUDU_APP_EXTENSION
     func uploadFile(_ file: PickedFile, sessionID: String) async throws -> JSONValue { throw DuduFailure.remote("UNSUPPORTED") }
     func downloadVideo(_ parameters: [String: JSONValue]) async throws -> URL { throw DuduFailure.remote("UNSUPPORTED") }
+    func videoCover(_ parameters: [String: JSONValue]) async throws -> ConversationImagePayload? { nil }
+    func videoStream(_ parameters: [String: JSONValue]) async throws -> URL { throw DuduFailure.remote("UNSUPPORTED") }
     #endif
     func resolvedEndpoint() async -> ConnectionEndpoint? { nil }
     func verifyEndpoint(_ endpoint: ConnectionEndpoint) async throws -> ConnectionEndpoint {
@@ -31,21 +47,65 @@ extension DuduTransport {
     }
 }
 
-private struct HTTPReadyResponse: Decodable, Sendable {
+/// The computer's answer to `connect`. `textOnly` and `relay` are new and optional (an older computer says neither): they are read leniently, so an answer that says them wrongly is still a connection.
+struct HTTPReadyResponse: Decodable, Sendable {
     struct Computer: Decodable, Sendable {
         let id: String
         let name: String
         let addresses: [ConnectionAddress]?
     }
 
+    /// This computer's Relay id: said only when the computer has Relay on and this app said it understands it.
+    struct Relay: Decodable, Sendable {
+        let hostId: String
+    }
+
     let type: String
     let protocolVersion: Int
     let computer: Computer
+    let capabilities: [String]
     let deviceId: String?
+    let connectionId: String?
+    /// The legacy flag for a restricted Relay connection. An image-enabled Relay also sends `relayImages`.
+    let textOnly: Bool?
+    let relayImages: Bool?
+    let relay: Relay?
+    let relayEnabled: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case type, computer, deviceId
+        case type, computer, deviceId, connectionId, capabilities, textOnly, relayImages, relay, relayEnabled
         case protocolVersion = "protocol"
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        type = try container.decode(String.self, forKey: .type)
+        protocolVersion = try container.decode(Int.self, forKey: .protocolVersion)
+        computer = try container.decode(Computer.self, forKey: .computer)
+        capabilities = (try? container.decode([String].self, forKey: .capabilities)) ?? []
+        deviceId = try container.decodeIfPresent(String.self, forKey: .deviceId)
+        connectionId = try? container.decodeIfPresent(String.self, forKey: .connectionId)
+        textOnly = try? container.decodeIfPresent(Bool.self, forKey: .textOnly)
+        relayImages = try? container.decodeIfPresent(Bool.self, forKey: .relayImages)
+        relay = try? container.decodeIfPresent(Relay.self, forKey: .relay)
+        relayEnabled = try? container.decodeIfPresent(Bool.self, forKey: .relayEnabled)
+    }
+}
+
+struct SyncedRoutesPayload: Decodable, Sendable {
+    let addresses: [ConnectionAddress]
+    let relay: HTTPReadyResponse.Relay?
+    let relayEnabled: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case addresses, relay, relayEnabled
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        addresses = try container.decode([ConnectionAddress].self, forKey: .addresses)
+        relay = try? container.decodeIfPresent(HTTPReadyResponse.Relay.self, forKey: .relay)
+        relayEnabled = try? container.decodeIfPresent(Bool.self, forKey: .relayEnabled)
     }
 }
 
@@ -96,11 +156,15 @@ private struct HTTPEvent: Decodable {
 private struct HTTPEventBatch: Decodable {
     let cursor: Int
     let events: [HTTPEvent]
+    let board: JSONValue?
+    let conversation: JSONValue?
 }
 
 private struct HTTPEventsRequest: Encodable {
     let cursor: Int
     let waitMs: Int
+    let boardCursor: String?
+    let conversationCursor: String?
 }
 
 private final class NativeHTTPNoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
@@ -119,13 +183,21 @@ actor DuduHTTPClient: DuduTransport {
     private struct ActiveConnection {
         let endpoint: ConnectionEndpoint
         let generation: Int
+        let connectionId: String?
+        let listUpdates: Bool
+        let boardSync: Bool
+        let nativeConfig: Bool
+        let conversationSync: Bool
         let onEvent: @Sendable (JSONValue) async -> Void
         let onDisconnect: @Sendable () async -> Void
+        var boardCursor: String?
+        var conversationCursor: String?
         var eventsTask: Task<Void, Never>?
     }
 
     private let session: URLSession
     private let redirectDelegate: NativeHTTPNoRedirectDelegate
+    private let background: Bool
     private let decoder = JSONDecoder()
     private let encoder = JSONEncoder()
     private var active: ActiveConnection?
@@ -133,7 +205,8 @@ actor DuduHTTPClient: DuduTransport {
     private var connectGateHeld = false
     private var connectWaiters: [CheckedContinuation<Void, Never>] = []
 
-    init(configuration suppliedConfiguration: URLSessionConfiguration = .ephemeral) {
+    init(configuration suppliedConfiguration: URLSessionConfiguration = .ephemeral, background: Bool = false) {
+        self.background = background
         let configuration = (suppliedConfiguration.copy() as? URLSessionConfiguration)
             ?? suppliedConfiguration
         configuration.httpCookieStorage = nil
@@ -152,15 +225,26 @@ actor DuduHTTPClient: DuduTransport {
     /// `board.latest`: its chat rows are drawn as the plugin sends them, so it may be sent the owner's own last message as a row's preview and time (the newest message of either side).
     /// `board.wake`: while it is away, the computer may send it a silent push when the board changes, and it reads the board and writes it down before it is opened (`BoardWake`).
     /// `notifications.service`: it has a notification extension (`DuduNotificationService`). The plugin does not branch on it today (a notice carries `mutable-content` and `content-available` both); it tells which phones have the extension.
-    static let capabilities = ["settings.rich", "board.push", "board.latest", "board.wake", "notifications.service", "search.filters", "inbox.forward-note"]
-    private static var declaration: Data {
+    /// `relay`: it knows Relay's route (`relay=` in a pairing link, `RelayRoute`), and is told `textOnly` on a connection that came through it and the computer's Relay id (`ready.relay`).
+    /// `navigation.version`: it keeps the navigation list with the `version` the plugin gave it and sends that back as `known` the next time, so that a list that did not change is not sent again (`unchanged`).
+    /// `board.version`: the same for the board (`board.list`): the version it holds goes back as `known`, and a board that did not change is answered `unchanged`.
+    /// `sessions.archived`: the list of sessions (`session.list`) comes without the archived ones, which the sidebar does not show unless the person asks, and the archived ones are read apart (`archived: true`), each list with its own version (2026-12-10).
+    /// `board.delta`, `sessions.delta`: a board or a list of sessions that changed is answered with the rows that changed since the version the phone holds, and the ids that are gone, not the whole list (2026-12-10).
+    /// `inbox.version`: the same for the first page of a tab of the Collector (`inbox.list`): the version it holds goes back as `known`, and a page that did not change is answered `unchanged`.
+    /// `sessions.version`: the same for the list of sessions (`session.list`), which answers an object with the list in it when the computer knows it.
+    /// `lists.push`: change notifications can carry the board, active sessions and inbox rows that changed.
+    /// `board.sync`: resume the board from its own saved cursor, separate from the connection's event cursor.
+    /// `connection.id`: scope requests, event polls and disconnects to the exact connection token returned in ready.
+    static let capabilities = ["settings.rich", "board.push", "board.latest", "board.wake", "notifications.service", "search.filters", "inbox.forward-note", "issues.models", "conversation.video-links", "conversation.video-stream", "conversation.handoff", "conversation.handoff.pending", "conversation.codex-speed", "relay", "relay.images", "navigation.version", "board.version", "sessions.version", "sessions.archived", "inbox.version", "board.delta", "sessions.delta", "catalog.version", "lists.push", "board.sync", "board.messages", "board.fields", "conversation.sync", "conversation.tools.compact", "conversation.thinking.lazy", "config.v1", "connection.id"]
+    private static func declaration(background: Bool) -> Data {
         let info = Bundle.main.infoDictionary ?? [:]
         let app = [
             "platform": "ios",
             "version": info["CFBundleShortVersionString"] as? String ?? "",
             "build": info["CFBundleVersion"] as? String ?? "",
         ]
-        let body: [String: Any] = ["app": app, "capabilities": capabilities]
+        var body: [String: Any] = ["app": app, "capabilities": capabilities]
+        if background { body["background"] = true }
         return (try? JSONSerialization.data(withJSONObject: body)) ?? Data("{}".utf8)
     }
 
@@ -180,7 +264,10 @@ actor DuduHTTPClient: DuduTransport {
         if let previous = active {
             active = nil
             previous.eventsTask?.cancel()
-            _ = try? await perform(endpoint: previous.endpoint, route: "disconnect", body: Data("{}".utf8), timeout: 5)
+            _ = try? await perform(
+                endpoint: previous.endpoint, route: "disconnect", body: Data("{}".utf8),
+                timeout: 5, connectionId: previous.connectionId
+            )
         }
         guard generation == latestGeneration else { throw DuduFailure.switchedComputer }
 
@@ -203,21 +290,32 @@ actor DuduHTTPClient: DuduTransport {
         }
         let (selectedEndpoint, ready) = selected
         guard generation == latestGeneration else {
-            _ = try? await perform(endpoint: selectedEndpoint, route: "disconnect", body: Data("{}".utf8), timeout: 2)
+            _ = try? await perform(
+                endpoint: selectedEndpoint, route: "disconnect", body: Data("{}".utf8),
+                timeout: 2, connectionId: ready.connectionId
+            )
             throw DuduFailure.switchedComputer
         }
 
         active = ActiveConnection(
             endpoint: selectedEndpoint,
             generation: generation,
+            connectionId: ready.connectionId,
+            listUpdates: ready.capabilities.contains("lists.push"),
+            boardSync: ready.capabilities.contains("board.sync"),
+            nativeConfig: ready.capabilities.contains("config.v1"),
+            conversationSync: ready.capabilities.contains("conversation.sync"),
             onEvent: onEvent,
             onDisconnect: onDisconnect
         )
-        let eventsTask = Task { [weak self] in
-            guard let self else { return }
-            await self.pollEvents(generation: generation)
+        // Ephemeral background fetches (silent push / notification extension) only read the board and never consume events.
+        if !background {
+            let eventsTask = Task { [weak self] in
+                guard let self else { return }
+                await self.pollEvents(generation: generation)
+            }
+            active?.eventsTask = eventsTask
         }
-        active?.eventsTask = eventsTask
         if let origin = try? ConnectionAddress.normalized(selectedEndpoint.httpURL.absoluteString),
            let route = selectedEndpoint.addresses.first(where: { $0.url == origin.url }) {
             DuduLog.record("http.route.selected", state: route.kind.rawValue)
@@ -227,6 +325,20 @@ actor DuduHTTPClient: DuduTransport {
     }
 
     func resolvedEndpoint() async -> ConnectionEndpoint? { active?.endpoint }
+    func supportsListUpdates() async -> Bool { active?.listUpdates == true }
+    func supportsBoardSync() async -> Bool { active?.boardSync == true }
+    func supportsNativeConfig() async -> Bool { active?.nativeConfig == true }
+    func supportsConversationSync() async -> Bool { active?.conversationSync == true }
+
+    func confirmBoardCursor(_ cursor: String, generation: Int) async {
+        guard active?.generation == generation, active?.boardSync == true else { return }
+        active?.boardCursor = cursor
+    }
+
+    func confirmConversationCursor(_ cursor: String?, generation: Int) async {
+        guard active?.generation == generation else { return }
+        active?.conversationCursor = cursor
+    }
 
     /// Used by the address editor too. It verifies identity without changing the active connection.
     func verifyEndpoint(_ endpoint: ConnectionEndpoint) async throws -> ConnectionEndpoint {
@@ -234,7 +346,7 @@ actor DuduHTTPClient: DuduTransport {
             throw DuduFailure.remote("AUTH_REQUIRED")
         }
         var failure = DuduFailure.connectionFailed
-        for kind in [ConnectionAddressKind.lan, .internet] {
+        for kind in ConnectionAddressKind.inOrderOfUse {
             let routes = endpoint.addresses.filter { $0.kind == kind }
             guard !routes.isEmpty else { continue }
             do { return try endpoint.selecting(await firstVerified(routes, endpoint: endpoint)) }
@@ -262,7 +374,7 @@ actor DuduHTTPClient: DuduTransport {
         }
         guard endpoint.computerId != nil else { throw DuduFailure.invalidLink }
         var failure = DuduFailure.connectionFailed
-        for kind in [ConnectionAddressKind.lan, .internet] {
+        for kind in ConnectionAddressKind.inOrderOfUse {
             var remaining = endpoint.addresses.filter { $0.kind == kind }
             while !remaining.isEmpty {
                 try Task.checkCancellation()
@@ -294,9 +406,11 @@ actor DuduHTTPClient: DuduTransport {
         let data: Data
         let response: HTTPURLResponse
         do {
-            (data, response) = try await perform(endpoint: endpoint, route: "connect", body: Self.declaration, timeout: 12)
+            (data, response) = try await perform(
+                endpoint: endpoint, route: "connect", body: Self.declaration(background: background), timeout: 12
+            )
         } catch {
-            if generation == latestGeneration {
+            if !background, generation == latestGeneration {
                 // Finish cleanup before trying another route of this same device.
                 _ = try? await perform(endpoint: endpoint, route: "disconnect", body: Data("{}".utf8), timeout: 2)
             }
@@ -310,7 +424,10 @@ actor DuduHTTPClient: DuduTransport {
             throw DuduFailure.protocolError
         }
         if let expectedComputerId, expectedComputerId != ready.computer.id {
-            _ = try? await perform(endpoint: endpoint, route: "disconnect", body: Data("{}".utf8), timeout: 2)
+            _ = try? await perform(
+                endpoint: endpoint, route: "disconnect", body: Data("{}".utf8),
+                timeout: 2, connectionId: ready.connectionId
+            )
             throw DuduFailure.identityMismatch
         }
         if let expectedDevice = endpoint.probeId, ready.deviceId != expectedDevice {
@@ -322,12 +439,14 @@ actor DuduHTTPClient: DuduTransport {
             guard ConnectionEndpoint.validIdentity(id) else { throw DuduFailure.protocolError }
             resolved.probeId = id
         }
-        if !endpoint.addressesEdited, let routes = ready.computer.addresses {
-            var known = try ConnectionAddress.validated(routes)
-            let current = try ConnectionAddress.normalized(endpoint.httpURL.absoluteString)
-            if !known.contains(where: { $0.url == current.url }) { known.append(current) }
-            resolved.addresses = try ConnectionAddress.validated(known)
+        if let routes = ready.computer.addresses {
+            try resolved.syncRoutes(from: routes, relayHostID: ready.relay?.hostId, relayEnabled: ready.relayEnabled)
+        } else {
+            resolved.adoptRelay(hostID: ready.relay?.hostId, enabled: ready.relayEnabled)
+            resolved.addressesEdited = false
         }
+        resolved.textOnly = ready.textOnly == true
+        resolved.relayImages = resolved.textOnly && ready.relayImages == true
         return (resolved, ready)
     }
 
@@ -377,11 +496,14 @@ actor DuduHTTPClient: DuduTransport {
         // This request intentionally has no Authorization header, pairing token or URL query.
         let data: Data
         let response: URLResponse
+        // How long a refusal took says whether it came from this phone (a few milliseconds: no route) or from the way out (a round trip).
+        let began = ProcessInfo.processInfo.systemUptime
         do {
             (data, response) = try await session.data(for: request)
         } catch {
             if !Task.isCancelled {
-                DuduLog.networkFailure("http.probe.\(route.kind.rawValue).fail", error: error)
+                DuduLog.networkFailure("http.probe.\(route.kind.rawValue).fail", error: error,
+                                       elapsedMs: (ProcessInfo.processInfo.systemUptime - began) * 1_000)
             }
             throw error
         }
@@ -411,7 +533,8 @@ actor DuduHTTPClient: DuduTransport {
     private func routeFailure(_ failure: DuduFailure, endpoint: ConnectionEndpoint) -> DuduFailure {
         if failure == .connectionFailed || failure == .timedOut {
             guard endpoint.addresses.contains(where: { $0.kind == .lan }) else { return failure }
-            return .routesUnavailable(onlyLAN: !endpoint.addresses.contains(where: { $0.kind == .internet }))
+            // "Only the LAN address" is said of a computer with no other route: neither a public address nor Relay.
+            return .routesUnavailable(onlyLAN: !endpoint.addresses.contains(where: { $0.kind != .lan }))
         }
         return failure
     }
@@ -430,7 +553,8 @@ actor DuduHTTPClient: DuduTransport {
                 endpoint: connection.endpoint,
                 route: "request",
                 body: body,
-                timeout: TimeInterval(max(1, min(timeoutSeconds, 300)))
+                timeout: TimeInterval(max(1, min(timeoutSeconds, 300))),
+                connectionId: connection.connectionId
             )
             receivedResponse = true
             guard response.statusCode == 200 else {
@@ -481,7 +605,7 @@ actor DuduHTTPClient: DuduTransport {
     func uploadFile(_ file: PickedFile, sessionID: String) async throws -> JSONValue {
         guard let connection = active, connection.generation == latestGeneration else { throw DuduFailure.disconnected }
         let id = UUID().uuidString.lowercased()
-        var request = try fileRequest(connection.endpoint, route: "file/upload", id: id)
+        var request = try fileRequest(connection.endpoint, route: "file/upload", id: id, connectionId: connection.connectionId)
         guard var components = URLComponents(url: request.url!, resolvingAgainstBaseURL: false) else { throw DuduFailure.invalidLink }
         components.queryItems = [.init(name: "id", value: sessionID), .init(name: "name", value: file.name)]
         request.url = components.url
@@ -510,10 +634,59 @@ actor DuduHTTPClient: DuduTransport {
         }
     }
 
+    func videoCover(_ parameters: [String: JSONValue]) async throws -> ConversationImagePayload? {
+        struct Cover: Decodable { let poster: ConversationImagePayload? }
+        do {
+            let (data, _) = try await videoRequest("file/video/cover", parameters)
+            return try decoder.decode(Cover.self, from: data).poster
+        } catch DuduFailure.remote("UNSUPPORTED") {
+            return nil
+        }
+    }
+
+    func videoStream(_ parameters: [String: JSONValue]) async throws -> URL {
+        struct Playback: Decodable { let ticket: String }
+        let (data, url) = try await videoRequest("file/video/stream", parameters)
+        let ticket = try decoder.decode(Playback.self, from: data).ticket
+        guard ticket.range(of: #"^[A-Za-z0-9_-]{43}$"#, options: .regularExpression) != nil else {
+            throw DuduFailure.protocolError
+        }
+        return url.appendingPathComponent(ticket)
+    }
+
+    private func videoRequest(_ route: String, _ parameters: [String: JSONValue]) async throws -> (Data, URL) {
+        guard let connection = active else { throw DuduFailure.disconnected }
+        let id = UUID().uuidString.lowercased()
+        var request = try fileRequest(connection.endpoint, route: route, id: id, connectionId: connection.connectionId)
+        guard let url = request.url else { throw DuduFailure.invalidLink }
+        request.timeoutInterval = 20
+        request.httpBody = try encoder.encode(parameters)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        do {
+            let (data, response) = try await session.data(for: request)
+            try Task.checkCancellation()
+            guard let response = response as? HTTPURLResponse else { throw DuduFailure.protocolError }
+            if response.statusCode == 404 { throw DuduFailure.remote("UNSUPPORTED") }
+            guard response.statusCode == 200 else { throw remoteFailure(data: data, status: response.statusCode) }
+            guard data.count <= 768 * 1024,
+                  let envelope = try? decoder.decode(HTTPRPCResponse.self, from: data), envelope.id == id else {
+                throw DuduFailure.protocolError
+            }
+            guard envelope.ok, let result = envelope.result else { throw DuduFailure.remoteCode(envelope.error?.code) }
+            guard active?.generation == connection.generation, latestGeneration == connection.generation else {
+                throw DuduFailure.switchedComputer
+            }
+            return (try encoder.encode(result), url)
+        } catch {
+            try Task.checkCancellation()
+            throw fileTransferFailure(error)
+        }
+    }
+
     func downloadVideo(_ parameters: [String: JSONValue]) async throws -> URL {
         guard let connection = active, connection.generation == latestGeneration else { throw DuduFailure.disconnected }
         let id = UUID().uuidString.lowercased()
-        var request = try fileRequest(connection.endpoint, route: "file/video", id: id)
+        var request = try fileRequest(connection.endpoint, route: "file/video", id: id, connectionId: connection.connectionId)
         request.httpBody = try encoder.encode(parameters)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("video/*", forHTTPHeaderField: "Accept")
@@ -551,7 +724,7 @@ actor DuduHTTPClient: DuduTransport {
     }
     #endif
 
-    private func fileRequest(_ endpoint: ConnectionEndpoint, route: String, id: String) throws -> URLRequest {
+    private func fileRequest(_ endpoint: ConnectionEndpoint, route: String, id: String, connectionId: String? = nil) throws -> URLRequest {
         guard let url = endpointURL(endpoint, route: route) else { throw DuduFailure.invalidLink }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 300)
         request.httpMethod = "POST"
@@ -560,6 +733,7 @@ actor DuduHTTPClient: DuduTransport {
         request.setValue(L10n.acceptLanguage, forHTTPHeaderField: "Accept-Language")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue(id, forHTTPHeaderField: "X-Dudu-Request-ID")
+        if let connectionId { request.setValue(connectionId, forHTTPHeaderField: "X-Dudu-Connection-Id") }
         return request
     }
 
@@ -579,7 +753,8 @@ actor DuduHTTPClient: DuduTransport {
         active = nil
         connection.eventsTask?.cancel()
         _ = try? await perform(
-            endpoint: connection.endpoint, route: "disconnect", body: Data("{}".utf8), timeout: 5
+            endpoint: connection.endpoint, route: "disconnect", body: Data("{}".utf8),
+            timeout: 5, connectionId: connection.connectionId
         )
         DuduLog.record("http.disconnect", state: "disconnected")
     }
@@ -606,9 +781,13 @@ actor DuduHTTPClient: DuduTransport {
         while !Task.isCancelled, active?.generation == generation, latestGeneration == generation {
             guard let connection = active else { return }
             do {
-                let body = try encoder.encode(HTTPEventsRequest(cursor: cursor, waitMs: 25_000))
+                let body = try encoder.encode(HTTPEventsRequest(
+                    cursor: cursor, waitMs: 25_000, boardCursor: connection.boardCursor,
+                    conversationCursor: connection.conversationCursor
+                ))
                 let (data, response) = try await perform(
-                    endpoint: connection.endpoint, route: "events", body: body, timeout: 35
+                    endpoint: connection.endpoint, route: "events", body: body,
+                    timeout: 35, connectionId: connection.connectionId
                 )
                 guard response.statusCode == 200 else {
                     let failure = remoteFailure(data: data, status: response.statusCode)
@@ -633,6 +812,21 @@ actor DuduHTTPClient: DuduTransport {
                         "type": .string("event"),
                         "topic": .string(item.topic),
                         "params": item.params
+                    ]))
+                }
+                if let conversation = batch.conversation, let requested = connection.conversationCursor,
+                   active?.generation == generation, active?.conversationCursor == requested, !Task.isCancelled {
+                    await connection.onEvent(.object([
+                        "type": .string("event"), "topic": .string("session.sync"), "params": conversation
+                    ]))
+                }
+                if let board = batch.board, let requested = connection.boardCursor,
+                   active?.generation == generation, active?.boardCursor == requested, !Task.isCancelled {
+                    // The model confirms its cursor when the rows have been applied. In the meantime
+                    // the next poll can still receive conversation and notification events.
+                    active?.boardCursor = nil
+                    await connection.onEvent(.object([
+                        "type": .string("event"), "topic": .string("board.sync"), "params": board
                     ]))
                 }
             } catch is CancellationError {
@@ -662,7 +856,8 @@ actor DuduHTTPClient: DuduTransport {
         endpoint: ConnectionEndpoint,
         route: String,
         body: Data?,
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        connectionId: String? = nil
     ) async throws -> (Data, HTTPURLResponse) {
         guard let url = endpointURL(endpoint, route: route) else { throw DuduFailure.invalidLink }
         var request = URLRequest(
@@ -675,6 +870,7 @@ actor DuduHTTPClient: DuduTransport {
         request.setValue("Bearer \(endpoint.token)", forHTTPHeaderField: "Authorization")
         request.setValue(L10n.acceptLanguage, forHTTPHeaderField: "Accept-Language")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let connectionId { request.setValue(connectionId, forHTTPHeaderField: "X-Dudu-Connection-Id") }
         if let body {
             request.httpBody = body
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -696,7 +892,7 @@ actor DuduHTTPClient: DuduTransport {
     }
 
     private func endpointURL(_ endpoint: ConnectionEndpoint, route: String) -> URL? {
-        guard ["connect", "disconnect", "events", "request", "file/upload", "file/video"].contains(route),
+        guard ["connect", "disconnect", "events", "request", "file/upload", "file/video", "file/video/cover", "file/video/stream"].contains(route),
               var components = URLComponents(url: endpoint.httpURL, resolvingAgainstBaseURL: false),
               components.query == nil, components.fragment == nil,
               components.user == nil, components.password == nil,

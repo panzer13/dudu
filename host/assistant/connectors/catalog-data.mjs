@@ -11,8 +11,26 @@
 // an app of the owner's own or a token. Each hosted address was asked without signing in on 2026-11-06: a 401 with the sign-in discovery, and an authorization server that
 // registers clients by itself (Atlassian's protected-resource file is 404: the SDK falls back to the authorization server at the origin, which does).
 export default {
-  groups: ['work', 'projects', 'dev', 'web'],
+  groups: ['ai-native', 'work', 'projects', 'dev', 'web'],
   items: [
+    // ego lite (https://lite.ego.app/), the browser made for agents: what the owner imported into it is signed in (X, V2EX, Linux.do: pages that have no connector). It is named for what it
+    // is, not "a browser": another browser tool is a custom connector with a sentence of its own. First called "ego" (owner, 2026-11-11: "浏览器连接器这个直接改成叫 ego 连接器"), then the
+    // full product name (owner, 2026-11-21: "浏览器不叫 ego，叫 ego lite"), moved from its own "web" group into "dev" and given its own mark (icons/ego.svg, ego lite's official black
+    // mark, the same one its macOS app icon uses) in place of a plain globe, the same day. The app registers the `ego-browser` command when the first run is done, so that is what is
+    // checked (it must run); where to get the app is what the row says when it is not there. Connecting it is the owner's permission to use it.
+    // Moved again, with Cua Driver, into their own "ai-native" group at the very front of the catalog (owner, 2026-12-02, "放在最前面"): tools built for an agent to drive, not a
+    // service a person also signs into. Both are desktop-only (owner, same day, "只放在电脑端吧"): host/native-settings.mjs drops the ai-native group's items before a phone ever sees `connectors/catalog`.
+    { id: 'ego', name: 'ego lite', group: 'ai-native', icon: 'ego', line: '浏览器操控', how: 'cli',
+      command: 'ego-browser', status: ['--version'], install: 'https://lite.ego.app/',
+      prompt: '用 ego-browser 技能，通过我已经登录好的浏览器打开网页。' },
+    // Cua Driver (https://cua.ai/), GUI automation for an agent: drives a real app (clicks, types, reads its accessibility tree) the way a person would, the way ego lite
+    // drives a browser. Not "Computer Use" (host/computer-use/, removed 2026-11-25): that was a DSH host service dudu waited on, which made DSH's own updater roll dudu's
+    // updates back when the service was missing; this is an ordinary local MCP server dudu starts itself, the same shape as any other connector. `how: 'local'`
+    // (owner decided 2026-12-02: register it as MCP, not a prompt connector): dudu starts `command` with `args` and keeps its tools, instead of handing a model a prompt and
+    // trusting it to use a skill; the explanation card already had the wording for this (ConnectDialog.jsx, strings.js `local`/`localText`), only the catalog and
+    // connections.mjs `make()` were missing the branch that produces it.
+    { id: 'cua', name: 'Cua Driver', group: 'ai-native', icon: 'cua', line: '操作电脑上的应用', how: 'local',
+      command: 'cua-driver', args: ['mcp'], status: ['--version'], install: 'https://cua.ai/' },
     { id: 'lark', name: '飞书', group: 'work', icon: 'lark', line: '消息、日程和文档', how: 'cli',
       command: 'lark-cli', status: ['auth', 'status'], ready: { path: 'identities.user.status', equals: 'ready' }, login: 'lark-cli auth login', install: 'npm install -g @larksuite/cli',
       prompt: '用 lark CLI（命令是 lark-cli，我已经登录好了）读，按 lark-im 技能里的办法来。找 @ 我的消息用 `im +messages-search --is-at-me`，老话题下面的新回复只有它能找到。' },
@@ -36,14 +54,6 @@ export default {
     { id: 'sentry', name: 'Sentry', group: 'dev', icon: 'sentry', line: '报错和告警', how: 'oauth', url: 'https://mcp.sentry.dev/mcp' },
     { id: 'supabase', name: 'Supabase', group: 'dev', icon: 'supabase', line: '数据库和项目', how: 'oauth', url: 'https://mcp.supabase.com/mcp' },
     { id: 'vercel', name: 'Vercel', group: 'dev', icon: 'vercel', line: '项目和部署', how: 'oauth', url: 'https://mcp.vercel.com' },
-    // ego lite (https://lite.ego.app/), the browser made for agents: what the owner imported into it is signed in (X, V2EX, Linux.do: pages that have no connector). It is named for what it
-    // is, not "a browser": another browser tool is a custom connector with a sentence of its own. First called "ego" (owner, 2026-11-11: "浏览器连接器这个直接改成叫 ego 连接器"), then the
-    // full product name (owner, 2026-11-21: "浏览器不叫 ego，叫 ego lite"), moved from its own "web" group into "dev" and given its own mark (icons/ego.svg, ego lite's official black
-    // mark, the same one its macOS app icon uses) in place of a plain globe, the same day. The app registers the `ego-browser` command when the first run is done, so that is what is
-    // checked (it must run); where to get the app is what the row says when it is not there. Connecting it is the owner's permission to use it.
-    { id: 'ego', name: 'ego lite', group: 'dev', icon: 'ego', line: '浏览器操控', how: 'cli',
-      command: 'ego-browser', status: ['--version'], install: 'https://lite.ego.app/',
-      prompt: '用 ego-browser 技能，通过我已经登录好的浏览器打开网页。' },
   ],
   here: [],
 };

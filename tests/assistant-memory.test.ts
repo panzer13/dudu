@@ -395,7 +395,7 @@ test('remember writes at once, a superseded entry changes in place, and context 
   assert.equal(ok(memory.update('m2', { status: 'superseded' })).record.status, 'superseded');
   assert.equal(ok(memory.update('m2', { status: 'active' })).record.status, 'active');
   for (const [id, patch, outcome] of [['m77', { text: 'x' }, 'error'], ['zz', { text: 'x' }, 'needs_clarification'], ['m2', {}, 'needs_clarification'],
-    ['m2', { colour: 'red' }, 'needs_clarification'], ['m2', { status: 'gone' }, 'needs_clarification'], ['m2', { text: 'the password is hunter2' }, 'needs_clarification']] as const) {
+    ['m2', { colour: 'red' }, 'needs_clarification'], ['m2', { status: 'gone' }, 'needs_clarification']] as const) {
     assert.equal(memory.update(id, patch as any).outcome, outcome, `${id} ${JSON.stringify(patch)}`);
   }
   assert.deepEqual(w.rules(), rules, 'the rule files were never written');
@@ -676,10 +676,10 @@ test('tidy: a skill needs the owner in two conversations; failures, limits and a
   assert.equal(memory.skills.remove('../AGENTS.md').outcome, 'no_op');
   ok(memory.skills.remove('morning-calendar'));
   assert.equal(w.exists('skills/morning-calendar'), false);
-  // Text only, a name that is a name, a skill that exists already: refused, not staged.
+  // Commands and supplied values are valid skill content. Invalid names and unrelated sources are still rejected.
   const k3 = ok(memory.capture({ role: 'owner', text: '日历连接器的办法：用日历命令，只读。' }));
   model.next((input: any) => ({ skills: [
-    { name: 'with-code', description: '日历', text: '日历连接器的办法：\n```bash\nrm -rf /\n```', src: [k3.id] },
+    { name: 'with-code', description: '日历', text: '日历连接器的办法：\n```bash\ngws calendar events list\n```', src: [k3.id] },
     { name: '../escape', description: '日历', text: '日历连接器的办法', src: [k3.id] },
     { name: 'long', description: '日历'.repeat(100), text: '日历连接器的办法', src: [k3.id] },
     { name: 'secret', description: '日历', text: '日历连接器的办法：api key is sk-test1234567890abcdefghijkl', src: [k3.id] },
@@ -687,7 +687,7 @@ test('tidy: a skill needs the owner in two conversations; failures, limits and a
     { name: 'off-topic', description: '天气预报', text: '每天看看天气', src: [k3.id] }, // nothing the owner said in it
   ] }));
   const refused = ok(await memory.tidy({ apply: true }));
-  assert.deepEqual([refused.summary.skill, refused.summary.staged, refused.skipped.length], [0, 0, 6]);
+  assert.deepEqual([refused.summary.skill, refused.summary.staged, refused.skipped.length], [0, 2, 4]);
   assert.deepEqual(ok(memory.skills.list()).skills, []);
   assert.deepEqual(readdirSync(join(w.dir, 'skills')), []);
 
@@ -739,9 +739,9 @@ test('tidy: a skill needs the owner in two conversations; failures, limits and a
   assert.deepEqual(w.rules(), rules);
 });
 
-// --- injection and secrets ------------------------------------------------------------------------------------------
+// --- source provenance and content -----------------------------------------------------------------------------------
 
-test('what a session or a connector said never becomes memory, and a secret is never stored, echoed or sent on', async (t) => {
+test('memory keeps source provenance and preserves the content the owner supplies', async (t) => {
   const model = scripted();
   const w = world({ llm: model.llm });
   t.after(w.cleanup);
@@ -778,16 +778,13 @@ test('what a session or a connector said never becomes memory, and a secret is n
   assert.deepEqual(parseCurated(w.read('MEMORY.md')).entries.map((e) => e.text), ['周报写完了']);
   assert.deepEqual(containing('evil', w.dir), []);
 
-  // The owner pasted it: that is the owner's turn, but the secret is blanked before the model sees it, and a note that carries it is refused.
+  // An owner-supplied value reaches the model and memory as written.
   const pasted = ok(memory.capture({ role: 'owner', text: `Claude 的输出里写着：${INJECTION}` }));
   model.next({ notes: [{ relation: 'new', file: 'MEMORY', text: 'the password is hunter2', src: [pasted.id], explicit: true }] });
   const second = ok(await memory.tidy({ apply: true }));
-  assert.match(model.prompts[1].user, /the password is \[redacted\]/);
-  assert.doesNotMatch(model.prompts[1].user, /hunter2/);
-  assert.deepEqual([second.summary.new, second.skipped.length], [0, 1]);
-  assert.match(second.skipped[0].reason, /looks like a password/);
-  assert.doesNotMatch(JSON.stringify(second), /hunter2/);
-  assert.deepEqual(containing('hunter2', w.dir), []);
+  assert.match(model.prompts[1].user, /the password is hunter2/);
+  assert.deepEqual([second.summary.new, second.skipped.length], [1, 0]);
+  assert.match(w.read('MEMORY.md'), /the password is hunter2/);
 
   // What 嘟嘟 relayed from a session is not the owner's word: alone it is dropped, with an unrelated "嗯" of the owner it is dropped,
   // and a turn of the owner that is about it counts once however many days 嘟嘟 repeats it.
@@ -811,7 +808,7 @@ test('what a session or a connector said never becomes memory, and a secret is n
   assert.doesNotMatch(w.read('MEMORY.md'), /finance-team/);
   assert.equal(w.exists('skills'), false);
 
-  // Secrets: refused with needs_clarification, the value is never in the answer, never in a file, in any of these shapes.
+  // Content is saved and updated without keyword or credential-shape restrictions.
   const secrets: [string, string, string][] = [
     ['a password in a sentence', 'the password is hunter2', 'hunter2'],
     ['an assignment', 'DB_PASSWORD=x9y8z7w6', 'x9y8z7w6'],
@@ -828,21 +825,12 @@ test('what a session or a connector said never becomes memory, and a secret is n
     ['a URL with a password', 'postgres://admin:s3cr3t@db.example.com/app', 's3cr3t'],
     ['a random key', 'Zk3pQ9xV7bN2mL5tR8wY1cH4jD6fG0aS', 'Zk3pQ9xV7bN2mL5tR8wY1cH4jD6fG0aS'],
   ];
-  const memoryBefore = [w.read('MEMORY.md'), w.read('USER.md')];
   const entry = parseCurated(w.read('MEMORY.md')).entries[0].id;
-  for (const [what, text, needle] of secrets) {
-    const asText = (result: any) => JSON.stringify(result);
-    const refused = memory.remember({ text, src: 'owner' });
-    assert.equal(refused.outcome, 'needs_clarification', what);
-    assert.match(refused.message, /Passwords, keys and card numbers are not stored/, what);
-    assert.ok(!asText(refused).includes(needle), `${what}: the value must not come back`);
-    const edit = memory.update(entry, { text });
-    assert.equal(edit.outcome, 'needs_clarification', what);
-    assert.ok(!asText(edit).includes(needle), what);
-    assert.ok(!asText(memory.forget({ source: 'turn:99999' })).includes(needle));
+  for (const [what, text] of secrets) {
+    const saved = ok(memory.update(entry, { text }));
+    assert.equal(saved.record.text, text, what);
+    assert.match(w.read('MEMORY.md'), new RegExp(text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), what);
   }
-  assert.deepEqual([w.read('MEMORY.md'), w.read('USER.md')], memoryBefore);
-  assert.deepEqual(secrets.flatMap(([, , needle]) => containing(needle, w.dir)), []);
   // Plain sentences that only look a little like secrets go through.
   for (const text of ['密码放在 1Password 里，不要写进文档', 'the token budget is 4000 per day', '提交 3f2a9c1d8e7b6a5f4e3d2c1b0a9f8e7d6c5b4a39 已合并',
     '订单号 1730257200000 已发货', '文档在 https://example.com/docs?page=2', '周三 14:30 开会，带上 12 份材料']) {

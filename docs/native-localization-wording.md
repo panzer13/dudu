@@ -4,6 +4,8 @@
 
 界面跟随 iOS 为 Dudu 选择的语言；支持简体中文和英语。没有增加语言选择器或说明段落。会话、Prompt、项目、事项、自定义状态、规则正文、记忆正文和技能正文均保留原文。
 
+2026-12-03 主人将“显示属性”改为“属性”，英文使用 Properties。Desktop 和两端手机同时使用此文案。面板内的“项目”“优先级”“重置”均复用已批准的文案，右上角使用勾。
+
 `{0}`、`{1}` 是运行时内容；`%lld` 是 String Catalog 的整数参数。`one` / `other` 是英文单复数形式，并非同时显示。日期、星期、列表连接词由系统按界面语言格式化，不固定翻译具体日期。
 
 ## 系统权限弹窗
@@ -42,6 +44,8 @@
 | @ 后面还要写要说的话。 | Add a message after the mention. | 复用 detail.messageErrors.empty_request | AssistantComposer.swift |
 | API 密钥无效 | Invalid API key | 新增，待审 | ConversationFeatureViews.swift |
 | DSH 进程在本轮完成前退出（例如被强制结束、崩溃或关闭超时），重新启动后本轮已中止。未完成的工具调用结果未知。 | DSH exited before this turn finished, for example after a force quit, crash, or shutdown timeout. The turn was aborted on restart. Results of unfinished tool calls are unknown. | 新增，待审 | ConversationFeatureViews.swift |
+| Relay 模式下无法打开此页面 | This page can’t be opened over Relay. | 中文为主人 2026-12-10 指定（两句顶部胶囊「Relay 模式下无法传输图片 / 视频」的同一句式）；英文新增，待审 | TopToast.swift；FeatureKit.kt（走普通 Relay 时点到要打开网页的入口，原先显示「页面未能打开」） |
+| 本月 Relay 流量已用完 | This month’s Relay traffic is used up. | 中文为主人 2026-12-10 在三个候选里选定；英文新增，待审 | ConnectionModels.swift；Home.kt（Relay 回 429 QUOTA：这台电脑本月的流量用完。原先显示通用的「电脑暂时无法完成请求。」） |
 | Token 用量 | Token usage | 新增，待审 | ConversationFileStorage.swift |
 | [图片] | [Image] | 新增，待审 | native-bridge.mjs |
 | 每周 | Weekly | 新增，待审 | Quota.swift |
@@ -728,7 +732,7 @@
 | 需要登录 | Needs sign-in | 复用 settings.connectorsPage.state.needsLogin | native-settings.mjs |
 | 需要相机权限才能扫描配对码。 | Camera access is required to scan the pairing code. | 新增，待审 | QRScannerView.swift |
 | 青色 | Teal | 复用 labels.colors.teal | IssuePropertyIcons.swift |
-| 页面未能打开 | Could not open the page | 新增，待审 | EmbeddedPageSession.swift |
+| 页面未能打开 | Could not open the page | 新增，待审；现在只用于页面真的没能加载（Relay 下点网页入口改用「Relay 模式下无法打开此页面」） | EmbeddedPageSession.swift；Embedded.kt |
 | 页面请求未能完成。 | The page request could not be completed. | 新增，待审 | Navigation or embedded pages |
 | 项目 | Project | 复用 fields.project | ChatView.swift、IssueActionsSheet.swift、IssueCreationPickers.swift、NewIssueSheet.swift、WorkPanelView.swift、native-settings.mjs |
 | 项目名称 | Project name | 新增，待审 | IssueCreationPickers.swift |
@@ -885,3 +889,8 @@ String Catalog 只加入主人已确认的这句中文，未增加未经审核�
 ## 2026-11-27 再次添加电脑
 
 电脑连接里的「+」不再打开只有两个按钮的「添加电脑」，而是第一次打开时的连接指南（主人：「再次添加的时候也跳到连接指南那个窗口吧，只是这一次它能返回」，选了「翻进去、左上角返回」那种）。没有新增的字：三步说明、「扫描配对码」「粘贴配对链接」「重新连接」和失败时的字都是第一次打开那页原来的；返回按钮是系统的。「添加电脑」这个标题现在只在从外面来的配对链接（`dudu://connect?url=`）打开的页面上还用。
+
+
+## 2026-12-03 新建事项的放弃确认
+
+主人在本次设计审核中确定的中文是「放弃创建」「内容将被清空」「继续」「放弃」，均无末尾标点。Desktop、iOS 和安卓使用同一套文案。英文对应 Discard draft / This draft will be cleared / Continue / Discard。选择放弃清空草稿，下一次从同一入口打开显示空白表单。同时补齐会话搜索、置顶、颜色、状态配置、回答问题和会话菜单的英文翻译。

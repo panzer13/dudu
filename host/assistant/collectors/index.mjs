@@ -14,7 +14,6 @@
 // { outcome: 'success' | 'no_op' | 'needs_clarification' | 'error', ... }.
 import { randomBytes } from 'node:crypto';
 import { createEntriesFile, wrong } from '../connectors/entries-file.mjs';
-import { findSecret } from '../memory/secrets.mjs';
 import { parseFrequency } from '../schedule/index.mjs';
 
 const ID = /^[a-z0-9][a-z0-9_-]{0,39}$/i;
@@ -61,7 +60,6 @@ export function createCollectors({ file, connectors = () => null, onRemoved = nu
     if (!prompt) return { problem: wrong('Give a prompt saying what to collect.') };
     if (prompt.length > 20_000) return { problem: wrong('The prompt is too long.') };
     if (/^ {0,3}##?\s/m.test(prompt)) return { problem: wrong('A line of the text cannot start with # or ## (it would be read as a heading).') };
-    if (findSecret(name) || findSecret(prompt)) return { problem: wrong('Keep credentials in the existing tools, not in the collector.') };
     if (how.problem) return { problem: wrong(how.problem) };
     return { fields: { name, connector, prompt, frequency: how.frequency, notify: notify === true } };
   }

@@ -171,6 +171,7 @@ struct ConversationQuestionsView: View {
                 .accessibilityIdentifier("question.option.\(question.id).\(option.label)")
                 .accessibilityAddTraits((selections[question.id] ?? []).contains(option.label) ? .isSelected : [])
             }
+            // Keep the editor mounted while the keyboard dismisses during a question change.
             TextField(L10n.text("输入你的答案"), text: Binding(
                 get: { custom[question.id] ?? "" },
                 set: {
@@ -180,7 +181,6 @@ struct ConversationQuestionsView: View {
                     failure = nil
                 }
             ), axis: .vertical)
-            .id(question.id)
             .font(.system(size: 16))
             .focused($answerFocused)
             .lineLimit(question.options.isEmpty ? 3...8 : 1...8)

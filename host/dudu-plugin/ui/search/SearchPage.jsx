@@ -82,7 +82,7 @@ function Group({ place, total, onMore, children }) {
  * The plugin applies the range's filters before limiting results. With no keyword, the conversations are the board's own rows. `selected` is the open conversation's id,
  * `onOpen(entry)` opens a conversation, `badge(entry, size)` is the list's own avatar, `onOpenIssue(id)` opens an issue's page.
  */
-export function SearchPage({ request, selected, onOpen, badge, onOpenIssue, onClose }) {
+export function SearchPage({ request, selected, onOpen, badge, menu, onOpenIssue, onClose }) {
   const toast = useToast();
   const services = useServices();
   const input = useRef(null);
@@ -159,7 +159,7 @@ export function SearchPage({ request, selected, onOpen, badge, onOpenIssue, onCl
   const toggle = (key, one) => setFilters((current) => ({ ...current, [scope]: toggleFilter(current[scope], key, one, SINGLE[scope]) }));
 
   const rowOf = {
-    sessions: (entry) => <SessionResultRow key={entry.id} entry={entry} words={words} selected={selected === entry.id} badge={badge} onOpen={openSession} />,
+    sessions: (entry) => <SessionResultRow key={entry.id} entry={entry} words={words} selected={selected === entry.id} badge={badge} menu={menu} onOpen={openSession} />,
     inbox: (record) => <RecordResultRow key={record.id} record={record} words={words} onOpen={openRecord} />,
     tasks: (task) => <TaskResultRow key={task.id} task={task} words={words} onOpen={openTask} />,
   };
@@ -191,10 +191,10 @@ export function SearchPage({ request, selected, onOpen, badge, onOpenIssue, onCl
             <div role="list" className="mt-0.5">
               {conversations.map((entry) => (
                 <div key={entry.id} role="listitem">
-                  <button type="button" onClick={() => onOpen(entry)} aria-current={selected === entry.id ? 'true' : undefined}
+                  {menu(entry, <button type="button" onClick={() => onOpen(entry)} aria-current={selected === entry.id ? 'true' : undefined}
                     className="flex h-[52px] w-full items-center gap-3 rounded-md text-left outline-none hover:bg-accent/60 focus-visible:bg-accent/60">
                     {badge(entry, 36)}<span className="min-w-0 flex-1 truncate text-[14px] leading-5">{entry.issue ? entry.title : T.brand}</span>
-                  </button>
+                  </button>)}
                 </div>
               ))}
             </div>
@@ -271,8 +271,8 @@ export function SearchPage({ request, selected, onOpen, badge, onOpenIssue, onCl
       {creating && (
         <NewIssueDialog key={creating.record.id} open request={request} initial={creating.draft} preset={{ source: 'connector', sourceRef: creating.draft.sourceRef }}
           onOpenChange={(open) => { if (!open) setCreating(null); }}
-          onCreate={async (fields) => {
-            const made = await request('issues/add', { fields });
+          onCreate={async (fields, selection) => {
+            const made = await request('issues/add', { fields, ...(selection ? { selection } : {}) });
             if (made?.outcome === 'success') {
               await call('inbox/link', { id: creating.record.id, issue: made.issue.id });
               refresh();

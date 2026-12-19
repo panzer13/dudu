@@ -1,28 +1,57 @@
 import CryptoKit
 import Foundation
 
-/// The board as the computer last answered it, written where both the App and the notification extension can reach it. The extension runs in a process and a sandbox of its own, even when the App
-/// was swiped away, so it cannot write the App's own cache; it writes this record into the Keychain, in the App's own access group, which both can read and which needs nothing the Apple developer
-/// account would have to be asked for (an App Group would). The App adopts it (`BoardModel.adoptNewerSnapshot`). The answer is kept as the computer sent it, so that the extension needs none of
-/// the App's board types.
+/// A board and cursor in the Keychain access group shared by the app and the notification extension.
 struct BoardWakeRecord: Codable, Equatable, Sendable {
     var computerID: String
     var savedAt: Date
     var answer: JSONValue
 
     /// The Keychain account of one computer's record: made of a hash, so that no identity is an account name.
-    static func key(for computerID: String) -> String {
-        "dudu.boardwake." + SHA256.hash(data: Data(computerID.utf8)).map { String(format: "%02x", $0) }.joined()
+    static func key(for computerID: String, app: Bool = false) -> String {
+        let prefix = app ? "dudu.boardbase." : "dudu.boardwake."
+        return prefix + SHA256.hash(data: Data(computerID.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
-    func write(to store: any BoardWakeStore = KeychainVault()) async throws {
-        try await store.save(try JSONEncoder().encode(self), for: Self.key(for: computerID))
+    func write(to store: any BoardWakeStore = KeychainVault(), app: Bool = false) async throws {
+        try await store.save(try JSONEncoder().encode(self), for: Self.key(for: computerID, app: app))
     }
 
-    static func read(computerID: String, from store: any BoardWakeStore = KeychainVault()) async -> BoardWakeRecord? {
-        guard let data = try? await store.load(Self.key(for: computerID)), data.count <= 8 * 1_024 * 1_024,
+    static func read(computerID: String, from store: any BoardWakeStore = KeychainVault(), app: Bool = false) async -> BoardWakeRecord? {
+        guard let data = try? await store.load(Self.key(for: computerID, app: app)), data.count <= 8 * 1_024 * 1_024,
               let record = try? JSONDecoder().decode(BoardWakeRecord.self, from: data), record.computerID == computerID else { return nil }
         return record
+    }
+
+    /// App and extension write separate items. A late write in either process can reuse the last cursor without overwriting the other's rows.
+    static func syncBase(computerID: String, from store: any BoardWakeStore = KeychainVault()) async -> BoardWakeRecord? {
+        async let app = read(computerID: computerID, from: store, app: true)
+        async let notice = read(computerID: computerID, from: store)
+        let (foreground, background) = await (app, notice)
+        let base = foreground?.answer["syncCursor"]?.stringValue == nil ? nil : foreground
+        guard let background, background.answer["syncCursor"]?.stringValue != nil else { return base }
+        return background.isNewer(than: base) ? background : base
+    }
+
+    func isNewer(than other: BoardWakeRecord?) -> Bool {
+        guard let other else { return true }
+        return isNewer(than: other.answer["syncCursor"]?.stringValue, at: other.savedAt)
+    }
+
+    func isNewer(than cursor: String?, at date: Date) -> Bool {
+        Self.isNewer(cursor: answer["syncCursor"]?.stringValue, at: savedAt, than: cursor, at: date)
+    }
+
+    static func isNewer(cursor: String?, at date: Date, than base: String?, at baseDate: Date) -> Bool {
+        func position(_ cursor: String?) -> (stream: Substring, sequence: Int)? {
+            guard let parts = cursor?.split(separator: ":", maxSplits: 1), parts.count == 2,
+                  let sequence = Int(parts[1]) else { return nil }
+            return (parts[0], sequence)
+        }
+        if let incoming = position(cursor), let held = position(base), incoming.stream == held.stream {
+            return incoming.sequence > held.sequence
+        }
+        return date > baseDate
     }
 }
 

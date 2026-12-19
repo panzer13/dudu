@@ -34,6 +34,7 @@ struct DuduRootView: View {
     /// The subscription quota the gauge button at the top right of the board opens (read only when the sheet opens).
     @StateObject private var quota = QuotaModel()
     @State private var showsQuota = false
+    @State private var showsBoardProperties = false
     @State private var showsActivityMenu = false
     @State private var activityRequest: SessionActivityRequest?
     @State private var quickSheetRequest: AssistantQuickSheetState?
@@ -98,6 +99,16 @@ struct DuduRootView: View {
             } else {
                 GeometryReader { geometry in
                     drawerStack(in: geometry)
+                        .onReceive(NotificationCenter.default.publisher(for: UserActionRecorder.touchBegan)) { event in
+                            recordPageState("touch", requestID: event.object as? String)
+                        }
+                        .task(id: boardConversationPreparation?.id) {
+                            guard let preparation = boardConversationPreparation else { return }
+                            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                            guard boardConversationPreparation?.id == preparation.id else { return }
+                            recordPageState("layout_timeout", requestID: preparation.id.uuidString)
+                            _ = presentPreparedBoardConversation(preparation.id, target: preparation.target)
+                        }
                         .onGeometryChange(for: CGFloat.self) {
                             ($0.size.height + $0.safeAreaInsets.top + $0.safeAreaInsets.bottom) * 0.75 - $0.safeAreaInsets.bottom
                         } action: { quickSheetMaximumHeight = $0 }
@@ -111,6 +122,9 @@ struct DuduRootView: View {
                         .presentationDetents([.height(QuotaSheet.Layout.height(for: quota.blocks))])
                         .presentationDragIndicator(.hidden)
                         .presentationBackground(ComposerAttachmentSheet.background)
+                }
+                .sheet(isPresented: $showsBoardProperties) {
+                    BoardDisplaySheet(board: board)
                 }
                 .sheet(item: $issueDetail, onDismiss: restoreQuickSheet) { issue in
                     IssueDetailSheet(issue: issue, board: board, store: store)
@@ -316,6 +330,7 @@ struct DuduRootView: View {
             tasks.reset()
             quota.reset()
             showsQuota = false
+            showsBoardProperties = false
             showsActivityMenu = false
             activityRequest = nil
             quickSheetRequest = nil
@@ -328,7 +343,7 @@ struct DuduRootView: View {
             isBoardSearching = false
             boardSearch.reset()
         }
-        .onChange(of: "\(notifications.target?.id.uuidString ?? "")/\(store.isRestoring)/\(store.status)/\(store.navigationAvailability)/\(store.navigation.sidebar.count)", initial: true) { _, _ in
+        .onChange(of: "\(notifications.target?.id.uuidString ?? "")/\(store.isRestoring)/\(store.status)/\(isBoardTransitioning)", initial: true) { _, _ in
             Task { await openCollectorNotification() }
         }
         .onChange(of: pageConnectionKey, initial: true) { _, key in
@@ -340,6 +355,7 @@ struct DuduRootView: View {
             // A board the phone wrote while it was woken in the background (`BoardWake`) is shown at once, before the connection is back.
             if phase == .active { Task { await board.adoptNewerSnapshot() } }
         }
+        .task(id: store.activeComputer?.id) { await store.restoreStatuses() }
         .onChange(of: store.status) { _, status in
             if status != .connected { pagePool.discardReleasedPages() }
         }
@@ -365,6 +381,9 @@ struct DuduRootView: View {
             // Back from a conversation to the search page: what its rows say (a red dot, the time) may have changed while it was read.
             else if isBoardSearching { boardSearch.retry() }
         }
+        .onChange(of: navigation.root.showsChat, initial: true) { _, shows in
+            store.setConversationOpen(shows)
+        }
         .onReceive(store.visibleSessionReads) { receipt in
             board.receiveVisibleRead(receipt, using: store)
         }
@@ -380,7 +399,14 @@ struct DuduRootView: View {
             async let navigation: Void = store.refreshNavigation()
             async let count: Void = collector.refreshCount(using: store)
             async let taskList: Void = tasks.refresh(using: store)
-            _ = await (navigation, count, taskList)
+            async let workspaces: Void = store.supportsBoardSync ? store.refreshWorkspaces() : ()
+            _ = await (navigation, count, taskList, workspaces)
+        }
+        .task(id: destination.showsChat && store.status == .connected && store.supportsBoardSync ? store.connectionRevision : nil) {
+            guard destination.showsChat, store.status == .connected, store.supportsBoardSync else { return }
+            async let workspaces: Void = store.refreshWorkspaces()
+            await store.refreshCatalog()
+            await workspaces
         }
         // A native TabView covers inactive roots. Keep shared badge facts current
         // outside those roots' appearance-scoped tasks.
@@ -388,10 +414,12 @@ struct DuduRootView: View {
             guard scenePhase == .active, store.status == .connected else { return }
             var firstRead = true
             while !Task.isCancelled {
-                async let inbox: Void = collector.refreshCount(using: store)
+                let asksInbox = firstRead || Date().timeIntervalSince(collector.lastCountRefresh) >= (store.supportsListUpdates ? 30 : 5) - 0.5
+                async let inbox: Void = asksInbox ? collector.refreshCount(using: store) : ()
                 // The computer says when the board changes (`board.changed`, below); once it has, this is only the safety net, asked for when nothing has read the board for 30 s.
                 // Until then, and with a computer that does not say so, it is the timer of old: every 5 s.
-                if firstRead || Date().timeIntervalSince(board.lastRefreshAt) >= (store.boardPushSeen ? 30 : 5) - 0.5 {
+                let needsBoardRead = !store.supportsBoardSync || board.needsSyncRecovery
+                if firstRead || needsBoardRead && Date().timeIntervalSince(board.lastRefreshAt) >= (store.boardPushSeen ? 30 : 5) - 0.5 {
                     firstRead = false
                     await board.refresh(using: store)
                 }
@@ -399,9 +427,34 @@ struct DuduRootView: View {
                 do { try await Task.sleep(for: .seconds(5)) } catch { return }
             }
         }
-        .onReceive(store.boardChanges) { _ in
+        .onReceive(store.boardChanges) { update in
             guard scenePhase == .active, store.status == .connected else { return }
-            Task { await board.refresh(using: store) }
+            let connection = store.connectionRevision
+            Task {
+                guard connection == store.connectionRevision else { return }
+                await board.refresh(using: store, update: update)
+            }
+        }
+        .onChange(of: store.inboxPages, initial: true) { _, _ in
+            collector.restorePages(using: store)
+        }
+        .onReceive(store.inboxChanges) { updates in
+            guard scenePhase == .active, store.status == .connected else { return }
+            let connection = store.connectionRevision
+            if store.supportsBoardSync, updates["todo"] == nil {
+                Task {
+                    guard connection == store.connectionRevision else { return }
+                    await collector.refreshCount(using: store)
+                }
+            }
+            for tab in CollectorTab.allCases {
+                if let update = updates[tab.rawValue] {
+                    Task {
+                        guard connection == store.connectionRevision else { return }
+                        await collector.refresh(tab, using: store, update: update)
+                    }
+                }
+            }
         }
         .onChange(of: store.showsConnectionGuide) { _, showsGuide in
             if showsGuide {
@@ -438,22 +491,47 @@ struct DuduRootView: View {
 
     private var sidebarIsActive: Bool { isSidebarOpen && !drawerMotion.isMoving }
 
-    private var isBoardTransitioning: Bool { boardMotion.isAnimating || pageMotion.isAnimating }
+    private var isBoardTransitioning: Bool { boardMotion.isMoving || pageMotion.isMoving || boardConversationPreparation != nil }
+
+    private var boardEnabled: Bool {
+        HomeTab(target: destination.target) != nil && navigation.pages.isEmpty && !isSidebarOpen && !isBoardTransitioning
+    }
+
+    private var chatEnabled: Bool { destination.showsChat && !isBoardTransitioning }
+
+    private func recordPageState(_ event: String, requestID: String? = nil) {
+        guard var geometry = boardTransitionMetrics.pageGeometry(onTouch: event == "touch") else { return }
+        geometry["boardProgress"] = boardMotion.progress
+        geometry["pageProgress"] = pageMotion.progress
+        let flags: [String: Bool] = [
+            "preparing": boardConversationPreparation != nil, "fromBoard": conversationFromBoard,
+            "boardAnimating": boardMotion.isAnimating, "boardDragging": boardMotion.isInteracting,
+            "pageAnimating": pageMotion.isAnimating, "pageDragging": pageMotion.isInteracting,
+            "boardEnabled": boardEnabled, "chatEnabled": chatEnabled,
+            "sidebarOpen": isSidebarOpen, "sheetOpen": presentedSheet != nil
+        ]
+        var counts = flags.mapValues { $0 ? 1 : 0 }
+        counts["pageDepth"] = navigation.pages.count
+        let state = destination.showsChat ? "chat" : (destination.target == .board ? "board" : "other")
+        DuduLog.record("board.page.\(event)", requestId: requestID, counts: counts, geometry: geometry, state: state)
+    }
 
     private var activityMenuIsVisible: Bool {
         showsActivityMenu && destination.showsChat && !isSidebarOpen && !isBoardTransitioning && !store.isBlankSession
     }
 
     private var boardPagePosition: BoardPagePosition {
-        if HomeTab(target: navigation.root.target) != nil { return .board }
-        return navigation.root.showsChat && conversationFromBoard ? .issue : .other
+        if boardConversationPreparation != nil || destination.target == .board { return .board }
+        if destination.showsChat, conversationFromBoard, boardMotion.isMoving { return .issue }
+        if HomeTab(target: destination.target) != nil { return .board }
+        return .other
     }
 
     private struct BoardConversationPreparation {
-        let id = UUID()
+        var id: UUID { trace.id }
         let target: DraftTarget
         let navigationRevision: Int
-        var trace: BoardOpenTrace?
+        let trace: BoardOpenTrace
     }
 
     private func drawerStack(in geometry: GeometryProxy) -> some View {
@@ -559,24 +637,23 @@ struct DuduRootView: View {
         let safeTop = geometry.safeAreaInsets.top
         let safeBottom = geometry.safeAreaInsets.bottom
         return ZStack(alignment: .top) {
-            ZStack(alignment: .top) {
-                HomeTabs(
-                    selection: Binding(get: { homeTab }, set: { selectHomeTab($0) }),
-                    boardUnread: board.unreadCount, inboxUnread: collector.unreadCount,
-                    hidesBar: homeTab == .inbox && collector.isSelecting || isBoardSearching,
-                    board: { boardLayer(in: geometry, drawerWidth: drawerWidth) },
-                    inbox: { homePage(.inbox, in: geometry, drawerWidth: drawerWidth) },
-                    tasks: { homePage(.tasks, in: geometry, drawerWidth: drawerWidth) },
-                    settings: { homeSettings(in: geometry, drawerWidth: drawerWidth) }
-                )
-                .modifier(BoardBackgroundMotion(
-                    motion: boardMotion, position: boardPagePosition,
-                    width: geometry.size.width, reduceMotion: reduceMotion
-                ))
-                .allowsHitTesting(HomeTab(target: destination.target) != nil && navigation.pages.isEmpty &&
-                    !isSidebarOpen && !isBoardTransitioning)
-                .accessibilityHidden(HomeTab(target: destination.target) == nil || !navigation.pages.isEmpty || isSidebarOpen)
-                cardContent(in: geometry, drawerWidth: drawerWidth)
+            HomeTabs(
+                selection: Binding(get: { homeTab }, set: { selectHomeTab($0) }),
+                boardUnread: board.unreadCount, inboxUnread: collector.unreadCount,
+                hidesBar: homeTab == .inbox && collector.isSelecting || isBoardSearching,
+                board: { boardLayer(in: geometry, drawerWidth: drawerWidth) },
+                inbox: { homePage(.inbox, in: geometry, drawerWidth: drawerWidth) },
+                tasks: { homePage(.tasks, in: geometry, drawerWidth: drawerWidth) },
+                settings: { homeSettings(in: geometry, drawerWidth: drawerWidth) }
+            )
+            .background { PagePositionProbe(metrics: boardTransitionMetrics, isChat: false).allowsHitTesting(false) }
+            .modifier(BoardBackgroundMotion(
+                motion: boardMotion, position: boardPagePosition,
+                width: geometry.size.width, reduceMotion: reduceMotion
+            ))
+            .allowsHitTesting(boardEnabled)
+            .accessibilityHidden(HomeTab(target: destination.target) == nil || !navigation.pages.isEmpty || isSidebarOpen)
+            cardContent(in: geometry, drawerWidth: drawerWidth)
                     .modifier(DuduScrollEdgeBar(edge: .top) {
                         toolbar(for: .conversation)
                             .frame(width: geometry.size.width, height: DuduLayout.toolbarHeight)
@@ -591,13 +668,13 @@ struct DuduRootView: View {
                     // conversation, showed through (its quota and + buttons, the edge of its page) (owner, 2026-11-20). Back the whole page with the canvas,
                     // and let it move with the page.
                     .background { DuduStyle.canvas.ignoresSafeArea() }
+                    .background { PagePositionProbe(metrics: boardTransitionMetrics, isChat: true).allowsHitTesting(false) }
                     .modifier(BoardConversationMotion(
                         motion: boardMotion, position: boardPagePosition,
                         width: geometry.size.width, reduceMotion: reduceMotion
                     ))
-                    .allowsHitTesting(destination.showsChat && !isBoardTransitioning)
+                    .allowsHitTesting(chatEnabled)
                     .accessibilityHidden(!destination.showsChat || isBoardTransitioning)
-            }
             .modifier(BoardBackgroundMotion(
                 motion: pageMotion, position: navigation.pages.count == 1 ? .issue : .board,
                 width: geometry.size.width, reduceMotion: reduceMotion
@@ -650,8 +727,8 @@ struct DuduRootView: View {
                 : DuduLayout.toolbarHeight + (showsBoardConnectionNotice
                     ? BoardConnectionNotice.toolbarSpacing + BoardConnectionNotice.height : 0),
             isActive: isActive,
-            onOpen: { issue, trace in await openIssue(issue, trace: trace) },
-            onOpenAssistant: { trace in await openHomeAssistant(trace: trace) },
+            onOpen: { issue, position, trace in await openIssue(issue, position: position, trace: trace) },
+            onOpenAssistant: { position, trace in await openHomeAssistant(position: position, trace: trace) },
             onDetail: { issue in issueDetail = issue }
         )
         .id(store.activeComputer?.id)
@@ -761,12 +838,12 @@ struct DuduRootView: View {
             )
             .id(chatIdentity)
             // Keep history and drafts mounted without composing its glass over another page.
-            .opacity(navigation.root.showsChat ? 1 : 0)
+            .opacity(navigation.root.showsChat || boardConversationPreparation != nil ? 1 : 0)
             // Keep the toolbar's native safe area: ignoring the top also discards its scroll edge.
             .ignoresSafeArea(.container, edges: DuduScrollEdges.usesSystemEffect ? .bottom : .all)
             .allowsHitTesting(destination.showsChat)
             .accessibilityHidden(!destination.showsChat)
-            .environment(\.conversationIsCovered, isSidebarOpen || drawerMotion.isMoving || activityMenuIsVisible || quickSheetRequest != nil || !destination.showsChat || conversationIsMoving)
+            .environment(\.conversationIsCovered, isSidebarOpen || drawerMotion.isMoving || activityMenuIsVisible || quickSheetRequest != nil || !destination.showsChat || conversationIsMoving || boardConversationPreparation != nil)
             // A row of a todo card in 嘟嘟's chat opens its issue, as a row of the board does.
             .environment(\.openQuickCardIssue, { issue in Task { await openIssue(issue) } })
             // The issue's explicit conversation action opens its ordinary session; the three shortcuts present sheets.
@@ -807,7 +884,10 @@ struct DuduRootView: View {
     /// Swiping in from the left screen edge pulls the card aside like the menu button does.
     @ViewBuilder
     private func edgeStripLayer(drawerWidth: CGFloat, pageWidth: CGFloat) -> some View {
-        if !isSidebarOpen && presentedSheet == nil && !isBoardTransitioning &&
+        // Keep the gesture installed while its own drag updates boardMotion. Remove it once the
+        // settling animation begins, or SwiftUI cancels the gesture before its end callback.
+        let edgeGestureCanFinish = boardMotion.isInteracting && !pageMotion.isMoving && boardConversationPreparation == nil
+        if !isSidebarOpen && presentedSheet == nil && (!isBoardTransitioning || edgeGestureCanFinish) &&
             (destination.target != .settingsHome || settingsIsAtRoot) {
             // The edge pulls the drawer out on the board and on a conversation of the sidebar's; on every page, and on a conversation opened from the board, it is the way back.
             if isBoardSearching, !destination.showsChat {
@@ -1082,7 +1162,7 @@ struct DuduRootView: View {
         }
     }
 
-    /// The board's two buttons in one glass capsule (owner, 2026-11-27, after the Lark search): the magnifier, and "···" with 新建事项 and 额度 in its menu (the system menu, as the conversation's).
+    /// The board's search and more menu share one glass capsule. Scheme B keeps 属性 in the native menu.
     private var boardTrailing: some View {
         HStack(spacing: 0) {
             searchButton
@@ -1130,6 +1210,13 @@ struct DuduRootView: View {
                 DuduLabel(L10n.text("额度"), icon: .quota, ink: 17)
             }
             .accessibilityIdentifier("board.quota")
+            Button {
+                dismissKeyboard()
+                showsBoardProperties = true
+            } label: {
+                DuduLabel(L10n.text("属性"), icon: .properties, ink: 17)
+            }
+            .accessibilityIdentifier("board.properties")
         } label: {
             DuduIcon(.options, size: 22)
                 .foregroundStyle(DuduStyle.ink)
@@ -1150,11 +1237,14 @@ struct DuduRootView: View {
                 isActive: navigation.root.target == .board && homeTab == .board && !isSidebarOpen && !isBoardTransitioning,
                 onClose: closeBoardSearch,
                 onOpenConversation: openSearchedConversation,
+                onDetailIssue: { issueDetail = $0 },
                 onOpenIssue: { id in Task { await openIssueConversation(id: id) } },
                 onOpenSession: { sessionID in
-                    guard let session = store.sessions.first(where: { $0.id == sessionID }) else { return }
-                    showConversation(returningToHome: true)
-                    Task { await store.selectSession(session) }
+                    Task {
+                        guard let session = await store.findSession(sessionID) else { return }
+                        showConversation(returningToHome: true)
+                        await store.selectSession(session)
+                    }
                 }
             )
             .transition(.opacity)
@@ -1171,14 +1261,14 @@ struct DuduRootView: View {
     private func openSearchedConversation(_ entry: BoardConversation) {
         dismissKeyboard()
         guard let issue = entry.issue else {
-            Task { await openHomeAssistant(trace: BoardOpenTrace()) }
+            Task { await openHomeAssistant(position: entry.messagePosition, trace: BoardOpenTrace()) }
             return
         }
         if issue.agent == nil {
             board.report?(DuduToastMessage(text: L10n.text("请分配智能体"), kind: .information))
             return
         }
-        Task { await openIssue(issue, trace: BoardOpenTrace()) }
+        Task { await openIssue(issue, position: entry.messagePosition, trace: BoardOpenTrace()) }
     }
 
     /// The tasks page's "+": the editor of a new task, which the page presents.
@@ -1319,9 +1409,11 @@ struct DuduRootView: View {
                 .padding(.top, DuduScrollEdges.usesSystemEffect ? 0 : safeAreaTop)
         case .tasks:
             TasksView(model: tasks, store: store, topInset: toolbarInset) { sessionID in
-                guard let session = store.sessions.first(where: { $0.id == sessionID }) else { return }
-                showConversation(returningToHome: true)
-                Task { await store.selectSession(session) }
+                Task {
+                    guard let session = await store.findSession(sessionID) else { return }
+                    showConversation(returningToHome: true)
+                    await store.selectSession(session)
+                }
             }
         case .duduSettings:
             NativeSettingsView(navigator: settingsNav, store: store, topInset: toolbarInset) { pageToast = $0 }
@@ -1345,6 +1437,14 @@ struct DuduRootView: View {
         sidebarNavigationRevision &+= 1
         guard target != .unsupported else {
             store.notice = L10n.text("手机端暂不支持「{0}」", "\(item.title)")
+            return
+        }
+        if case .web = target, store.isTextOnly {
+            TopToast.shared.showWebPageUnavailable()
+            return
+        }
+        if target == .dshSettings {
+            presentedSheet = .dshSettings
             return
         }
         if case let .web(page, _) = target, page.needsSession, store.selectedSession == nil {
@@ -1437,14 +1537,12 @@ struct DuduRootView: View {
         }
         if store.activeComputer?.id != computer.id { await store.selectComputer(computer) }
         guard !Task.isCancelled, notifications.target?.id == target.id,
-              store.activeComputer?.id == computer.id, store.status == .connected,
-              let item = store.navigation.sidebar.first(where: { $0.target == .collector }) else { return }
+              store.activeComputer?.id == computer.id, store.status == .connected, !isBoardTransitioning else { return }
         presentedSheet = nil
         quickSheetRequest = nil
         returningQuickSheet = nil
         isSearchActive = false
-        collector.stopSelecting()
-        open(item, in: .sidebar)
+        selectHomeTab(.inbox)
         notifications.consumed(target.id)
         await collector.refresh(using: store)
     }
@@ -1471,6 +1569,7 @@ struct DuduRootView: View {
     }
 
     private func resetBoardTransition(showingBoard: Bool) {
+        boardConversationPreparation?.trace.record("layout_cancel", state: "reset")
         boardConversationPreparation = nil
         boardTransitionMetrics.cancel()
         boardMotion.reset(showingConversation: !showingBoard)
@@ -1480,8 +1579,11 @@ struct DuduRootView: View {
         let trace = boardConversationPreparation?.trace
         trace?.record("transition_begin")
         closeSidebar()
-        boardTransitionMetrics.start(direction: "enter")
-        boardMotion.animate(showingConversation: true, animation: boardTransitionAnimation, updates: {
+        // Match the spring's initial slide, then stop at the endpoint. Its last two pixels
+        // took another 100 ms on the iPhone Air, making the whole page appear to shift twice.
+        let entrance = reduceMotion ? boardTransitionAnimation : Animation.timingCurve(0.16, 0, 0.21, 1, duration: 0.34)
+        boardTransitionMetrics.start(direction: "enter", requestID: trace?.id, progress: { boardMotion.progress })
+        boardMotion.animate(showingConversation: true, animation: entrance, updates: {
             conversationHomeReturn = navigation
             boardConversationPreparation = nil
             conversationFromBoard = true
@@ -1490,6 +1592,10 @@ struct DuduRootView: View {
         }, completion: {
             boardTransitionMetrics.finish()
             trace?.record("visible")
+            Task {
+                try? await Task.sleep(for: .milliseconds(150))
+                recordPageState("settled", requestID: trace?.id.uuidString)
+            }
         })
     }
 
@@ -1498,22 +1604,25 @@ struct DuduRootView: View {
         guard target == preparation.target, store.selectedSession?.id == target?.sessionID,
               store.activeComputer?.id == target?.computerID, destination.target == .board,
               preparation.navigationRevision == sidebarNavigationRevision,
-              !isSidebarOpen, presentedSheet == nil, !isBoardTransitioning else {
-            preparation.trace?.record("blocked", state: "layout_stale")
+              !isSidebarOpen, presentedSheet == nil, !boardMotion.isMoving, !pageMotion.isMoving else {
+            preparation.trace.record("blocked", state: "layout_stale")
             boardConversationPreparation = nil
             return false
         }
-        preparation.trace?.record("layout_ready")
+        preparation.trace.record("layout_ready")
         presentBoardConversation()
         return true
     }
 
     private func returnToBoard() {
-        guard !isBoardTransitioning, destination.showsChat, conversationFromBoard else { return }
+        // The edge gesture calls this while boardMotion is still interactive. animate() hands
+        // that drag to the settling animation and clears the interactive state.
+        guard !boardMotion.isAnimating, !pageMotion.isMoving, boardConversationPreparation == nil,
+              destination.showsChat, conversationFromBoard else { return }
         closeSidebar()
         showsConversationTitle = false
         let computer = store.activeComputer?.id
-        boardTransitionMetrics.start(direction: "return")
+        boardTransitionMetrics.start(direction: "return", progress: { boardMotion.progress })
         boardMotion.animate(showingConversation: false, animation: boardTransitionAnimation, completion: {
             guard computer == store.activeComputer?.id,
                   destination.showsChat, conversationFromBoard else { return }
@@ -1555,25 +1664,25 @@ struct DuduRootView: View {
         }
     }
 
-    private func openHomeAssistant(trace: BoardOpenTrace? = nil) async {
+    private func openHomeAssistant(position: BoardMessagePosition? = nil, trace: BoardOpenTrace? = nil) async {
         guard destination.target == .board, !isBoardTransitioning else {
             trace?.record("blocked", state: "transition_or_page"); return
         }
         trace?.record("resolve", state: "assistant")
         let computer = store.activeComputer?.id
         let revision = sidebarNavigationRevision
-        guard let session = await store.assistantSession(), computer == store.activeComputer?.id,
+        guard let session = await store.assistantSession(position: position), computer == store.activeComputer?.id,
               revision == sidebarNavigationRevision, destination.target == .board, !isBoardTransitioning else {
             trace?.record("blocked", state: "resolve_unavailable"); return
         }
         assistantReturnsToBoard = true
         SearchMemory.shared.recordOpen("assistant", computer: computer)
-        await selectIssueSession(session, returningToAssistant: false, trace: trace)
+        await selectIssueSession(session, returningToAssistant: false, position: position, trace: trace)
     }
 
     /// The conversation of an issue, over the board. A session the phone already lists opens at once; one that DSH folded away is put back first.
     /// An issue nobody has yet has no conversation: what it says is shown instead.
-    private func openIssue(_ issue: BoardIssue, trace: BoardOpenTrace? = nil) async {
+    private func openIssue(_ issue: BoardIssue, position: BoardMessagePosition? = nil, trace: BoardOpenTrace? = nil) async {
         guard !isBoardTransitioning else { trace?.record("blocked", state: "transition"); return }
         dismissKeyboard()
         let origin = destination
@@ -1604,7 +1713,7 @@ struct DuduRootView: View {
             return
         }
         SearchMemory.shared.recordOpen("issue:\(issue.id)", computer: computer)
-        await selectIssueSession(session, returningToAssistant: fromAssistant, trace: trace)
+        await selectIssueSession(session, returningToAssistant: fromAssistant, position: position, trace: trace)
     }
 
     /// The conversation of an issue known by its number, opened from 嘟嘟's chat: the way back is that chat (the same chrome as one opened from a card).
@@ -1622,22 +1731,26 @@ struct DuduRootView: View {
         await selectIssueSession(session, returningToAssistant: fromAssistant)
     }
 
-    private func selectIssueSession(_ session: SessionSummary, returningToAssistant: Bool, trace: BoardOpenTrace? = nil) async {
+    private func selectIssueSession(
+        _ session: SessionSummary, returningToAssistant: Bool, position: BoardMessagePosition? = nil, trace: BoardOpenTrace? = nil
+    ) async {
         trace?.record("select_begin")
         if destination.target == .board {
             let navigationRevision = sidebarNavigationRevision
             let computer = store.activeComputer?.id
-            await store.selectSession(session) {
+            let trace = trace ?? BoardOpenTrace()
+            await store.selectSession(session, position: position, openTrace: trace) {
                 guard destination.target == .board, navigationRevision == sidebarNavigationRevision,
                       let computer, computer == store.activeComputer?.id, !isBoardTransitioning else {
-                    trace?.record("blocked", state: "preparation_stale"); return
+                    trace.record("blocked", state: "preparation_stale"); return
                 }
                 // Prepare the history and its actual bars while the board still covers the page.
                 boardConversationPreparation = BoardConversationPreparation(
                     target: DraftTarget(computerID: computer, sessionID: session.id),
                     navigationRevision: navigationRevision, trace: trace
                 )
-                trace?.record("layout_wait")
+                trace.record("layout_wait")
+                recordPageState("prepare", requestID: trace.id.uuidString)
             }
         } else {
             let assistantOrigin = returningToAssistant && assistantReturnsToBoard
@@ -1646,7 +1759,7 @@ struct DuduRootView: View {
             assistantReturnsToBoard = assistantOrigin
             conversationFromBoard = true
             returnsToAssistant = returningToAssistant
-            await store.selectSession(session)
+            await store.selectSession(session, position: position)
         }
         trace?.record("select_finished")
     }
@@ -1683,9 +1796,9 @@ struct DuduRootView: View {
             case .issueID(let id):
                 await openIssueConversation(id: id)
             case .session(let id):
-                if !store.sessions.contains(where: { $0.id == id }) { await store.refreshSessions() }
+                let found = await store.findSession(id)
                 guard sheet.isCurrent(store) else { return }
-                if let session = store.sessions.first(where: { $0.id == id }) {
+                if let session = found {
                     await selectIssueSession(session, returningToAssistant: true)
                 } else {
                     store.error = DuduFailure.remote("NOT_FOUND").localizedDescription

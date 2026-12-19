@@ -1,5 +1,6 @@
 package app.dudu.android.ui
 
+import android.icu.text.BreakIterator
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -20,17 +21,22 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.dudu.android.R
 import app.dudu.android.data.Conversation
+import java.util.Locale
 
 /** The board's measures, the iPhone's `BoardHomeLayout` (from the owner's Lark screenshot). */
 internal object BoardLayout {
@@ -39,6 +45,51 @@ internal object BoardLayout {
     const val agentSize = 14
     const val titleLineHeight = 22
     const val lineSpacing = 6
+}
+
+@Composable
+internal fun boardProjectDisplay(name: String): BoardProjectDisplay {
+    val measurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    val style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp, lineHeight = 14.sp, letterSpacing = 0.sp)
+    return remember(name, measurer, density, style) {
+        fun width(text: String) = measurer.measure(text, style, maxLines = 1, softWrap = false).size.width
+        val maximum = width("housesigma")
+        val iterator = BreakIterator.getCharacterInstance(Locale.ROOT).apply { setText(name) }
+        val characters = mutableListOf<String>()
+        var start = iterator.first()
+        var end = iterator.next()
+        while (end != BreakIterator.DONE) {
+            characters.add(name.substring(start, end))
+            start = end
+            end = iterator.next()
+        }
+        var label = name
+        if (characters.size > 10 || width(name) > maximum) {
+            val prefix = characters.take(9).toMutableList()
+            while (prefix.isNotEmpty() && width(prefix.joinToString("") + "…") > maximum) prefix.removeAt(prefix.lastIndex)
+            label = prefix.joinToString("") + "…"
+        }
+        BoardProjectDisplay(label, with(density) { width(label).toDp() } + 29.dp, style)
+    }
+}
+
+internal data class BoardProjectDisplay(val label: String, val width: Dp, val style: TextStyle)
+
+@Composable
+internal fun BoardProjectChip(name: String, display: BoardProjectDisplay) {
+    val colors = listOf("26b5ce", "f2994a", "8f6bde", "4cb782", "eb5757", "5e6ad2", "f2c94c", "95a2b3")
+    val color = remember(name) {
+        val hash = name.codePoints().toArray().fold(0) { value, point -> value * 31 + point }
+        issueColor(colors[(hash.toUInt() % colors.size.toUInt()).toInt()])
+    }
+    Row(Modifier.width(display.width).height(18.dp).semantics { contentDescription = name }
+        .border(0.5.dp, chatBorder(), CircleShape).padding(horizontal = 6.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Glyph(DuduGlyphs.issueProject, size = 12, tint = color)
+        Text(display.label, style = display.style,
+            maxLines = 1, overflow = TextOverflow.Ellipsis, color = chatSecondary())
+    }
 }
 
 /**

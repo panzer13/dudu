@@ -158,8 +158,8 @@ struct CollectorView: View {
                         Color.clear
                             .frame(height: 1)
                             .id(model.items.last?.id)
-                            .onScrollVisibilityChange(threshold: 0.1) { visible in
-                                if visible { Task { await model.loadMore(using: store) } }
+                            .onChatSentinelVisible {
+                                Task { await model.loadMore(using: store) }
                             }
                     }
                 } else {
@@ -217,40 +217,40 @@ struct CollectorView: View {
     }
 
     private var list: some View {
-        List {
-            ForEach(model.items) { record in
-                RevealSwipeRow(completion: swipeCompletion(for: record), trailing: swipeTrailing(for: record), enabled: canSwipe(record), isRevealed: revealed == record.id, onReveal: { revealed = $0 ? record.id : nil }, event: "inbox.row.swipe") {
-                    Button { tap(record) } label: {
-                        CollectorRow(record: record, tab: model.tab, selecting: model.isSelecting, selected: model.selection.contains(record.id), completing: model.completing.contains(record.id))
+        ScrollView {
+            // Use the board's layout so the list follows the collapsing row all the way to zero.
+            LazyVStack(spacing: 0) {
+                ForEach(model.items) { record in
+                    RevealSwipeRow(
+                        completion: swipeCompletion(for: record), trailing: swipeTrailing(for: record),
+                        enabled: canSwipe(record), isRevealed: revealed == record.id,
+                        onReveal: { open in
+                            if open { revealed = record.id }
+                            else if revealed == record.id { revealed = nil }
+                        },
+                        event: "inbox.row.swipe", bottomSpacing: 2
+                    ) {
+                        Button { tap(record) } label: {
+                            CollectorRow(record: record, tab: model.tab, selecting: model.isSelecting, selected: model.selection.contains(record.id), completing: model.completing.contains(record.id))
+                        }
+                        .buttonStyle(DuduRowButtonStyle())
+                        // Press and hold: the row lifts as a card and the menu opens under it, as on a conversation.
+                        .contextMenu {
+                            rowMenu(for: record)
+                        } preview: {
+                            CollectorRowCard(record: record, tab: model.tab, completing: model.completing.contains(record.id))
+                        }
+                        .accessibilityIdentifier("collector.record.\(record.id)")
+                        // The row is as wide as the page, so that its swipe blocks reach the edges as the board list's do; the record keeps the side padding it had.
+                        .padding(.horizontal, DuduLayout.sidebarPadding)
                     }
-                    .buttonStyle(DuduRowButtonStyle())
-                    // Press and hold: the row lifts as a card and the menu opens under it, as on a conversation.
-                    .contextMenu {
-                        rowMenu(for: record)
-                    } preview: {
-                        CollectorRowCard(record: record, tab: model.tab, completing: model.completing.contains(record.id))
+                    .onAppear {
+                        if record.id == model.items.last?.id, model.hasMore { Task { await model.loadMore(using: store) } }
                     }
-                    .accessibilityIdentifier("collector.record.\(record.id)")
-                    // The row is as wide as the page, so that its swipe blocks reach the edges as the board list's do; the record keeps the side padding it had.
-                    .padding(.horizontal, DuduLayout.sidebarPadding)
-                }
-                .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 2, trailing: 0))
-                .listRowSeparator(.hidden)
-                .listRowBackground(Color.clear)
-                .onAppear {
-                    if record.id == model.items.last?.id, model.hasMore { Task { await model.loadMore(using: store) } }
                 }
             }
-            // Only the legacy overlay needs its bar's height reserved inside the list.
-            Color.clear.frame(height: listBottomPadding)
-                .listRowInsets(EdgeInsets())
-                .listRowSeparator(.hidden)
-                .listRowBackground(Color.clear)
+            .padding(.bottom, listBottomPadding)
         }
-        .listStyle(.plain)
-        .scrollContentBackground(.hidden)
-        // No pull to refresh: 待处理 is read again every 5 s while the App is in front (`refreshCount` in `DuduRootView`), and a swipe on a row also pulled the list down
-        // (owner, 2026-11-23: 「左滑和这个下拉刷新同时触发了…如果会自动更新，你把下拉刷新去掉就好了」).
     }
 
     private var listBottomPadding: CGFloat {
@@ -277,7 +277,7 @@ struct CollectorView: View {
 
     /// The board list's swipe on a record (owner, 2026-11-19: "右滑已处理，左滑点击转发，参考看板列表"; the marks went into the swipe on 2026-11-07, and 删除 stays in it). On the to-do
     /// list a swipe to the right is Handled (a tap on its block, or a swipe past two thirds of the row: the row slides away and closes) and a swipe to the left offers Forward and
-    /// Delete; on Handled the left offers Restore and Delete, and the right nothing. A record that went to an issue is the issue's. Not while rows are being chosen, nor while the
+    /// Delete; on Handled the left offers Restore and, for an unlinked record, Delete, and the right nothing. Not while rows are being chosen, nor while the
     /// record is being changed (the blocks themselves stay what they are then, so that a row that is closing keeps its colour).
     private func canSwipe(_ record: CollectorRecord) -> Bool {
         !model.isSelecting && !model.changing.contains(record.id)
@@ -291,19 +291,19 @@ struct CollectorView: View {
     }
 
     private func swipeTrailing(for record: CollectorRecord) -> [RevealSwipeAction] {
-        guard model.tab == .todo || record.issue == nil else { return [] }
         let delete = RevealSwipeAction(id: "delete", title: L10n.text("删除"), glyph: .icon(.trash), color: SwipeAction.red) { mark(.delete, record) }
         switch model.tab {
         case .todo:
             guard record.issue == nil else { return [delete] }
             return [RevealSwipeAction(id: "forward", title: L10n.text("转发"), glyph: .icon(.forward), color: RevealSwipeAction.blue) { picking = PickRequest(records: [record]) }, delete]
         case .done:
-            return [RevealSwipeAction(id: "restore", title: L10n.text("恢复"), glyph: .icon(.restore), color: RevealSwipeAction.blue) { mark(.restore, record) }, delete]
+            let restore = RevealSwipeAction(id: "restore", title: L10n.text("恢复"), glyph: .icon(.restore), color: RevealSwipeAction.blue) { mark(.restore, record) }
+            return record.issue == nil ? [restore, delete] : [restore]
         }
     }
 
     /// What pressing and holding a record offers: the desktop's right-click menu (and the bar of a record in full), for that one record. Nothing while rows are
-    /// being chosen. A record that went to an issue is the issue's: it can be opened, and that is all but filling in its context, which every record has, in every tab (it comes after
+    /// being chosen. A record that went to an issue can open it or be restored, with filling in its context available to every record, in every tab (it comes after
     /// what passes the record on and before the marks, as the desktop's menu has it).
     @ViewBuilder
     private func rowMenu(for record: CollectorRecord) -> some View {
@@ -313,6 +313,9 @@ struct CollectorView: View {
             }
             if let issue = record.issue {
                 Button { onOpenIssue(issue.id) } label: { DuduLabel(inbox: L10n.text("打开事项"), icon: .open) }
+                if model.tab == .done {
+                    Button { mark(.restore, record) } label: { DuduLabel(inbox: L10n.text("恢复"), icon: .restore) }
+                }
                 completeButton(for: record)
             } else {
                 if model.tab != .done {
@@ -893,7 +896,7 @@ struct CollectorRecordSheet: View {
     }
 
     /// What can be done with the record, left to right (owner, 2026-11-18, the inbox redesign): what passes it on (转发, 新建事项), the mark that is done with it (已处理, or 恢复 on the
-    /// handled), and 更多, a menu of filling in the context and delete (in red). A record an issue holds has 打开事项 and 补全上下文 and no 更多.
+    /// handled), and 更多, a menu of filling in the context and delete (in red). A linked record has 打开事项, 恢复 and 补全上下文.
     private var barItems: [GlassActionBar.Item] {
         func mark(_ id: String, _ title: String, _ glyph: DuduGlyph, _ action: CollectorMark) -> GlassActionBar.Item {
             .init(id: id, title: title, glyph: glyph) {
@@ -925,7 +928,7 @@ struct CollectorRecordSheet: View {
                 return ready([.init(id: "issue", title: L10n.text("打开事项"), glyph: .open) {
                     if quickNavigation == nil { dismiss() }
                     onOpenIssue(issue.id)
-                }, complete])
+                }, mark("restore", L10n.text("恢复"), .restore, .restore), complete])
             }
             return ready([mark("restore", L10n.text("恢复"), .restore, .restore), more])
         }

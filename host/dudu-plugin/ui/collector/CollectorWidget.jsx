@@ -198,7 +198,7 @@ export function CollectorWidget({ request, openIssue }) {
         ) : (
           <div
             className="mx-3 mt-1 flex min-h-0 flex-1 flex-col overflow-y-auto pb-2"
-            onScroll={(event) => { const element = event.currentTarget; if (more && element.scrollHeight - element.scrollTop - element.clientHeight < NEAR_END) wantMore(); }}
+            onScroll={(event) => { const element = event.currentTarget; if (more && !records.fetching && element.scrollHeight - element.scrollTop - element.clientHeight < NEAR_END) wantMore(); }}
           >
             {items.map((record) => (
               <RecordMenu key={record.id} record={record} tab={tab} request={request} actions={actions} selected={selected.has(record.id)}
@@ -238,8 +238,8 @@ export function CollectorWidget({ request, openIssue }) {
         <NewIssueDialog
           key={creating.record.id} open request={request} initial={creating.draft} preset={{ source: 'connector', sourceRef: creating.draft.sourceRef }}
           onOpenChange={(open) => { if (!open) setCreating(null); }}
-          onCreate={async (fields) => {
-            const made = await request('issues/add', { fields });
+          onCreate={async (fields, selection) => {
+            const made = await request('issues/add', { fields, ...(selection ? { selection } : {}) });
             if (made?.outcome === 'success') { await call('inbox/link', { id: creating.record.id, issue: made.issue.id }); refresh(); }
             return made;
           }}

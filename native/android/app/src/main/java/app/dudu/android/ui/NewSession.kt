@@ -36,7 +36,7 @@ fun NewSessionScreen(state: UiState, model: DuduViewModel, openDrawer: () -> Uni
     LaunchedEffect(actions.revision) { actions.run {
         workspaces = (model.value("workspace.list") as org.json.JSONArray).objects()
         sessions = (model.value("session.list") as org.json.JSONArray).objects()
-        catalog = model.request("catalog.get")
+        catalog = model.catalog()
     } }
     val models = catalog.rows("models")
     val current = models.find { it.optString("id") == selectedModel } ?: models.firstOrNull()

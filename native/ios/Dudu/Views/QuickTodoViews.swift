@@ -172,7 +172,9 @@ private extension AssistantQuickSheetState {
             connected: isCurrent(store) && store.status == .connected,
             isCurrent: { self.isCurrent(store) },
             request: { _, _ in throw DuduFailure.remote("UNSUPPORTED") },
-            loadImage: { attachment, _, fullSize in await self.image(attachment, of: issue, fullSize: fullSize, using: store) }
+            loadImage: { attachment, _, fullSize in await self.image(attachment, of: issue, fullSize: fullSize, using: store) },
+            isTextOnly: store.isTextOnly,
+            relayImages: store.relayImages
         )
     }
 }
@@ -270,8 +272,8 @@ struct AssistantTodoSheet: View {
                         Color.clear
                             .frame(height: 1)
                             .id(cursor)
-                            .onScrollVisibilityChange(threshold: 0.1) { visible in
-                                if visible { Task { await model.refresh(state, using: store, more: true) } }
+                            .onChatSentinelVisible {
+                                Task { await model.refresh(state, using: store, more: true) }
                             }
                     }
                 }

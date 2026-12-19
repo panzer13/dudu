@@ -9,9 +9,8 @@
 //   skills.create({ name, description, text, src }) -> { name, raw }   (check, then writes; throws SkillInvalid)
 //
 // Only the tidy creates skills (createMemory hands the outside world list/read/remove), always with the turns they came from.
-// The file starts with a small header (name, description, since, src between --- lines); text only: no code blocks or scripts.
+// The file starts with a small header (name, description, since, src between --- lines), followed by its Markdown.
 import { dayOf, FileError, parseRefs } from './files.mjs';
-import { findSecret } from './secrets.mjs';
 
 export const SKILL_NAME = /^[\p{L}\p{N}][\p{L}\p{N}_-]{0,63}$/u;
 const TEXT_MAX = 4000;
@@ -52,8 +51,6 @@ export function createSkills({ files, now = Date.now }) {
     const body = String(text ?? '').replace(/\r\n?/g, '\n').trim();
     if (!line || line.length > DESCRIPTION_MAX) throw new SkillInvalid(`A skill needs a one-line description of at most ${DESCRIPTION_MAX} characters.`);
     if (!body || body.length > TEXT_MAX) throw new SkillInvalid(`A skill is plain text of at most ${TEXT_MAX} characters.`);
-    if (/^\s*(?:```|~~~)/m.test(body) || /^#!/m.test(body)) throw new SkillInvalid('A skill is text only: no code blocks or scripts.');
-    if (findSecret(body) || findSecret(line)) throw new SkillInvalid('A skill cannot contain a password, key or card number.');
     return { name: name.trim(), description: line, text: body };
   }
   const readable = (name) => {

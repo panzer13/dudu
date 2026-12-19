@@ -31,6 +31,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -52,6 +54,42 @@ fun Panels(state: UiState, model: DuduViewModel) {
     var optionsFailed by remember(state.panel == Panel.Create) { mutableStateOf(false) }
     var optionsRetry by remember { mutableIntStateOf(0) }
     var createFailed by remember(state.panel == Panel.Create) { mutableStateOf(false) }
+    var confirmingDiscard by remember(state.panel) { mutableStateOf(false) }
+    val focus = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    fun cancelCreation() {
+        focus.clearFocus()
+        keyboard?.hide()
+        val draft = state.draft
+        val hasDraft = draft.title.isNotBlank() || draft.description.isNotBlank() || draft.photos.isNotEmpty() ||
+            draft.preparingPhotos || draft.project != null || draft.agent != null || draft.parent != null ||
+            draft.priority != "none" || draft.labels.isNotEmpty() || draft.dueAt != null ||
+            (draft.status != null && draft.status != state.options?.initialStatus?.id)
+        if (hasDraft) confirmingDiscard = true else model.discardIssueDraft()
+    }
+    var modelOptions by remember(state.panel == Panel.Create) { mutableStateOf<IssueModelOptions?>(null) }
+    var loadedModelTarget by remember(state.panel == Panel.Create) { mutableStateOf("") }
+    val modelTarget = "${state.computerId}/${state.draft.agent}/${state.draft.project?.path}"
+    val models = modelOptions.takeIf { loadedModelTarget == modelTarget }
+    val selectedModel = models?.models?.find { it.matches(state.draft.selection) }
+    val needsModel = state.options?.modelSelection == true && state.draft.agent != null && !state.draft.project?.path.isNullOrBlank()
+    LaunchedEffect(state.panel == Panel.Create, modelTarget, state.connected, needsModel) {
+        if (state.panel != Panel.Create || !needsModel || !state.connected) return@LaunchedEffect
+        val agent = state.draft.agent
+        val project = state.draft.project
+        val fresh = retryConnectionRead(isCurrent = {
+            val current = model.state.value
+            current.panel == Panel.Create && current.computerId == state.computerId && current.connected &&
+                current.draft.agent == agent && current.draft.project?.path == project.path
+        }) {
+            IssueModelOptions.parse(model.request("issue.models", json("agent" to agent, "project" to project.json())))
+                .also { if (it.models.isEmpty()) throw ApiFailure("UPSTREAM_UNAVAILABLE") }
+        }
+        modelOptions = fresh
+        loadedModelTarget = modelTarget
+        val draft = model.state.value.draft
+        if (fresh.models.none { it.matches(draft.selection) }) model.editDraft(draft.copy(selection = fresh.selection))
+    }
     val createLabel = stringResource(R.string.create)
     when (val panel = state.panel) {
         null -> Unit
@@ -76,12 +114,14 @@ fun Panels(state: UiState, model: DuduViewModel) {
                     optionsFailed = true
                 }
             }
-            DuduSheet(model::dismissPanel, canDismiss = !state.busy && !pickerBusy, showsConnectionToast = panel == Panel.Computers,
+            DuduSheet(model::dismissPanel, canDismiss = !state.busy && !pickerBusy && !confirmingDiscard, showsConnectionToast = panel == Panel.Computers,
                 containerColor = if (panel == Panel.Create) MaterialTheme.colorScheme.background else MaterialTheme.colorScheme.surfaceContainer) {
                 val picker = creationPicker
                 if (panel == Panel.Create && picker != null) {
-                    Box(Modifier.fillMaxWidth().height(680.dp)) {
-                        IssuePickerFlow(picker, state.draft, state.options, model, model::receiveIssueOptions,
+                    Box(Modifier.fillMaxWidth()) {
+                        if (picker == IssuePicker.Model) IssueCreationModelPicker(state.draft, models,
+                            changed = { model.editDraft(state.draft.copy(selection = it)) }, dismiss = { creationPicker = null })
+                        else IssuePickerFlow(picker, state.draft, state.options, model, model::receiveIssueOptions,
                             onSelect = { model.editDraft(it); creationPicker = null },
                             dismiss = { creationPicker = null }, saving = state.busy, problem = state.problem,
                             busyChanged = { pickerBusy = it })
@@ -89,8 +129,9 @@ fun Panels(state: UiState, model: DuduViewModel) {
                 } else {
                 Column(Modifier.fillMaxWidth().testTag("bottom-sheet")) {
                     if (panel == Panel.Create) {
-                        val canCreate = state.draft.valid && state.draft.status != null && state.options != null && state.connected && !state.busy
-                        FormSheetBar(stringResource(R.string.new_issue), model::dismissPanel, cancelEnabled = !state.busy,
+                        val canCreate = state.draft.valid && state.draft.status != null && state.options != null && state.connected && !state.busy &&
+                            (!needsModel || selectedModel != null)
+                        FormSheetBar(stringResource(R.string.new_issue), ::cancelCreation, cancelEnabled = !state.busy,
                             action = DuduGlyphs.check, actionLabel = createLabel, actionEnabled = canCreate, busy = state.busy, actionTag = "create-issue") {
                             createFailed = false; model.createIssue { createFailed = true }
                         }
@@ -101,20 +142,25 @@ fun Panels(state: UiState, model: DuduViewModel) {
                     }, model::dismissPanel, !state.busy && !state.connectionInFlight, action = if (panel == Panel.Computers) { {
                         AddComputerButton(model, enabled = !state.connectionInFlight)
                     } } else null)
-                    Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())
-                        .padding(horizontal = 20.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        when (panel) {
-                            Panel.Computers -> ComputerList(state, model)
-                            Panel.Create -> IssueForm(state, model, optionsFailed, { optionsFailed = false; optionsRetry++ }, createFailed) { creationPicker = it }
-                            else -> Unit
+                    if (panel == Panel.Create) {
+                        IssueForm(state, model, models, optionsFailed, { optionsFailed = false; optionsRetry++ }, createFailed) { creationPicker = it }
+                    } else {
+                        Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())
+                            .padding(horizontal = 20.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            if (panel == Panel.Computers) ComputerList(state, model)
+                            Spacer(Modifier.height(12.dp))
                         }
-                        Spacer(Modifier.height(12.dp))
                     }
                     }
                 }
             }
         }
     }
+    if (state.panel == Panel.Create && confirmingDiscard) DuduConfirmation(
+        w("放弃创建"), w("内容将被清空"), enabled = !state.busy,
+        dismiss = { confirmingDiscard = false },
+        confirm = { confirmingDiscard = false; model.discardIssueDraft() },
+        confirmLabel = w("放弃"), dismissLabel = w("继续"), tag = "discard-issue")
 }
 
 /**
@@ -122,7 +168,7 @@ fun Panels(state: UiState, model: DuduViewModel) {
  * then the values as the composer's pills. `optionsFailed` says 事项没能加载 with 重试 (`retryOptions`) under them; `createFailed` says 事项没能创建.
  */
 @Composable
-private fun IssueForm(state: UiState, model: DuduViewModel, optionsFailed: Boolean, retryOptions: () -> Unit, createFailed: Boolean,
+private fun ColumnScope.IssueForm(state: UiState, model: DuduViewModel, models: IssueModelOptions?, optionsFailed: Boolean, retryOptions: () -> Unit, createFailed: Boolean,
     choose: (IssuePicker) -> Unit) {
     val draft = state.draft
     val options = state.options
@@ -177,6 +223,8 @@ private fun IssueForm(state: UiState, model: DuduViewModel, optionsFailed: Boole
             }
         }
     }
+    Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())
+        .padding(horizontal = 20.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
     if (draft.parent != null) ParentChip(parentIssue, !state.busy, open = { choose(IssuePicker.Parent) }) {
         model.editDraft(draft.copy(parent = null))
     }
@@ -190,26 +238,37 @@ private fun IssueForm(state: UiState, model: DuduViewModel, optionsFailed: Boole
         model.editDraft(draft.copy(description = it.take(20000)))
     }
     if (draft.photos.isNotEmpty()) AttachmentTiles(draft.photos, !state.busy,
-        add = if (draft.photos.size < PHOTO_LIMIT) ({ photoComputer = state.computerId; picker() }) else null) { index ->
+        add = if (draft.photos.size < PHOTO_LIMIT && state.allowsImages) ({ photoComputer = state.computerId; picker() }) else null) { index ->
         model.editDraft(draft.copy(photos = draft.photos.filterIndexed { i, _ -> i != index }))
     }
     if (photos.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
     photos.error?.let { Text(problemText(it), color = MaterialTheme.colorScheme.error) }
+    if (optionsFailed) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(w("事项没能加载"), fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(stringResource(R.string.retry), Modifier.clickable(onClick = retryOptions).padding(vertical = 8.dp),
+            fontSize = 14.sp, color = DuduStyle.blue)
+    }
+    if (createFailed) Text(w("事项没能创建"), Modifier.testTag("panel-error"), fontSize = 13.sp, color = Color(0xFFEC1313))
+    }
     // The buttons are buttons while the computer's choices load (owner, 2026-11-17: "按钮不就是按钮吗"); only the ones that list them wait for them.
     val usable = !state.busy && state.connected
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    FlowRow(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(top = 8.dp, bottom = 16.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         val status = options?.statuses?.find { it.id == draft.status }
         IssueChip(status?.let { statusTitle(it) } ?: stringResource(R.string.status), usable && options != null, "status-picker",
             { IssueStatusMark(status ?: Status("", null, "todo", false)) }) { choose(IssuePicker.Status) }
-        IssueChip(if (draft.priority == "none") stringResource(R.string.priority) else priorityTitle(draft.priority),
-            usable, "priority-picker", { IssuePriorityMark(draft.priority) }) { choose(IssuePicker.Priority) }
         IssueChip(draft.project?.name ?: stringResource(R.string.project), usable && options != null, "project-picker",
             { Glyph(DuduGlyphs.issueProject, size = 16, tint = LocalContentColor.current) }) { choose(IssuePicker.Project) }
         if (!draft.project?.path.isNullOrBlank()) IssueChip(draft.agent?.let(::agentName) ?: stringResource(R.string.agent),
             usable, "agent-picker", { if (draft.agent == null) Glyph(DuduGlyphs.stateUnassigned, size = 16, tint = LocalContentColor.current)
                 else AgentLogo(draft.agent, 16) }) { choose(IssuePicker.Agent) }
-        IssueChip(options?.labels.orEmpty().filter { it.id in draft.labels }.joinToString { it.name }.ifEmpty { w("标签") },
-            usable && options != null, "labels-picker", { Glyph(DuduGlyphs.issueLabel, size = 16, tint = LocalContentColor.current) }) { choose(IssuePicker.Labels) }
+        if (!draft.project?.path.isNullOrBlank() && draft.agent != null && options?.modelSelection == true) {
+            val selected = models?.models?.find { it.matches(draft.selection) }
+            IssueChip(selected?.name ?: w("模型"), usable && models != null, "model-picker",
+                { if (models == null) DeliveryLoadingMark(modifier = Modifier.size(16.dp))
+                    else Glyph(DuduGlyphs.model, size = 16, tint = LocalContentColor.current) },
+                detail = selected?.efforts?.find { it.first == draft.selection?.reasoningEffort }?.second) { choose(IssuePicker.Model) }
+        }
         if (draft.dueAt != null) IssueChip(monthDay(draft.dueAt), usable, "due-picker",
             { Glyph(DuduGlyphs.dueDate, size = 16, tint = LocalContentColor.current) }) { choose(IssuePicker.Due) }
         var more by remember { mutableStateOf(false) }
@@ -217,22 +276,21 @@ private fun IssueForm(state: UiState, model: DuduViewModel, optionsFailed: Boole
             IssueChip(stringResource(R.string.more), usable, "more-picker",
                 { Glyph(DuduGlyphs.options, stringResource(R.string.more), 16, LocalContentColor.current) }, iconOnly = true) { more = true }
             DropdownMenu(more, { more = false }) {
+                DropdownMenuItem(text = { Text(stringResource(R.string.priority)) }, leadingIcon = { IssuePriorityMark(draft.priority) },
+                    onClick = { more = false; choose(IssuePicker.Priority) })
+                DropdownMenuItem(text = { Text(w("标签")) }, leadingIcon = { MenuInkGlyph(DuduGlyphs.issueLabel) },
+                    enabled = options != null, onClick = { more = false; choose(IssuePicker.Labels) })
+                HorizontalDivider()
                 DropdownMenuItem(text = { Text(w("截止日期")) }, leadingIcon = { MenuInkGlyph(DuduGlyphs.dueDate) },
                     onClick = { more = false; choose(IssuePicker.Due) })
                 DropdownMenuItem(text = { Text(w("设置父事项…")) }, leadingIcon = { MenuInkGlyph(DuduGlyphs.open) },
                     onClick = { more = false; choose(IssuePicker.Parent) })
                 if (options?.attachments == true) DropdownMenuItem(text = { Text(w("添加图片")) },
-                    leadingIcon = { MenuInkGlyph(DuduGlyphs.plus) }, enabled = draft.photos.size < 9 && !photos.busy,
+                    leadingIcon = { MenuInkGlyph(DuduGlyphs.plus) }, enabled = draft.photos.size < 9 && !photos.busy && state.allowsImages,
                     onClick = { more = false; photoComputer = state.computerId; picker() })
             }
         }
     }
-    if (optionsFailed) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text(w("事项没能加载"), fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(stringResource(R.string.retry), Modifier.clickable(onClick = retryOptions).padding(vertical = 8.dp),
-            fontSize = 14.sp, color = DuduStyle.blue)
-    }
-    if (createFailed) Text(w("事项没能创建"), Modifier.testTag("panel-error"), fontSize = 13.sp, color = Color(0xFFEC1313))
 }
 
 /** An issue's parent at the top of the form (the iPhone's `parentChip`): the arrow, its reference in grey and its title, which open the parent picker, and an × that takes it away. */
@@ -313,7 +371,7 @@ internal fun monthDay(at: Long): String {
  * words (14 sp medium, at most 220 dp) in the chat's secondary grey; `iconOnly` keeps only the icon. The new-issue form and the task form use it, as the iPhone's do.
  */
 @Composable
-internal fun IssueChip(title: String, enabled: Boolean, tag: String = "", icon: @Composable () -> Unit, iconOnly: Boolean = false,
+internal fun IssueChip(title: String, enabled: Boolean, tag: String = "", icon: @Composable () -> Unit, iconOnly: Boolean = false, detail: String? = null,
     click: () -> Unit) {
     val shape = RoundedCornerShape(50)
     Box(Modifier.heightIn(min = 44.dp).alpha(if (enabled) 1f else .45f)
@@ -326,6 +384,7 @@ internal fun IssueChip(title: String, enabled: Boolean, tag: String = "", icon: 
                 icon()
                 if (!iconOnly) Text(title, Modifier.widthIn(max = 220.dp), fontSize = 14.sp, fontWeight = FontWeight.Medium,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (!iconOnly && detail != null) Text(detail, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
     }

@@ -20,6 +20,7 @@ export const DEFAULT_VIEW = {
   showEmpty: false,
   listUpdated: true, // The list always starts with the shared phone message time; board properties stay independent.
   properties: { id: true, status: true, agent: true, priority: true, project: true, labels: true, dueDate: true, source: false, created: false, updated: false },
+  chatProperties: { priority: false, project: false },
 };
 
 const COMPLETED_DAYS = { day: 1, week: 7, month: 30 };
@@ -120,7 +121,11 @@ export function migrateViews(stored) {
 
 const complete = (view) => {
   const migrated = migrateViews({ current: view ?? {} }).current;
-  return { ...DEFAULT_VIEW, ...migrated, properties: { ...DEFAULT_VIEW.properties, ...migrated.properties } };
+  return {
+    ...DEFAULT_VIEW, ...migrated,
+    properties: { ...DEFAULT_VIEW.properties, ...migrated.properties },
+    chatProperties: { ...DEFAULT_VIEW.chatProperties, ...migrated.chatProperties },
+  };
 };
 
 /** The view of every tab, remembered in this browser (the doc keeps it in the server's settings.json; that comes with them). */

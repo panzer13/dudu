@@ -116,6 +116,7 @@ enum SettingsLayouts {
         var id: String
         var name: String
         var group: String
+        var badge: IssueModelBadge?
         var defaultEffort: String?
         var efforts: [(id: String, name: String)]
     }
@@ -134,7 +135,10 @@ enum SettingsLayouts {
                     guard let effortID = effort["id"]?.stringValue else { return nil }
                     return (effortID, effort["name"]?.stringValue ?? effortID)
                 }
-                return ConversationModel(provider: provider, id: id, name: model["name"]?.stringValue ?? id, group: shown,
+                let badge = present(model["badge"]?["text"]?.stringValue).map {
+                    IssueModelBadge(text: $0, zh: present(model["badge"]?["zh"]?.stringValue), tone: model["badge"]?["tone"]?.stringValue)
+                }
+                return ConversationModel(provider: provider, id: id, name: model["name"]?.stringValue ?? id, group: shown, badge: badge,
                                          defaultEffort: model["reasoning"]?["defaultEffort"]?.stringValue, efforts: efforts)
             }
         }
@@ -162,7 +166,7 @@ enum SettingsLayouts {
         if !hasFolder { folderRow.tone = "bad" }
 
         let several = (conversation["groups"]?.arrayValue?.count ?? 0) > 1
-        let modelOptions = models.map { SettingsOption(id: modelChoiceID($0), title: $0.name, subtitle: several ? $0.group : nil) }
+        let modelOptions = models.map { SettingsOption(id: modelChoiceID($0), title: $0.name, subtitle: several ? $0.group : nil, badge: $0.badge) }
         var defaults: [SettingsItem] = [
             SettingsItem(rawID: "model", kind: "choice", title: L10n.text("模型"), options: modelOptions,
                          selected: current.map(modelChoiceID) ?? "", act: act("conversation", ["field": .string("model")])),

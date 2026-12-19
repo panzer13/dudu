@@ -13,11 +13,11 @@ import { createWebPageHttp } from '../../../host/web-page-http.mjs';
 import { randomUUID, createHash, createHmac } from 'node:crypto';
 
 export const FIXTURE_TOKEN = 'f'.repeat(43);
-const COMPUTER = { id: 'android-e2e', name: 'Fixture Mac' };
+const DEFAULT_COMPUTER = { id: 'android-e2e', name: 'Fixture Mac' };
 const PROJECT = { name: 'dudu', path: '/fixture/dudu' };
 const fail = (code) => { throw Object.assign(new Error(code), { code }); };
 
-export async function startAndroidFixture({ port = 0, reviewResponses = {} } = {}) {
+export async function startAndroidFixture({ port = 0, reviewResponses = {}, computer: COMPUTER = DEFAULT_COMPUTER } = {}) {
   let issues, api, home, board, tasks, inbox, settings;
   let requests = [];
   let sendAttempts = [];
@@ -26,6 +26,7 @@ export async function startAndroidFixture({ port = 0, reviewResponses = {} } = {
   let activity = new Map();
   let watches = new Map();
   let failNextSend = false;
+  let failSends = 0, failWatches = 0, missingWatch = false, slowSend = 0;
   let loseNextSendReply = false;
   let failHome = false;
   let rejectCreate = false;
@@ -37,7 +38,7 @@ export async function startAndroidFixture({ port = 0, reviewResponses = {} } = {
     await tasks?.close();
     home?.close(); issues?.close();
     requests = []; sendAttempts = []; cleanedIssues = []; messages = new Map(); watches = new Map(); activity = new Map();
-    failNextSend = false; loseNextSendReply = false; failHome = false; rejectCreate = false;
+    failNextSend = false; failSends = 0; failWatches = 0; missingWatch = false; slowSend = 0; loseNextSendReply = false; failHome = false; rejectCreate = false;
     rich = false; conflict = false; rejectSettings = false; richQuestions = true; richQueue = true;
     rules = { 'ASSIGN.md': 'Keep project assignment explicit.', 'TRIAGE.md': 'Existing rule.' };
     configurations = new Map();
@@ -126,14 +127,25 @@ export async function startAndroidFixture({ port = 0, reviewResponses = {} } = {
       return `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head>
         <body><h1>Fixture embedded page</h1><p id="result">Loading</p><script src="fixture.js"></script></body></html>`;
     },
-    resourceHttp: async () => { pageReads.push('resource'); return { mimeType: 'application/javascript', data: Buffer.from(`
-      Promise.all([fetch('rpc',{method:'POST',headers:{'Content-Type':'application/json','X-Dudu-Page':'1'},
-        body:JSON.stringify({method:'web.invoke',params:{method:'fixture'}})}).then(r=>r.json()),
-        fetch('/fixture/outside').then(r=>r.status)]).then(([r,status])=>{
-          window.fixtureResult={text:r.text,status,cookie:document.cookie};
-          document.getElementById('result').innerText=r.text+' '+status;
-        });`) }; },
-    dispatch: async method => { pageReads.push(method); return { text: 'Scoped page ready' }; },
+    resourceHttp: async ({ path }) => {
+      if (!path.endsWith('/fixture.js')) fail('NOT_FOUND');
+      pageReads.push('resource');
+      return { mimeType: 'application/javascript', data: Buffer.from(`
+        (async () => {
+          const reply = await window.__DSH_TRANSPORT__.rpc.call('/api', 'pluginManager/list', { args: {} });
+          const { status } = await fetch('/fixture/outside');
+          const blocked = await fetch('/ui/other/').then(() => false, () => true);
+          window.fixtureResult = { reply, status, blocked, cookie: document.cookie };
+          document.getElementById('result').innerText = reply.value?.text ?? 'RPC failed';
+          await window.__DUDU_NATIVE__.ready();
+        })();`) };
+    },
+    dispatch: async (method, params) => {
+      pageReads.push(method);
+      if (method === 'web.close') return {};
+      if (method !== 'web.invoke' || params.endpoint !== 'pluginManager/list') fail('BAD_REQUEST');
+      return { ok: true, value: { text: 'Scoped page ready' } };
+    },
     closeConnection: async () => {},
   } });
   function detail(id, watchId) {
@@ -187,7 +199,12 @@ export async function startAndroidFixture({ port = 0, reviewResponses = {} } = {
       if (method === 'session.team') return { members: [{ id: 'fixture-child', name: 'Fixture researcher', state: 'completed', canOpen: true,
         session: { id: 'fixture-child', subagent: { parentSessionId: params.id, mode: 'one-shot' } } }] };
       if (method === 'assistant.todos') return { outcome: 'success', rows: (await board.dispatch('board.list', { tab: 'all', layout: 'chat' })).conversations
-        .filter(row => row.issue).map(row => ({ ...row.issue, sessionId: row.sessionId })), nextCursor: null };
+        .filter(row => row.issue && activity.get(row.sessionId?.replace(/^dsh:/, ''))?.unread)
+        .map(row => {
+          const latest = activity.get(row.sessionId.replace(/^dsh:/, ''))?.attention;
+          return { ...row.issue, sessionId: row.sessionId,
+            ...(latest ? { latest: { who: 'agent', text: latest.preview, at: latest.messageAt } } : {}) };
+        }), nextCursor: null };
       if (method === 'assistant.reply.read') return detail(params.session.slice(4), 'read-only');
       if (method === 'session.page') return { transcript: { entries: [{ id: 'rich-1', type: 'user', seq: 1,
         text: 'Earlier fixture history.' }], turns: [], tools: {}, beforeSeq: 1, throughSeq: 20, hasMore: false } };
@@ -216,6 +233,8 @@ export async function startAndroidFixture({ port = 0, reviewResponses = {} } = {
       if (method === 'session.command') return { kind: 'error' };
       if (method === 'assistant.open') return { id: 'fixture-assistant' };
       if (method === 'session.watch') {
+        if (missingWatch) fail('NOT_FOUND');
+        if (failWatches > 0) { failWatches--; fail('UPSTREAM_UNAVAILABLE'); }
         watches.set(connection.id, { id: params.id, watchId: params.watchId, connection });
         return detail(params.id, params.watchId);
       }
@@ -230,6 +249,8 @@ export async function startAndroidFixture({ port = 0, reviewResponses = {} } = {
       if (method === 'session.send') {
         sendAttempts.push(structuredClone(params));
         if (failNextSend) { failNextSend = false; fail('UPSTREAM_UNAVAILABLE'); }
+        if (failSends > 0) { failSends--; fail('UPSTREAM_UNAVAILABLE'); }
+        if (slowSend > 0) { const wait = slowSend; slowSend = 0; await new Promise(resolve => setTimeout(resolve, wait)); }
         const previous = messages.get(params.id) ?? [];
         if (!previous.some(message => message.requestId === params.requestId)) previous.push({
           id: params.requestId, requestId: params.requestId, role: 'user', text: params.text,
@@ -258,6 +279,15 @@ export async function startAndroidFixture({ port = 0, reviewResponses = {} } = {
       const flag = new URL(request.url, 'http://fixture.invalid').searchParams.get('flag');
       if (request.url.startsWith('/fixture/configure?') && request.method === 'POST') {
         if (flag === 'fail-send') failNextSend = true;
+        // Manual checks of a busy computer (2026-12-14): refuse the next n sends or opens, say a conversation does not exist, or end the open watches as DSH does.
+        const count = Number(new URL(request.url, 'http://fixture.invalid').searchParams.get('n') ?? 1);
+        if (flag === 'fail-sends') failSends = count;
+        if (flag === 'fail-watches') failWatches = count;
+        if (flag === 'slow-send') slowSend = count;
+        if (flag === 'missing-watch') missingWatch = true;
+        if (flag === 'recover-watch') { missingWatch = false; failWatches = 0; failSends = 0; }
+        if (flag === 'watch-failed') for (const watch of watches.values())
+          watch.connection.sendEvent('session.watch.failed', { watchId: watch.watchId, code: 'UPSTREAM_UNAVAILABLE' });
         if (flag === 'lose-send-reply') loseNextSendReply = true;
         if (flag === 'fail-home') failHome = true;
         if (flag === 'recover-home') failHome = false;

@@ -96,6 +96,8 @@ test('the tabs: waiting rows (judged or not) are To do, a row with an issue or o
 
 test('marking a row handled takes it away from 嘟嘟 too, restoring gives it back, and a row that has an issue cannot be marked', (t) => {
   const { issues, inbox, api, ingest } = world(t);
+  const changed: number[] = [];
+  const unsubscribe = inbox.onChange(() => { changed.push(inbox.unreadCount()); });
   const [a, b] = ingest('mail', [raw('a'), raw('b')]);
   assert.equal(api.execute('done', { id: a.id }).outcome, 'success');
   assert.equal(api.execute('done', { id: a.id }).outcome, 'no_op', 'twice changes nothing');
@@ -109,6 +111,8 @@ test('marking a row handled takes it away from 嘟嘟 too, restoring gives it ba
   inbox.judge(b.id, { verdict: 'issue', issueId: issue.id, reason: '' });
   assert.equal(api.execute('done', { id: b.id }).outcome, 'no_op');
   assert.equal(api.execute('done', { id: 9999 }).outcome, 'needs_clarification');
+  assert.deepEqual(changed, [2, 1, 1, 0], 'list change events see committed state and skip no-op writes');
+  unsubscribe();
 });
 
 test('sharing adds the record to an open issue\'s activity as the owner\'s note and moves it to Done; a finished issue is refused', (t) => {
@@ -121,8 +125,8 @@ test('sharing adds the record to an open issue\'s activity as the owner\'s note 
   assert.equal(shared.record.byOwner, true);
   const log = issues.get(open.id).log.find((entry: any) => entry.kind === 'note');
   assert.equal(log.actor, 'owner');
-  assert.match(log.text, /^飞书: 来信 a\n\n周四前补两张票据\n\n来源：飞书 · https:\/\/mail\.test\/a$/);
-  assert.deepEqual(log.data, { source: 'connector', ref: 'lark:a', record: a.id, url: 'https://mail.test/a' });
+  assert.match(log.text, /^飞书: 来信 a\n\n周四前补两张票据$/, 'the note carries no source link; the issue keeps its own 打开来源');
+  assert.deepEqual(log.data, { source: 'connector', ref: 'lark:a', record: a.id, url: 'https://mail.test/a' }, 'the url is still kept as structured data for 打开来源');
   assert.deepEqual(ids(api.execute('list', { tab: 'done' })), ['来信 a']);
   assert.equal(inbox.pending('lark').length, 1, 'only the other one is left for 嘟嘟');
   assert.equal(api.execute('share', { id: a.id, issue: open.id }).outcome, 'no_op', 'the same issue twice');
@@ -131,6 +135,51 @@ test('sharing adds the record to an open issue\'s activity as the owner\'s note 
   assert.equal(api.execute('share', { id: b.id, issue: closed.id }).code, 'not_open');
   assert.equal(api.execute('share', { id: b.id, issue: 9999 }).code, 'unknown_issue');
   assert.equal(api.execute('share', { id: 9999, issue: open.id }).code, 'unknown_record');
+});
+
+test('restore undoes a share or a new-issue made by mistake: unlinked and waiting again, the issue it went to keeps its own note of it', (t) => {
+  const { issues, api, ingest } = world(t);
+  const [a, b] = ingest('lark', [raw('a'), raw('b')]);
+  const wrong = issues.add({ title: '错的话题' }, { actor: 'owner' }).issue;
+  const right = issues.add({ title: '对的话题' }, { actor: 'owner' }).issue;
+
+  assert.equal(api.execute('share', { id: a.id, issue: wrong.id }).outcome, 'success');
+  const restored = api.execute('restore', { id: a.id });
+  assert.equal(restored.outcome, 'success');
+  assert.equal(restored.record.issue, null);
+  assert.deepEqual(ids(api.execute('list', { tab: 'todo' })).sort(), ['来信 a', '来信 b']);
+  assert.ok(issues.get(wrong.id).log.find((entry: any) => entry.kind === 'note'), 'the issue it was shared to by mistake keeps its own note; restore only unlinks this record');
+
+  const reshared = api.execute('share', { id: a.id, issue: right.id });
+  assert.equal(reshared.outcome, 'success');
+  assert.equal(reshared.record.issue.id, right.id, 'sharing again, to the right issue this time, now works');
+
+  // The same for a record made into its own new issue (link, not share): restore unlinks it just the same.
+  const made = api.execute('link', { id: b.id, issue: right.id });
+  assert.equal(made.outcome, 'success');
+  assert.deepEqual(ids(api.execute('list', { tab: 'todo' })), []);
+  const unmade = api.execute('restore', { id: b.id });
+  assert.equal(unmade.outcome, 'success');
+  assert.equal(unmade.record.issue, null);
+  assert.deepEqual(ids(api.execute('list', { tab: 'todo' })), ['来信 b']);
+});
+
+test('restoring a linked record also clears an earlier handled mark', (t) => {
+  const { issues, inbox, api, ingest } = world(t);
+  const [shared, linked] = ingest('lark', [raw('shared'), raw('linked')]);
+  const issue = issues.add({ title: '恢复记录' }, { actor: 'owner' }).issue;
+
+  for (const record of [shared, linked]) {
+    assert.equal(api.execute('done', { id: record.id }).outcome, 'success');
+    assert.equal(api.execute(record.id === shared.id ? 'share' : 'link', { id: record.id, issue: issue.id }).outcome, 'success');
+    const restored = api.execute('restore', { id: record.id });
+    assert.equal(restored.outcome, 'success');
+    assert.equal(restored.record.done, false);
+    assert.equal(restored.record.issue, null);
+    assert.equal(inbox.get(record.id).record.doneAt, null);
+  }
+  assert.deepEqual(ids(api.execute('list', { tab: 'todo' })).sort(), ['来信 linked', '来信 shared']);
+  assert.deepEqual(ids(api.execute('list', { tab: 'done' })), []);
 });
 
 test('an unknown action and a body that is not an object are refused', async (t) => {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createAgentSessions, stateFrom } from '../host/assistant/home/agent-sessions.mjs';
-import { approvalText, createDshSessions, outcomeOf } from '../host/assistant/home/dsh-sessions.mjs';
+import { approvalText, createDshSessions, nativeSessionDefaults, outcomeOf } from '../host/assistant/home/dsh-sessions.mjs';
 import { handledAtOf } from '../host/assistant/sessions/deep-sleep.mjs';
 import { fakeDsh as baseDsh } from './fake-dsh.mjs';
 
@@ -45,6 +45,24 @@ test('start makes the session, picks the model, sets the access mode and only th
   assert.equal(sessions.stateOf('dsh:nobody'), null);
   assert.deepEqual([sessions.has('dsh:s1'), sessions.has('dsh:x'), sessions.keys()], [true, false, ['dsh:s1']]);
   sessions.dispose();
+});
+
+test('an explicit Claude model and effort start without probing defaults and preserve access rules', async (t) => {
+  const selection = { provider: 'claude', model: 'opus', reasoningEffort: 'xhigh' };
+  const world = fakeDsh({ catalog: { groups: [{ id: 'claude', models: [{ id: 'opus', reasoning: { efforts: [{ id: 'xhigh' }] } }] }] } });
+  const driver = { configuration: async () => { throw new Error('Claude could not report its startup configuration'); } };
+  const dsh = { ...world.dsh, defaults: (agent: string, options: any) => nativeSessionDefaults(driver, agent, options) };
+  const sessions = createAgentSessions({ dsh, log: quiet });
+  t.after(() => sessions.dispose());
+  const request = { agent: 'claude', firstMessage: 'Check', cwd: folder };
+  for (const access of [undefined, 'read-only']) {
+    const started = await sessions.start({ ...request, selection, access });
+    assert.equal(started.outcome, 'success');
+    assert.equal(world.ofKind('setAccess').at(-1)?.[2], access ?? 'workspace-write');
+    assert.deepEqual(world.ofKind('selectModel').at(-1)?.[2], selection);
+  }
+  assert.equal((await sessions.start(request)).outcome, 'error');
+  assert.equal(world.ofKind('prompt').length, 2);
 });
 
 test('a session that did not take its first message is put away, and is not followed', async () => {
@@ -383,4 +401,65 @@ test('changing a cold session access resolves that same DSH agent and refuses a 
   agent.status = 'running';
   await assert.rejects(adapter.setAccess('existing', 'danger-full-access'), /current turn stops/);
   assert.equal(calls.filter(([name]) => name === 'set').length, 1);
+});
+
+test('repairDefaults skips ineligible Claude sessions without opening logs, exits early, and does not rescan settled sessions', async () => {
+  const opens: string[] = [];
+  const reads: number[] = [];
+  const selected: any[] = [];
+  const eventsById: Record<string, any[]> = {
+    'already-sonnet': [
+      { seq: 0, type: 'permission/preset', data: { preset: 'workspace-write' } },
+      { seq: 1, type: 'model/selection', data: { provider: 'claude', model: 'sonnet' } },
+      { seq: 2, type: 'user/message', data: { message: { source: { kind: 'user' } } } },
+    ],
+    'later-changed': [
+      { seq: 0, type: 'model/selection', data: { provider: 'claude', model: 'default' } },
+      { seq: 1, type: 'user/message', data: { message: { source: { kind: 'user' } } } },
+      { seq: 2, type: 'model/selection', data: { provider: 'claude', model: 'opus' } },
+      ...Array.from({ length: 300 }, (_, i) => ({ seq: i + 3, type: 'assistant/message', data: {} })),
+    ],
+    'needs-repair': [
+      { seq: 0, type: 'model/selection', data: { provider: 'claude', model: 'default' } },
+      { seq: 1, type: 'user/message', data: { message: { source: { kind: 'user' } } } },
+    ],
+  };
+  const live = new Map<string, any>([
+    ['later-changed', {
+      id: 'later-changed', header: { id: 'later-changed', cwd: '/repo' }, seq: eventsById['later-changed'].length,
+      async readEvents(start: number, end: number) { reads.push(start); return eventsById['later-changed'].slice(start, end); },
+    }],
+  ]);
+  const dsh = createDshSessions({
+    sessions: { get: (id: string) => live.get(id) },
+    sessionPersistence: {
+      async stat(id: string) { return { revision: 'rev-1', eventCount: eventsById[id]?.length ?? 0, header: { id, cwd: '/repo' } }; },
+      async open(id: string) {
+        opens.push(id);
+        return { header: { id, cwd: '/repo' }, async read() { return { events: eventsById[id] }; }, async close() {} };
+      },
+    },
+    sessionController: {
+      async selectModel(arg: any) { selected.push(arg); },
+    },
+  }, { nativeDefaults: async () => ({ model: 'sonnet', effort: 'high' }) });
+
+  // Already workspace-write + sonnet: must never open persistence at all.
+  await dsh.repairDefaults('already-sonnet', { provider: 'claude', access: 'workspace-write', model: 'sonnet', cwd: '/repo' }, { access: true, model: true });
+  assert.deepEqual(opens, []);
+
+  // Live session where owner changed model right after firstInput: stops on first page and skips on second restore pass.
+  await dsh.repairDefaults('later-changed', { provider: 'claude', access: 'workspace-write', model: 'default', cwd: '/repo' }, { access: true, model: true });
+  assert.deepEqual(reads, [0], 'stopped after first page instead of reading remaining pages');
+  await dsh.repairDefaults('later-changed', { provider: 'claude', access: 'workspace-write', model: 'default', cwd: '/repo' }, { access: true, model: true });
+  assert.deepEqual(reads, [0], 'second restore pass skips already-settled session');
+
+  // Eligible legacy session: still repairs once, then skips on second restore pass.
+  await dsh.repairDefaults('needs-repair', { provider: 'claude', access: 'workspace-write', model: 'default', cwd: '/repo' }, { access: true, model: true });
+  assert.equal(selected.length, 1);
+  assert.equal(selected[0].model, 'sonnet');
+  const opensAfterFirst = opens.length;
+  await dsh.repairDefaults('needs-repair', { provider: 'claude', access: 'workspace-write', model: 'default', cwd: '/repo' }, { access: true, model: true });
+  assert.equal(opens.length, opensAfterFirst, 'second restore pass does not rescan a repaired session');
+  await dsh.close();
 });

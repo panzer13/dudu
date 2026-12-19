@@ -49,6 +49,32 @@ final class BoardWakeTests: XCTestCase {
         XCTAssertEqual(unchanged?.savedAt, Date(timeIntervalSince1970: 1_000), "a wake that could not read writes nothing")
     }
 
+    func testAnExtensionWakeStoresTheMergedBoardWithItsNewCursor() async throws {
+        let records = WakeRecords()
+        var base = try XCTUnwrap(Self.answer(["issue:1", "issue:2"]).objectValue)
+        base["syncCursor"] = .string("board:1")
+        try await BoardWakeRecord(computerID: "local-fixture", savedAt: .distantPast, answer: .object(base)).write(to: records)
+
+        let newRows = try XCTUnwrap(Self.answer(["issue:3"])["conversations"]?.arrayValue)
+        let reply: JSONValue = .object([
+            "outcome": .string("success"), "tab": .string("all"), "pins": .array([]),
+            "syncBase": .string("board:1"), "syncCursor": .string("board:3"),
+            "patches": .array([
+                .object(["upserts": .array([]), "removed": .array([.string("issue:2")]), "count": .number(1)]),
+                .object(["upserts": .array([.object(["after": .null, "row": newRows[0]])]), "removed": .array([]), "count": .number(2)]),
+            ]),
+        ])
+        let client = WakeTransport(reply: reply, boardSync: true)
+        let written = await BoardWakeFetch.write(computerID: "desktop-fixture", repository: WakeComputers(), client: client, store: records)
+        let asked = await client.askedCursor
+        let record = await BoardWakeRecord.read(computerID: "local-fixture", from: records)
+        XCTAssertTrue(written)
+        XCTAssertEqual(asked, .string("board:1"))
+        XCTAssertEqual(record?.answer["syncCursor"], .string("board:3"))
+        XCTAssertNil(record?.answer["patches"])
+        XCTAssertEqual(record?.answer["conversations"]?.arrayValue?.compactMap { $0["id"]?.stringValue }, ["issue:3", "issue:1"])
+    }
+
     @MainActor
     func testComingBackShowsABoardWrittenWhileAwayButNeverAnOlderOne() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -167,13 +193,18 @@ private actor WakeTransport: DuduTransport {
     private var connects = 0
     private var disconnects = 0
     private var requests: [String] = []
+    private let boardSync: Bool
+    private(set) var askedCursor: JSONValue?
 
-    init(reply: JSONValue, connectFailure: DuduFailure? = nil) {
+    init(reply: JSONValue, connectFailure: DuduFailure? = nil, boardSync: Bool = false) {
         self.reply = reply
         self.connectFailure = connectFailure
+        self.boardSync = boardSync
     }
 
     var counts: (connects: Int, disconnects: Int, requests: [String]) { (connects, disconnects, requests) }
+
+    func supportsBoardSync() async -> Bool { boardSync }
 
     func connect(
         endpoint: ConnectionEndpoint, expectedComputerId: String?, generation: Int,
@@ -186,6 +217,7 @@ private actor WakeTransport: DuduTransport {
 
     func request(_ method: String, params: [String: JSONValue], timeoutSeconds: UInt64) async throws -> JSONValue {
         requests.append(method)
+        askedCursor = params["syncCursor"]
         return reply
     }
 

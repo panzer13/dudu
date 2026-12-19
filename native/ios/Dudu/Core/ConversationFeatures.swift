@@ -13,9 +13,11 @@ struct AcceptedSubmission: Equatable, Sendable, Identifiable {
     let files: [UploadedFile]
 
     var id: String { "submission:\(requestId)" }
+    static func imageID(requestId: String, index: Int) -> String { "submission:\(requestId):\(index)" }
+
     var attachments: [TranscriptAttachment] {
         images.enumerated().map { index, image in
-            TranscriptAttachment(kind: "image", name: image.name, id: "\(id):\(index)")
+            TranscriptAttachment(kind: "image", name: image.name, id: Self.imageID(requestId: requestId, index: index))
         } + files.map {
             TranscriptAttachment(kind: VideoPreviewStorage.isVideo(name: $0.name) ? "video" : "file", name: $0.name, id: $0.receiptId)
         }
@@ -102,7 +104,7 @@ struct ConversationToolDetail: Codable, Sendable {
     var status: String
     var input: ConversationTextPage
     var output: ConversationTextPage
-    var metadata: ConversationTextPage
+    var metadata: ConversationTextPage?
     var images: [TranscriptAttachment]
 }
 
@@ -162,11 +164,24 @@ struct ConversationPage: Codable, Sendable {
 
 extension Transcript {
     func merging(_ newer: Transcript) -> Transcript {
+        if newer.synchronized == true, newer.incremental != true,
+           let held = throughSeq, let end = newer.throughSeq,
+           end < held || (newer.beforeSeq ?? 0) > held + 1 {
+            return newer
+        }
         var combined = self
         let currentBoundary = newer.beforeSeq ?? newer.entries.compactMap(\.seq).min() ?? 0
-        let prefix = entries.filter { ($0.seq ?? currentBoundary) < currentBoundary }
-        combined.entries = prefix + newer.entries
+        if newer.incremental == true {
+            let removed = Set(newer.removed ?? [])
+            combined.entries = Self.mergeItems(entries.filter { !removed.contains($0.id) }, newer.entries)
+                .sorted { ($0.seq ?? -1) < ($1.seq ?? -1) }
+        } else {
+            let prefix = entries.filter { ($0.seq ?? currentBoundary) < currentBoundary }
+            combined.entries = Self.mergeItems(prefix, newer.entries)
+            if newer.synchronized == true { combined.entries.sort { ($0.seq ?? -1) < ($1.seq ?? -1) } }
+        }
         combined.pendingInputs = newer.pendingInputs
+        combined.synchronized = newer.synchronized
         if hidden != nil || newer.hidden != nil { combined.hidden = Array(Set(hidden ?? []).union(newer.hidden ?? [])).sorted() }
         var references = tools ?? [:]
         for (id, next) in newer.tools ?? [:] {
@@ -217,8 +232,24 @@ extension Transcript {
         }
         combined.turns = turnMap.values.sorted { $0.turn < $1.turn }
         combined.live = newer.live
+        if let live, var next = combined.live, live.id == next.id {
+            if let suffix = next.textAppend { next.text = (live.text ?? "") + suffix }
+            if let suffix = next.reasoningAppend { next.reasoning = (live.reasoning ?? "") + suffix }
+            if let delta = next.callsDelta {
+                var calls = (live.calls ?? []).filter { !delta.removed.contains($0.id) }
+                for call in delta.upsert {
+                    if let index = calls.firstIndex(where: { $0.id == call.id }) { calls[index] = call }
+                    else { calls.append(call) }
+                }
+                next.calls = calls
+            }
+            next.textAppend = nil
+            next.reasoningAppend = nil
+            next.callsDelta = nil
+            combined.live = next
+        }
         combined.throughSeq = newer.throughSeq
-        if (beforeSeq ?? currentBoundary) >= currentBoundary {
+        if beforeSeq == nil || (newer.incremental != true && (beforeSeq ?? currentBoundary) >= currentBoundary) {
             combined.beforeSeq = newer.beforeSeq
             combined.hasMore = newer.hasMore
         }

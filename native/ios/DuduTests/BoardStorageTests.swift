@@ -2,6 +2,20 @@ import XCTest
 @testable import Dudu
 
 final class BoardStorageTests: XCTestCase {
+    func testDisplayChoicesDefaultToHiddenAndStayWithTheirComputer() throws {
+        let suite = "dudu-display-test-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = BoardDisplayStore(defaults: defaults)
+        XCTAssertEqual(store.load(for: "first"), BoardDisplayProperties())
+        let chosen = BoardDisplayProperties(project: true, priority: true)
+        store.save(chosen, for: "first")
+        XCTAssertEqual(BoardDisplayStore(defaults: defaults).load(for: "first"), chosen)
+        XCTAssertEqual(store.load(for: "other"), BoardDisplayProperties())
+        store.remove(for: "first")
+        XCTAssertEqual(store.load(for: "first"), BoardDisplayProperties())
+    }
+
     func testHomepageSurvivesRecreationAndRemovedComputersRejectLateWrites() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

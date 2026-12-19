@@ -19,7 +19,7 @@
 import { statSync, accessSync, constants } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute } from 'node:path';
-import { findSecret } from '../memory/secrets.mjs';
+import { redactUrl } from './redact.mjs';
 import { parseMcpImport, tokenize } from './paste.mjs';
 
 /** The transport word of a pasted entry as dudu names it. */
@@ -85,7 +85,12 @@ export async function recognize(text, { probe, exists } = {}) {
   const first = entries[0].spec;
   const kind = first.transport === 'stdio' ? 'local' : 'remote';
   const env = [...new Set(entries.flatMap(({ spec }) => Object.keys(spec.env ?? spec.headers ?? {})))];
-  const secretInUrl = entries.some(({ spec }) => spec.url && (Boolean(findSecret(spec.url)) || /[?&](?:key|token|api[_-]?key|access[_-]?token|secret|auth)=/i.test(spec.url)));
+  const secretInUrl = entries.some(({ spec }) => {
+    if (!spec.url) return false;
+    let sensitive = false;
+    redactUrl(spec.url, () => { sensitive = true; });
+    return sensitive;
+  });
   const out = { kind, name: entries[0].name, entries, count: entries.length, env, secretInUrl };
 
   // Only one address is asked about: the answer decides what the form still needs (nothing, a browser sign-in, or a token). Not being able to tell is not a refusal.

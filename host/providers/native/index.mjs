@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { getHeapStatistics } from 'node:v8';
 import { listClaudeSessions, readClaudeSummary } from './claude-store.mjs';
 import { readClaudeHistory } from './claude-history.mjs';
+import { findClaudeAnchor, TAIL_LIMIT } from './claude-anchor.mjs';
 import { listCodexThreads, readCodexThread, readCodexThreads, readCodexThreadTail } from './codex-store.mjs';
 import { codexHistory } from './codex-history.mjs';
 import { readCodexMetrics } from './codex-metrics.mjs';
@@ -16,10 +17,10 @@ import { createCachedContentIndex } from './cached-content-index.mjs';
 import { indexClaudeConversations } from './search-worker.mjs';
 import { keepImages } from './images.mjs';
 import { buildSessionEvents } from './session-events.mjs';
-import { busy, createNativeSync } from './sync.mjs';
+import { busy, createNativeSync, readIndexedSyncTail } from './sync.mjs';
 import { createImportRepair } from './repair.mjs';
-import { nativeIdentity } from './session-info.mjs';
-import { canReadSessionHistory, readSessionHistory } from '../../dsh-session-history.mjs';
+import { findNativeIdentity } from './session-info.mjs';
+import { canReadSessionHistory, readSessionHistory, scanSessionHistory } from '../../dsh-session-history.mjs';
 import { withAbort } from '../async.mjs';
 import { sessionStorageCheckpoint, sessionStorageWitness } from '../../session-storage-witness.mjs';
 
@@ -38,6 +39,8 @@ const HISTORY_KEPT_CHARS = 6 * 1024 * 1024;
 // (reading it, and the DSH session it was loaded into, takes seconds and hundreds of megabytes each time). A compressed rollout counts for what it holds.
 const HUGE_BYTES = 128 * 1024 * 1024;
 const HUGE_SYNC_EVERY = 10 * 60_000;
+// Allow a refused large transcript to settle before trying the same snapshot again.
+const HUGE_REFUSE_FOR = 60 * 60_000;
 const COMPRESSED_RATIO = 6;
 // A session that is not in the list is looked for in a fresh listing at most this often (a listing starts a Codex program and reads every transcript that changed).
 const LOOKUP_EVERY = 2 * 60_000;
@@ -155,7 +158,7 @@ export function metadataWeight(session, term) {
 export const termsOf = (query) => lower(query).split(/\s+/).filter(Boolean);
 
 // `attachments()` is DSH's attachment store (it may be absent): the pictures a person pasted into a session are kept there when it is loaded.
-export function createNativeSessions({ sources, persistence, workspaces, attachments = () => undefined, controller = () => undefined, query = () => undefined, agents = () => undefined, rebind, onHistoryAppended, links, claude = {}, cacheFile, diagnostics, now = Date.now }) {
+export function createNativeSessions({ sources, persistence, workspaces, attachments = () => undefined, controller = () => undefined, query = () => undefined, agents = () => undefined, sessions = () => undefined, rebind, onHistoryAppended, links, claude = {}, cacheFile, diagnostics, now = Date.now, hugeBytes = HUGE_BYTES }) {
   const claudeCache = new Map();
   const content = createCachedContentIndex({ file: cacheFile });
   let listed;                // { at, sessions, providers }
@@ -189,12 +192,22 @@ export function createNativeSessions({ sources, persistence, workspaces, attachm
   const previewPriorities = new Map();
   const previewWorkers = new Set();
   const checked = new Map();
+  // The log says a thing once per reason and key, at most every WARN_EVERY (the panel asks every few seconds).
+  const logged = new Map();
+  function sayOnce(key, message) {
+    if (now() - (logged.get(key) ?? -Infinity) < WARN_EVERY) return;
+    logged.set(key, now());
+    if (logged.size > MAX_LIMIT) logged.delete(logged.keys().next().value);
+    console.warn(message);
+  }
   const putOff = new Map(); // DSH session id -> { stamp, until }: the transcript as it was when its synchronization was put off, and when it may be tried again
   const unlinked = new Map();
   const lookedFor = new Map(); // key -> when it was last looked for in a fresh listing and was not there
   const warned = new Map(); // `${DSH session id}:${reason}` -> when the log last said that a synchronization could not be done
   const syncRead = new Map(); // DSH session id -> { at, wait }: when its transcript was last read for a synchronization, and how long to leave it after that
-  let codexListedAt = 0;
+  const providerListedAt = new Map(); // provider -> when that provider was last listed live
+  let scanningProvider;
+  let scanningRefresh = false;
   /** How many bytes of conversation a Codex thread's rollout holds (a compressed one counts for what it holds), or 0 when that cannot be told. */
   async function rolloutBytes(session) {
     if (session.provider !== 'codex' || !session.file) return 0;
@@ -206,8 +219,8 @@ export function createNativeSessions({ sources, persistence, workspaces, attachm
   }
   /** Whether a conversation is too long to be read whole in the background (see HUGE_BYTES). */
   async function isHuge(session) {
-    if (session.provider === 'codex') return (await rolloutBytes(session)) >= HUGE_BYTES;
-    return (session.size ?? 0) >= HUGE_BYTES;
+    if (session.provider === 'codex') return (await rolloutBytes(session)) >= hugeBytes;
+    return (session.size ?? 0) >= hugeBytes;
   }
   let heapSaidAt = -Infinity;
   const heapWatch = setInterval(() => {
@@ -222,7 +235,7 @@ export function createNativeSessions({ sources, persistence, workspaces, attachm
     persistence, controller, query, agents, onHistoryAppended,
     refresh: ({ history, route }) => load({ provider: history.provider ?? route, id: history.id, syncOnly: true, fresh: false }),
   });
-  const repair = createImportRepair({ persistence, controller, query, agents, workspaces, links, rebind });
+  const repair = createImportRepair({ persistence, controller, query, agents, sessions, workspaces, links, rebind });
 
   const sourceOf = (provider) => sources().find((source) => source.id === provider);
 
@@ -349,21 +362,29 @@ export function createNativeSessions({ sources, persistence, workspaces, attachm
   }
 
   // `refresh`: list again whatever the age of the last listing. `retry`: also read again what could not be read, and everything that changed (the person asked for it;
-  // finding a session that is not in the list is not a reason to).
-  async function rescan({ refresh, retry = refresh }) {
-    if (!refresh && listed && now() - listed.at < LIST_TTL) return listed;
+  // finding a session that is not in the list is not a reason to). `provider`: list only that harness and keep the other's cached rows intact.
+  async function rescan({ refresh, retry = refresh, provider } = {}) {
+    if (!refresh && !provider && listed && now() - listed.at < LIST_TTL) return listed;
     const providers = [];
     const sessions = [];
     // Only Claude and Codex keep sessions that the plugin reads itself (OAR cannot list a harness's sessions, so these two have readers here).
     for (const source of sources().filter((candidate) => ['claude', 'codex'].includes(candidate.id))) {
+      if (provider && source.id !== provider) {
+        sessions.push(...(listed?.sessions ?? []).filter((session) => session.provider === source.id));
+        const previous = listed?.providers.find((item) => item.id === source.id);
+        if (previous) providers.push(previous);
+        continue;
+      }
       try {
         let found;
-        if (source.id === 'claude') found = await listClaudeSessions({ cache: claudeCache, ...claude });
-        else if (!refresh && listed?.providers.some((provider) => provider.id === 'codex' && !provider.error) && now() - codexListedAt < CODEX_LIST_TTL) {
+        if (source.id === 'claude') {
+          found = await listClaudeSessions({ cache: claudeCache, ...claude });
+          providerListedAt.set('claude', now());
+        } else if (!refresh && listed?.providers.some((item) => item.id === 'codex' && !item.error) && now() - (providerListedAt.get('codex') ?? -Infinity) < CODEX_LIST_TTL) {
           found = listed.sessions.filter((session) => session.provider === 'codex');
         } else {
           found = await listCodexThreads({ command: source.command, env: source.environment?.(), spawnProcess: source.spawnProcess });
-          codexListedAt = now();
+          providerListedAt.set('codex', now());
         }
         sessions.push(...found);
         providers.push({ id: source.id, name: source.name, count: found.length });
@@ -372,21 +393,33 @@ export function createNativeSessions({ sources, persistence, workspaces, attachm
         providers.push({ id: source.id, name: source.name, count: 0, error: error instanceof Error ? error.message : String(error) });
       }
     }
-    listed = { at: now(), sessions, providers };
+    listed = { at: provider ? (listed?.at ?? 0) : now(), sessions, providers };
     await content.saveSnapshot(listed);
     startIndexing(listed, { retry });
     return listed;
   }
 
-  async function scan({ refresh, retry = refresh }) {
+  async function scan({ refresh, retry = refresh, provider } = {}) {
     await content.ready;
     if (!restored) {
       const cached = await content.snapshot();
       if (cached && Array.isArray(cached.sessions) && Array.isArray(cached.providers)) listed = { ...cached, at: 0 };
       restored = true;
     }
-    const run = () => (scanning ??= rescan({ refresh, retry }).finally(() => { scanning = undefined; }));
-    if (listed && !refresh) {
+    const run = async () => {
+      while (scanning) {
+        if ((!scanningProvider || scanningProvider === provider) && (!refresh || scanningRefresh)) return scanning;
+        await scanning.catch(() => {});
+      }
+      scanningProvider = provider;
+      scanningRefresh = Boolean(refresh);
+      const pending = rescan({ refresh, retry, provider }).finally(() => {
+        if (scanning === pending) { scanning = undefined; scanningProvider = undefined; scanningRefresh = false; }
+      });
+      scanning = pending;
+      return pending;
+    };
+    if (listed && !refresh && !provider) {
       if (now() - listed.at >= LIST_TTL) void run().catch(() => {});
       return listed;
     }
@@ -436,7 +469,7 @@ export function createNativeSessions({ sources, persistence, workspaces, attachm
     return { sessions, total: matches.length, providers: snapshot.providers, home: homedir(), indexing: { ...progress } };
   }
 
-  async function summaryOf(provider, id) {
+  async function summaryOf(provider, id, { background = false } = {}) {
     const key = `${provider}:${id}`;
     const store = STORES.get(provider);
     if (store) {
@@ -446,11 +479,21 @@ export function createNativeSessions({ sources, persistence, workspaces, attachm
     }
     const find = (snapshot) => snapshot.sessions.find((session) => session.provider === provider && session.id === id);
     let found = find(await scan({ refresh: false }));
-    // Not in the list (a session that was just made, or that is gone): look in a fresh listing, but only now and then, and without reading everything again (this ran
-    // for every linked session that had vanished, every five seconds, and each run started Codex and re-read the transcripts that had changed).
+    // Not in the list (a session that was just made, or that is gone): look in a fresh listing for this provider only,
+    // and only now and then. During background sync, multiple missing sessions in one pass share one provider refresh
+    // instead of rescanning the same harness (or starting Codex for a vanished Claude file) back-to-back.
     if (!found && now() - (lookedFor.get(key) ?? -Infinity) >= LOOKUP_EVERY) {
       lookedFor.set(key, now());
-      found = find(await scan({ refresh: true, retry: false }));
+      const freshWindow = provider === 'codex' ? CODEX_LIST_TTL : LIST_TTL;
+      const isFresh = () => now() - (providerListedAt.get(provider) ?? -Infinity) < freshWindow;
+      if (!background || !isFresh()) {
+        if (scanning && (!scanningProvider || scanningProvider === provider)) {
+          try { found = find(await scanning); } catch { /* fall through to explicit refresh */ }
+        }
+        if (!found && (!background || !isFresh())) {
+          found = find(await scan({ refresh: true, retry: false, provider }));
+        }
+      }
     }
     if (found) lookedFor.delete(key);
     if (!found) throw new Error('That session is no longer on this computer.');
@@ -571,12 +614,70 @@ export function createNativeSessions({ sources, persistence, workspaces, attachm
       if ((source.id === 'claude' || STORES.has(source.id)) && history.turns.some((turn) => turn.pictures)) {
         try {
           read = source.id === 'claude'
-            ? await readClaudeHistory({ file: summary.file, id: summary.id, images: true })
+            ? await readClaudeHistory({ file: summary.file, id: summary.id, images: true, ...(history.partial ? { from: history.from } : {}) })
             : await STORES.get(source.id).history(summary, { images: true });
         } catch { /* the words load without them */ }
       }
       return await keepImages(read, { attachments: attachments() });
     } catch { return history; }
+  }
+
+  // The end of a large linked Claude transcript (2026-12-11): DSH's own log names the last message it imported (its id is the native uuid), that message is searched for
+  // from the end of the transcript, with a limit (claude-anchor.mjs), and only what follows it is read. A refusal says why and is returned as `message`.
+  async function readClaudeSince({ existing, source, summary }) {
+    const services = { controller: controller(), query: query() };
+    const megabytes = (bytes) => Math.round(bytes / 1048576);
+    const label = `session ${existing}, transcript ${megabytes(summary.size ?? 0)} MB`;
+    const prefix = `dudu-native:${source.route}:${summary.id}:`;
+    const window = agents()?.get(existing) ? undefined : await readIndexedSyncTail(persistence(), existing, prefix);
+    if (window?.reason) {
+      return { reason: window.reason, message: `Claude sync deferred (${label}): ${window.reason}.` };
+    }
+    let uuid = window?.anchor.uuid;
+    if (!window) {
+      const scanned = await scanSessionHistory({
+        id: existing,
+        persistence: persistence(),
+        live: (id) => sessions()?.get(id),
+        direction: 'backward',
+        visit(page) {
+          for (let i = page.length - 1; i >= 0; i--) {
+            const event = page[i];
+            if (event.type === 'user/message' && typeof event.data?.id === 'string' && event.data.id.startsWith(prefix)) {
+              uuid = event.data.id.slice(prefix.length);
+              return true;
+            }
+          }
+          return false;
+        },
+      });
+      if (!scanned) {
+        if (!canReadSessionHistory(services)) return { reason: 'unsupported', message: `Claude sync skipped (${label}): DSH cannot read the session's history here. The transcript is not read whole.` };
+        const dsh = await readSessionHistory(services, existing);
+        const last = dsh.events.findLast((event) => event.type === 'user/message' && typeof event.data?.id === 'string' && event.data.id.startsWith(prefix));
+        uuid = last?.data.id.slice(prefix.length);
+      }
+    }
+    if (!uuid) return { reason: 'no-imported-message', message: `Claude sync skipped (${label}): no message of this conversation is recorded in the DSH session. The transcript is not read whole.` };
+    const began = now();
+    const anchor = await findClaudeAnchor({ file: summary.file, uuid });
+    if (!anchor.found) {
+      return { reason: anchor.reason, message: `Claude sync skipped (${label}): the last imported message (${uuid}) is not in the last ${megabytes(TAIL_LIMIT)} MB of the transcript (${anchor.reason}, searched ${megabytes(anchor.scanned)} MB). The transcript is not read whole.` };
+    }
+    const length = (await stat(summary.file)).size;
+    if (length - anchor.offset > TAIL_LIMIT) {
+      return { reason: 'too-far-behind', message: `Claude sync skipped (${label}): ${megabytes(length - anchor.offset)} MB of conversation came after the last imported message, more than ${megabytes(TAIL_LIMIT)} MB is not read at once.` };
+    }
+    try {
+      const history = await readClaudeHistory({ file: summary.file, id: summary.id, from: anchor.offset });
+      if (window && !history.turns.some((turn) => turn.id === uuid || turn.steps.some((step) => step.input?.id === uuid))) {
+        return { reason: 'rewind-outside', message: `Claude sync skipped (${label}): the source branch no longer contains the last imported message.` };
+      }
+      return { history, window, found: anchor, length, searched: megabytes(anchor.scanned), elapsed: now() - began };
+    } catch (error) {
+      if (error?.code !== 'CLAUDE_REWIND_OUTSIDE') throw error;
+      return { reason: 'rewind-outside', message: `Claude sync skipped (${label}): the conversation rewinds to a message before the part that was read. Not synchronized, the transcript is not read whole.` };
+    }
   }
 
   async function loadOnce({ provider, id, syncOnly = false, fresh = true, foreground = false }) {
@@ -585,7 +686,7 @@ export function createNativeSessions({ sources, persistence, workspaces, attachm
     const store = persistence();
     const registry = workspaces();
     if (!store || !registry) throw new Error('This DSH cannot store a loaded session.');
-    const summary = await summaryOf(provider, id);
+    const summary = await summaryOf(provider, id, { background: syncOnly && !fresh && !foreground });
     const existing = await linkedSession(summary);
     if (syncOnly && !existing) return { updated: false };
     const stamp = stampOf(summary);
@@ -626,22 +727,35 @@ export function createNativeSessions({ sources, persistence, workspaces, attachm
     if (syncOnly && existing) {
       if (busy(agents()?.get(existing))) return { sessionId: existing, reused: true, updated: false, deferred: true, title: summary.title };
       const wait = putOff.get(existing);
-      if (!fresh && wait && wait.stamp === stamp && now() < wait.until) return { sessionId: existing, reused: true, updated: false, deferred: true, title: summary.title };
+      if (!fresh && wait && (wait.sticky || wait.stamp === stamp) && now() < wait.until) return { sessionId: existing, reused: true, updated: false, deferred: true, title: summary.title };
       // Reading costs as much as it costs: a transcript that took long to read is left alone for a multiple of that (thirty times in the background, six for the session
       // the person has open), so that one that is written to all the time cannot keep the host busy; a long one is read in the background once in ten minutes.
       const last = syncRead.get(existing);
       if (!fresh && last && now() - last.at < last.wait) return { sessionId: existing, reused: true, updated: false, deferred: true, title: summary.title };
     }
     const began = now();
-    const history = await readHistory(source, summary, fresh, syncOnly);
+    if (!existing && source.id === 'claude' && (summary.size ?? 0) >= hugeBytes) {
+      sayOnce(`cold:${summary.id}`, `[dudu] Importing a large Claude transcript (${Math.round((summary.size ?? 0) / 1048576)} MB) reads all of it: ${summary.id}`);
+    }
+    // A linked large Claude transcript is synchronized from its end (see readClaudeSince): nothing before the last message DSH has is read.
+    const since = existing && source.id === 'claude' && (summary.size ?? 0) >= hugeBytes ? await readClaudeSince({ existing, source, summary }) : undefined;
+    if (since && !since.history) {
+      sayOnce(`refused:${existing}:${since.reason}`, `[dudu] ${since.message}`);
+      if (since.reason !== 'busy') {
+        const sticky = ['no-imported-message', 'anchor-not-found', 'too-far-behind'].includes(since.reason);
+        putOff.set(existing, { stamp, until: now() + HUGE_REFUSE_FOR, sticky });
+      }
+      return { sessionId: existing, reused: true, updated: false, deferred: true, reason: since.reason };
+    }
+    const history = since ? since.history : await readHistory(source, summary, fresh, syncOnly);
     if (syncOnly && existing) {
       const wait = Math.min(5 * 60_000, (now() - began) * (foreground ? 6 : 30));
-      syncRead.set(existing, { at: now(), wait: !foreground && await isHuge(summary) ? Math.max(wait, HUGE_SYNC_EVERY) : wait });
+      syncRead.set(existing, { at: now(), wait: !foreground && !since?.window && await isHuge(summary) ? Math.max(wait, HUGE_SYNC_EVERY) : wait });
     }
     if (existing) {
       const withImages = await picturedHistory(source, summary, history, fresh);
       // Only the end of the conversation was read: it can append what is new, but it is not what a copy is rebuilt from.
-      const repaired = history.partial ? null : await repair({ sessionId: existing, history: withImages, route: source.route });
+      const repaired = since || history.partial ? null : await repair({ sessionId: existing, history: withImages, route: source.route });
       if (repaired) {
         await synchronize({ sessionId: repaired.sessionId, history: withImages, route: source.route,
           checkpoint: async () => remember(repaired.sessionId, withImages, await capture(repaired.sessionId, withImages)) });
@@ -649,8 +763,13 @@ export function createNativeSessions({ sources, persistence, workspaces, attachm
         checked.set(repaired.sessionId, stamp);
         return { ...repaired, reused: false };
       }
-      const result = await synchronize({ sessionId: existing, history: withImages, route: source.route,
+      const result = await synchronize({ sessionId: existing, history: withImages, route: source.route, window: since?.window,
         checkpoint: async () => remember(existing, withImages, await capture(existing, withImages)) });
+      if (since) {
+        sayOnce(`read:${existing}:${stamp}`, `[dudu] Claude sync of a large transcript (${Math.round((summary.size ?? 0) / 1048576)} MB, session ${existing}): ` +
+          `searched ${since.searched} MB from the end for the last imported message, read ${Math.round((since.length - since.found.offset) / 1048576)} MB after it ` +
+          `(${history.turns.length} turns), ${result.deferred ? `put off (${result.reason})` : result.updated ? 'wrote new messages' : 'nothing new to write'}, ${since.elapsed} ms.`);
+      }
       if (!result.deferred) { checked.set(existing, stamp); putOff.delete(existing); } else putOff.set(existing, { stamp, until: now() + (PUT_OFF_FOR[result.reason] ?? PUT_OFF_FOR.busy) });
       return { sessionId: existing, reused: true, title: summary.title, ...result };
     }
@@ -695,11 +814,16 @@ export function createNativeSessions({ sources, persistence, workspaces, attachm
     if (known || !recover || links.removed(sessionId)) return known;
     if (now() - (unlinked.get(sessionId) ?? -Infinity) < HISTORY_TTL) return null;
     const services = { controller: controller(), query: query() };
-    if (!canReadSessionHistory(services)) return null;
-    const inspected = await readSessionHistory(services, sessionId);
+    const liveOf = (id) => sessions()?.get(id);
+    let identity = null;
+    try {
+      identity = await findNativeIdentity({ id: sessionId, persistence: persistence(), live: liveOf, ...services });
+    } catch (error) {
+      if (error?.code === 'UNSUPPORTED') return null;
+      throw error;
+    }
     const current = links.nativeKey(sessionId);
     if (current) return current;
-    const identity = nativeIdentity(inspected?.events);
     if (!identity) {
       unlinked.delete(sessionId);
       unlinked.set(sessionId, now());
@@ -719,7 +843,7 @@ export function createNativeSessions({ sources, persistence, workspaces, attachm
     close: async () => {
       closed = true;
       clearInterval(heapWatch);
-      await scanning;
+      while (scanning) await scanning.catch(() => {});
       await Promise.allSettled([...previewWorkers].map((worker) => worker.stop()));
       await indexing;
       await Promise.allSettled([...readingMessages.values()]);
@@ -779,7 +903,7 @@ export function createNativeSessions({ sources, persistence, workspaces, attachm
     /** The title of a session as the list knows it, or undefined. */
     titleOf: (provider, id) => listed?.sessions.find((session) => session.provider === provider && session.id === id)?.title,
     /** Resolves once the pass that is reading conversations has finished (for tests and for callers that must search at once). */
-    settled: async () => { await scanning; while (indexing) await indexing; await content.flush(); },
+    settled: async () => { while (scanning) await scanning; while (indexing) await indexing; await content.flush(); },
     async handle(action, request) {
       try {
         const body = request.method === 'POST' ? await request.json().catch(() => ({})) : {};

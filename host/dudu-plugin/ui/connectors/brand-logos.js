@@ -2,10 +2,12 @@
 import alipay from './icons/alipay.svg';
 import asana from './icons/asana.svg';
 import confluence from './icons/confluence.svg';
+import cua from './icons/cua.png';
 import datadog from './icons/datadog.svg';
 import dingtalk from './icons/dingtalk.svg';
 import discord from './icons/discord.svg';
 import dropbox from './icons/dropbox.svg';
+import ego from './icons/ego.png';
 import figma from './icons/figma.svg';
 import googlemeet from './icons/googlemeet.svg';
 import hubspot from './icons/hubspot.svg';
@@ -37,10 +39,12 @@ export const BRAND_LOGOS = {
   alipay: { src: alipay },
   asana: { src: asana },
   confluence: { src: confluence },
+  cua: { src: cua },
   datadog: { src: datadog },
   dingtalk: { src: dingtalk },
   discord: { src: discord },
   dropbox: { src: dropbox },
+  ego: { src: ego },
   figma: { src: figma },
   googlemeet: { src: googlemeet },
   hubspot: { src: hubspot },

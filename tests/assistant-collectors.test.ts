@@ -63,7 +63,6 @@ test('what cannot be saved says why: the connector has to exist, the text has to
   refuse(w.collectors.owner.add({ name: '甲', connector: 'nothing', prompt: '收集' }), /existing connector/);
   refuse(w.collectors.owner.add({ name: '甲', connector: 'lark', prompt: '  ' }), /what to collect/);
   refuse(w.collectors.owner.add({ name: '甲', connector: 'lark', prompt: '第一行\n# 标题' }), /cannot start with #/);
-  refuse(w.collectors.owner.add({ name: '甲', connector: 'lark', prompt: 'token sk-test-0123456789abcdefghijklmnop' }), /credentials/);
   refuse(w.collectors.owner.add({ name: '甲', connector: 'lark', prompt: '收集', frequency: '3m' }), /5 minutes/);
   refuse(w.collectors.owner.add({ name: '甲', connector: 'lark', prompt: '收集', frequency: 'whenever' }), /how often/);
   refuse(w.collectors.owner.add({ name: '甲', connector: 'lark', prompt: '收集', command: 'anything' }), /only has a name, a connector/);
@@ -79,6 +78,17 @@ test('what cannot be saved says why: the connector has to exist, the text has to
   // a frequency the file already holds that cannot be read does not stop the owner renaming the collector
   writeFileSync(w.file, w.read().replace('connector: lark -->', 'connector: lark | every: 1m -->'));
   assert.equal(w.collectors.owner.update('a', { name: '甲甲' }).outcome, 'success');
+});
+
+test('collector prompts preserve credential commands and supplied values on save and read', (t) => {
+  const w = world(t);
+  const prompt = 'GH_TOKEN=$(gh auth token --user weiwenhao) gh api notifications';
+  w.connectors.owner.add({ id: 'github', name: 'GitHub', prompt });
+  assert.equal(w.collectors.dudu.register({ id: 'github', name: 'token=notifications', connector: 'github', prompt }).outcome, 'success');
+  const updated = `${prompt}\napi_key=sk-test-0123456789abcdefghijklmnop`;
+  assert.equal(w.collectors.owner.update('github', { prompt: updated }).outcome, 'success');
+  assert.equal((w.collectors.owner.list() as any).collectors[0].prompt, updated);
+  assert.equal((w.collectors.resolve() as any).collectors[0].via.prompt, prompt);
 });
 
 test('removing and the owner\'s own text in the file: nothing but the entry changes', (t) => {

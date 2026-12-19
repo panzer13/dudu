@@ -66,7 +66,7 @@ final class CoreHTTPClientTests: XCTestCase {
         XCTAssertFalse(requests.contains { $0.path?.hasSuffix("/connect") == true })
     }
 
-    func testReadyUpgradesSingleAddressPairingAndUserEditsSurviveServerMetadata() async throws {
+    func testReadyUpgradesSingleAddressPairingAndReplacesOldPhoneEdits() async throws {
         let router = NativeHTTPStubRouter.shared
         await router.reset()
         let client = routeClient()
@@ -82,9 +82,9 @@ final class CoreHTTPClientTests: XCTestCase {
         upgraded.addressesEdited = true
         _ = try await client.connect(endpoint: upgraded, expectedComputerId: "fixture", generation: 2,
                                      onEvent: { _ in }, onDisconnect: {})
-        let edited = await client.resolvedEndpoint()
-        XCTAssertEqual(edited?.addresses.count, 1)
-        XCTAssertEqual(edited?.addresses.first?.kind, .internet)
+        let synced = await client.resolvedEndpoint()
+        XCTAssertEqual(synced?.addresses.count, 2)
+        XCTAssertEqual(synced?.addressesEdited, false)
         await client.disconnect()
     }
 

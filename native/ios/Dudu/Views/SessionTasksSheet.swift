@@ -245,9 +245,12 @@ struct SessionTasksSheet: View {
 
     /// The conversation a delivery went to is this one in nearly every case; another one is opened in its place.
     private func openSession(_ id: String) {
-        dismiss()
-        guard id != sessionID, let session = store.sessions.first(where: { $0.id == id }) else { return }
-        Task { await store.selectSession(session) }
+        if id == sessionID { dismiss(); return }
+        Task {
+            guard let session = await store.findSession(id), !Task.isCancelled else { return }
+            dismiss()
+            await store.selectSession(session)
+        }
     }
 
     /// What a swipe to the left offers, as on the tasks page: pause and run now and delete for a task that is on; resume and delete for one that is paused; delete for one that is over.

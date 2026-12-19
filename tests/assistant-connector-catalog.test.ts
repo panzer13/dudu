@@ -6,15 +6,16 @@ import { loadCatalog } from '../host/assistant/connectors/catalog.mjs';
 test('the shipped catalog loads: hosted items have an https address, command-line items a command and the sentence that says how to read them', () => {
   const catalog = loadCatalog();
   assert.deepEqual(catalog.items.map((item: any) => item.id), [
-    'lark', 'google-calendar', 'google-drive', 'notion', 'airtable', 'canva', 'linear', 'atlassian', 'gitlab', 'sentry', 'supabase', 'vercel', 'ego',
-  ], 'the owner\'s fifteen less Gmail (taken out 2026-11-08) and less GitHub, which is offered once its OAuth App is registered (no client id yet), in the order of their groups');
-  assert.deepEqual(catalog.groups, ['work', 'projects', 'dev', 'web']);
+    'ego', 'cua', 'lark', 'google-calendar', 'google-drive', 'notion', 'airtable', 'canva', 'linear', 'atlassian', 'gitlab', 'sentry', 'supabase', 'vercel',
+  ], 'ai-native (ego lite, Cua Driver) first (owner, 2026-12-02: "放在最前面"), then the owner\'s fifteen less Gmail (taken out 2026-11-08) and less GitHub, which is offered once its OAuth App is registered (no client id yet), in the order of their groups');
+  assert.deepEqual(catalog.groups, ['ai-native', 'work', 'projects', 'dev', 'web']);
   assert.deepEqual(catalog.here, []);
   for (const id of ['google-calendar', 'google-drive']) assert.equal(catalog.byId(id)?.command, 'gws', 'the two Google ones are one command line');
   assert.ok(!catalog.byId('gmail'), 'Gmail is not offered: it needs a Google Cloud client of the owner\'s own');
   for (const item of [...catalog.items, ...catalog.here]) {
     assert.ok(item.name && item.line && item.icon, item.id);
     if (item.how === 'oauth' || item.how === 'open') assert.equal(new URL(item.url).protocol, 'https:', item.id);
+    else if (item.how === 'local') assert.ok(item.command, item.id);
     else assert.ok(item.command && item.prompt, item.id);
   }
   assert.deepEqual(catalog.byId('notion'), catalog.items.find((item: any) => item.id === 'notion'));
@@ -22,6 +23,12 @@ test('the shipped catalog loads: hosted items have an https address, command-lin
   assert.ok(!catalog.byId('browser'), 'there is no connector that is just "a browser": another browser tool is a custom connector');
   assert.deepEqual([catalog.byId('ego')?.name, catalog.byId('ego')?.how, catalog.byId('ego')?.command, catalog.byId('ego')?.status], ['ego lite', 'cli', 'ego-browser', ['--version']]);
   assert.equal(new URL(catalog.byId('ego')?.install ?? '').protocol, 'https:');
+  assert.equal(catalog.byId('ego')?.group, 'ai-native', 'moved out of dev with Cua Driver (owner, 2026-12-02)');
+  // Cua Driver drives a real app for an agent (GUI automation), the way ego lite drives a browser for one: registered as MCP (how: 'local'), not a prompt, so its
+  // own tools reach sessions directly (owner, 2026-12-02, "那就注册成 mcp"); desktop-only, same as ego lite (native-settings.mjs keeps both off the phone).
+  assert.deepEqual([catalog.byId('cua')?.name, catalog.byId('cua')?.how, catalog.byId('cua')?.group, catalog.byId('cua')?.command, catalog.byId('cua')?.args, catalog.byId('cua')?.status],
+    ['Cua Driver', 'local', 'ai-native', 'cua-driver', ['mcp'], ['--version']]);
+  assert.equal(new URL(catalog.byId('cua')?.install ?? '').protocol, 'https:');
   // The two Google ones are signed in when `gws auth status` says its credentials are stored.
   for (const id of ['google-calendar', 'google-drive']) assert.deepEqual([catalog.byId(id)?.status, catalog.byId(id)?.ready], [['auth', 'status'], { path: 'auth_method', equals: 'oauth2' }], id);
   assert.equal(catalog.byId('nothing'), null);
@@ -48,4 +55,8 @@ test('an item that cannot work is refused with the reason, not shown half made',
   assert.throws(load([{ ...good, group: 'other' }]), /group must be/);
   assert.throws(load([{ ...good, how: 'cli', url: undefined, command: 'a b', prompt: 'x' }]), /name of a command/);
   assert.throws(load([{ ...good, how: 'cli', url: undefined, command: 'a', prompt: 'x', ready: { path: 'p', equals: 1 } }]), /ready needs/);
+  // 'local' (a program dudu starts itself, e.g. Cua Driver) needs no prompt, unlike 'cli': its own MCP tools reach sessions, not a sentence handed to a model.
+  assert.doesNotThrow(load([{ ...good, how: 'local', url: undefined, command: 'a' }]));
+  assert.throws(load([{ ...good, how: 'local', url: undefined, command: 'a b' }]), /name of a command/);
+  assert.throws(load([{ ...good, how: 'local', url: undefined, command: 'a', args: ['x', 2] }]), /args is the words/);
 });

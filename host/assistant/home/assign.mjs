@@ -143,6 +143,7 @@ export function createAssignment({ issues, agentSessions, snapshotOf = () => nul
     const initial = issues.initialAttachments(id);
     if (initial.outcome !== 'success' || initial.items.length && !attachmentsOf) return refuse(issue, 'Issue attachment is unavailable.');
     const started = await agentSessions.start({ issue, agent, firstMessage: text, cwd, access, model: said.model,
+      selection: said.selection ?? issues.initialSelection?.(id),
       ...(initial.items.length ? { attachments: (sessionId) => attachmentsOf(issue, { data: { attachments: initial.items } }, sessionId) } : {}) });
     if (started.outcome !== 'success') return refuse(issue, started.message, started);
 
@@ -184,13 +185,25 @@ export function createAssignment({ issues, agentSessions, snapshotOf = () => nul
     return agentSessions.setAccess(current.session, access);
   });
 
-  async function onAssign(issue) {
+  async function onAssign(issue, options) {
     if (!issue) return;
     if (!AGENTS[issue.agent]) { closeOthers(issue.id, null); return; } // the agent was taken away: its session goes with it
-    const work = guard('A session could not be started', () => start(issue));
+    const work = guard('A session could not be started', () => start(issue, options));
     // The page waits for this answer; a DSH that is slow to start a session does not hold it for long, the start goes on.
     await Promise.race([work, sleep(waitMs, undefined, { ref: false })]);
   }
+
+  // The issue's conversation goes on with another agent or model, in the session it has (T3 Code's provider switch): nothing is
+  // sent now; the next message the conversation gets carries what the new agent has not seen (host/providers/handoff/).
+  const onSwitch = (issue, agent, selection, meta = {}) => serialized(issue.id, async () => {
+    const current = issues.get(issue.id, { logLimit: 1 }).issue;
+    if (!current?.session || !current.agent || finished(current)) return { outcome: 'needs_clarification', message: 'Choose an open issue with its agent and session.' };
+    await adopt(current);
+    const selected = await agentSessions.selectModel(current.session, agent, selection);
+    if (selected.outcome !== 'success') return selected;
+    if (agent === current.agent) return { outcome: 'success', issue: current };
+    return issues.switchAgent(current.id, { ...meta, agent, selection: selected.selection });
+  });
 
   async function onReply(issue, text) {
     const key = issue?.session;
@@ -266,7 +279,7 @@ export function createAssignment({ issues, agentSessions, snapshotOf = () => nul
 
   return {
     sessionState, sessionHandledAt, sessionTurnActive, snapshotOf: sessionSnapshot,
-    onAssign, onReply, onResume, start, setAccess, closeFor, restore, adopt,
+    onAssign, onSwitch, onReply, onResume, start, setAccess, closeFor, restore, adopt,
     forward: (issue, text, attachments = []) => agentSessions.send(issue.session, text, { direct: true, attachments }),
     suspend(issue) {
       suspended.add(issue.id);

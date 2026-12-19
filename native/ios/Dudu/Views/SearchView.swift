@@ -20,6 +20,7 @@ struct SearchView: View {
     var isActive = true
     let onClose: () -> Void
     let onOpenConversation: (BoardConversation) -> Void
+    let onDetailIssue: (BoardIssue) -> Void
     /// A record that went to an issue, or a task, opens a conversation: the page is left first.
     let onOpenIssue: (Int) -> Void
     let onOpenSession: (String) -> Void
@@ -29,6 +30,7 @@ struct SearchView: View {
     @State private var openedTask: ScheduledTask?
     @State private var filtering: SearchFilterField?
     @State private var opened: [String: Double] = [:]
+    @State private var actions = BoardConversationActions()
     @Environment(\.scenePhase) private var scenePhase
 
     private struct Reading: Equatable {
@@ -59,6 +61,7 @@ struct SearchView: View {
         .sheet(item: $openedTask, onDismiss: refreshAfterSheet) { task in
             TaskSheet(initial: task, model: tasks, store: store, onOpenSession: onOpenSession)
         }
+        .boardConversationActions($actions, board: board, store: store, isActive: isActive, onChanged: refreshAfterSheet)
         .task {
             model.reloadHistory()
             opened = SearchMemory.shared.opened(for: store.activeComputer?.id)
@@ -315,6 +318,10 @@ struct SearchView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .disabled(busy(entry))
+                    .contextMenu { conversationMenu(entry) } preview: {
+                        SidebarSessionCard(title: entry.isAssistant ? L10n.text("嘟嘟") : entry.title)
+                    }
                     .accessibilityIdentifier("search.frequent.\(entry.id)")
                 }
             }
@@ -459,7 +466,22 @@ struct SearchView: View {
             isFocused = false
             onOpenConversation(hit.conversation)
         }
+        .disabled(busy(hit.conversation))
+        .contextMenu { conversationMenu(hit.conversation) } preview: {
+            SidebarSessionCard(title: hit.conversation.isAssistant ? L10n.text("嘟嘟") : hit.conversation.title)
+        }
         .accessibilityIdentifier("search.result.\(hit.id)")
+    }
+
+    private func busy(_ entry: BoardConversation) -> Bool {
+        board.changing.contains(entry.id) || entry.issue.map { board.deleting.contains($0.id) } == true
+    }
+
+    private func conversationMenu(_ entry: BoardConversation) -> some View {
+        BoardConversationMenu(
+            entry: entry, board: board, store: store, actions: $actions, onDetail: onDetailIssue,
+            onAction: { isFocused = false }, onChanged: refreshAfterSheet
+        )
     }
 
     private func recordRow(_ hit: SearchRecordHit) -> some View {

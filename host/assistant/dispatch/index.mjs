@@ -47,7 +47,6 @@
 //   dispose()           async. Stops what is running (the model call, the collection) and waits for it; later calls are no_ops.
 //
 // Nothing here logs, and nothing that holds a secret is stored in an issue, in intake.json or in a result.
-import { redact } from '../memory/secrets.mjs';
 import { normalizeRecords } from '../inbox/records.mjs';
 import { checkCollectorResult } from '../inbox/submission.mjs';
 import { parseAssign } from './answer.mjs';
@@ -63,7 +62,7 @@ export const LIMITS = Object.freeze({ collectionsPerRun: 5, modelMs: 60_000, col
 const clip = (text, max) => [...String(text ?? '')].slice(0, max).join('');
 const oneLine = (text) => String(text ?? '').replace(/\s+/g, ' ').trim();
 /** One line without a secret, at most `max` characters. */
-const safe = (text, max = 300) => clip(redact(oneLine(clip(text, 4000))), max);
+const safe = (text, max = 300) => clip(oneLine(clip(text, 4000)), max);
 const success = (extra) => ({ outcome: 'success', ...extra });
 const noOp = (message, extra) => ({ outcome: 'no_op', message, ...extra });
 const isFinished = (status) => status === 'done' || status === 'canceled';

@@ -37,6 +37,18 @@ test('the activity reader takes what DSH 0.2.2 and DSH 0.2.1 give back from regi
   assert.equal(activityReaderOf(unregister, undefined), undefined);
 });
 
+test('board preview positions refer to messages even when a later question is the unread boundary', () => {
+  const answer = complete(projection.init(), message(4, 'Previous answer'));
+  const prompt = projection.apply(answer, {
+    type: 'user/message', surfaceOp: 'append', seq: 6, time: 1006,
+    data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Follow up' }] },
+  });
+  const waiting = projection.apply(prompt, { type: 'approval/asked', seq: 7, time: 1007, data: {} });
+  assert.equal(waiting.messageSeq, 4);
+  assert.deepEqual(waiting.ownMessage, { seq: 6, at: 1006, text: 'Follow up' });
+  assert.equal(waiting.seq, 7);
+});
+
 test('only completed visible answers, questions and errors advance unread; reading never answers a question', () => {
   let state = projection.init();
   for (const event of [
@@ -167,6 +179,19 @@ test('shared session activity distinguishes background work, native continuation
     assert.equal(activity.statusOf('claude:a').sessionState, 'idle', 'the imported native identity shares the journal receipt even when completion was later than the message');
     live = { status: 'running' };
     assert.equal(activity.statusOf('dsh:a').sessionState, 'processing');
+    const reply = message(6, 'Foreground reply');
+    const data = { ...reply.data, message: { ...reply.data.message, source: { replayState: { harness: 'codex', foregroundComplete: true } } } };
+    const interrupted = projection.apply(attention, { ...reply, data: { ...data, interrupted: true } });
+    assert.equal(interrupted.messageSeq, 4);
+    attention = projection.apply(attention, { ...reply, data });
+    const waiting = activity.statusOf('dsh:a', true);
+    assert.equal(waiting.attention.messageSeq, 6);
+    assert.equal(waiting.attention.preview, 'Foreground reply');
+    assert.equal(waiting.unread, true);
+    assert.equal(waiting.sessionState, 'processing', 'an open turn with background work stays processing in the list');
+    assert.equal(waiting.messageRead.through, 4);
+    assert.deepEqual(await activity.acknowledge('a', { seq: 6 }), { sessionState: 'processing' });
+    assert.equal(activity.statusOf('dsh:a').unread, false);
     live = { status: 'waiting' };
     assert.equal(activity.statusOf('dsh:a').sessionState, 'idle', 'reading neither answers nor dismisses a live question');
     live = { status: 'idle' };

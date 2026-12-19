@@ -57,6 +57,63 @@ struct IssueCreationOptions: Decodable, Sendable {
     var labels: [IssueLabel]
     /// The computer can keep pictures for a new issue. An older plugin says nothing, and the app then does not offer them.
     var attachments: Bool?
+    var modelSelection: Bool?
+
+    var initialStatus: IssueWorkflowStatus? {
+        statuses.first { $0.type == "in_progress" } ?? statuses.first(where: \.isDefault) ?? statuses.first
+    }
+}
+
+struct IssueCreationDraftKey: Hashable {
+    let computer: String?
+    let record: Int?
+    let parent: Int?
+}
+
+struct IssueModelSelection: Codable, Equatable, Sendable {
+    var provider: String
+    var model: String
+    var reasoningEffort: String?
+
+    var parameters: JSONValue {
+        var values: [String: JSONValue] = ["provider": .string(provider), "model": .string(model)]
+        if let reasoningEffort { values["reasoningEffort"] = .string(reasoningEffort) }
+        return .object(values)
+    }
+}
+
+/// The catalog's short label beside a model's name: its text, the Chinese entry when there is one, and how loud it is (neutral, info, success, warning).
+struct IssueModelBadge: Codable, Equatable, Sendable {
+    var text: String
+    var zh: String?
+    var tone: String?
+
+    var label: String { L10n.language == "zh-Hans" ? (zh ?? text) : text }
+}
+
+struct IssueModelChoice: Decodable, Identifiable, Sendable {
+    var id: String
+    var provider: String
+    var model: String
+    var name: String
+    /// The catalog's group of the model (an account, an API key, a route). A computer that does not send it leaves the list in one piece.
+    var group: String?
+    var badge: IssueModelBadge?
+    var efforts: [Choice]
+    var defaultEffort: String?
+
+    var selection: IssueModelSelection {
+        IssueModelSelection(provider: provider, model: model, reasoningEffort: defaultEffort)
+    }
+    func matches(_ selection: IssueModelSelection?) -> Bool {
+        provider == selection?.provider && model == selection?.model
+    }
+}
+
+struct IssueModelOptions: Decodable, Sendable {
+    var outcome: String
+    var models: [IssueModelChoice]
+    var selection: IssueModelSelection?
 }
 
 /// Only the values exposed by Desktop's New issue dialog. Source and session metadata stay on the computer.
@@ -67,6 +124,7 @@ struct IssueCreationDraft: Sendable {
     var priority: IssuePriority = .none
     var project: IssueProject?
     var agent: SessionAgent?
+    var selection: IssueModelSelection?
     var labels: Set<Int> = []
     var dueAt: Date?
     var parent: BoardIssue?
@@ -85,7 +143,10 @@ struct IssueCreationDraft: Sendable {
             var fields: [String: JSONValue] = ["name": .string(project.name)]
             if let path = project.path, !path.isEmpty {
                 fields["path"] = .string(path)
-                if let agent { values["agent"] = .string(agent.rawValue) }
+                if let agent {
+                    values["agent"] = .string(agent.rawValue)
+                    if let selection { values["selection"] = selection.parameters }
+                }
             }
             values["project"] = .object(fields)
         }

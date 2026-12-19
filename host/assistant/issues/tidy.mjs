@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { redact } from '../memory/secrets.mjs';
 import { urgentAllowed } from '../dispatch/rules.mjs';
 
 const FIELDS = new Set(['brief', 'ask', 'priority', 'impact', 'effort', 'dueAt', 'kind']);
@@ -59,8 +58,8 @@ export function createIssueTidy({ issues, llm, rules, file, now = Date.now }) {
         const stamp = stampOf(issue);
         if (processed[issue.id] === stamp) continue;
         const item = {
-          id: issue.id, title: redact(issue.title), project: issue.project, ...snapshot(issue), status: issue.status, priorityLocked: priorityLocked(issue.id),
-          activity: (issues.get(issue.id, { logLimit: 5 }).log ?? []).map(({ actor, kind, text }) => ({ actor, kind, text: redact(text).slice(0, 500) })),
+          id: issue.id, title: issue.title, project: issue.project, ...snapshot(issue), status: issue.status, priorityLocked: priorityLocked(issue.id),
+          activity: (issues.get(issue.id, { logLimit: 5 }).log ?? []).map(({ actor, kind, text }) => ({ actor, kind, text: text.slice(0, 500) })),
         };
         const size = JSON.stringify(item).length;
         if (chars + size > 60_000) continue;
@@ -92,8 +91,8 @@ export function createIssueTidy({ issues, llm, rules, file, now = Date.now }) {
       if (!issue || seen.has(id) || !patch || typeof patch !== 'object' || Array.isArray(patch) || Object.entries(patch).some(([key, value]) => !FIELDS.has(key) || !valid(key, value))) throw new Error('The tidy proposed an invalid issue or field.');
       seen.add(id);
       if (patch.priority === 'urgent' && !urgentAllowed(rule)) throw new Error('Urgent needs a rule in TRIAGE.md.');
-      const clean = Object.fromEntries(Object.entries(patch).filter(([key]) => key !== 'priority' || !priorityLocked(id)).map(([key, value]) => [key, typeof value === 'string' ? redact(value) : value]));
-      return { id, patch: clean, reason: redact(String(reason ?? '')).slice(0, 1000), before: offered.get(id) };
+      const clean = Object.fromEntries(Object.entries(patch).filter(([key]) => key !== 'priority' || !priorityLocked(id)));
+      return { id, patch: clean, reason: String(reason ?? '').slice(0, 1000), before: offered.get(id) };
     });
     preview = { token: randomUUID(), at: now(), rulesHash, offered, processed, changes };
     return { outcome: 'success', preview: true, token: preview.token, changes: changes.map(({ before, ...change }) => change) };
@@ -139,7 +138,7 @@ export function createIssueTidy({ issues, llm, rules, file, now = Date.now }) {
           return applied;
         }
         return result;
-      }).catch((error) => ({ outcome: 'error', message: `The tidy failed: ${redact(error.message)}` })).finally(() => { running = null; });
+      }).catch((error) => ({ outcome: 'error', message: `The tidy failed: ${error.message}` })).finally(() => { running = null; });
       return running;
     },
     async close() { closed = true; stop.abort(); await running; },

@@ -69,7 +69,7 @@ const sourceOf = (type) => (type.includes('.') ? type.slice(0, type.indexOf('.')
  *
  * `registry` is the list of widget declarations with their `Component`; `services` is what widgets may read (issues and so on).
  */
-export function Dashboard({ request, registry, onSettings, onSessions, onTasks }) {
+export function Dashboard({ request, registry, onSettings, onSessions, onTasks, pluginUpdateHost }) {
   const api = useMemo(() => dashboardApi(request), [request]);
   const toast = useToast();
   const byType = useMemo(() => Object.fromEntries(registry.map((widget) => [widget.id, widget])), [registry]);
@@ -486,7 +486,8 @@ export function Dashboard({ request, registry, onSettings, onSessions, onTasks }
 
   return (
     <section aria-label={D.board} className="relative flex h-full min-h-0 flex-col">
-      <Entry request={request} editing={editing} onSettings={onSettings} onEdit={() => setEditing(true)} onSessions={onSessions} onTasks={onTasks} />
+      <Entry request={request} editing={editing} onSettings={onSettings} onEdit={() => setEditing(true)} onSessions={onSessions}
+        onTasks={onTasks} pluginUpdateHost={pluginUpdateHost} />
       {editing && (
           <div role="toolbar" aria-label={D.editLayout} className="absolute bottom-5 left-1/2 z-50 flex max-w-[calc(100%-24px)] -translate-x-1/2 items-center gap-2 rounded-full border border-border/50 bg-popover px-3 py-2 text-popover-foreground shadow-lg">
             <Button variant="outline" size="sm" className="rounded-full px-3.5" onClick={() => setAdding(true)}><Plus />{D.addWidget}</Button>

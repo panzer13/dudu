@@ -18,6 +18,10 @@ const statusFields = {
 const groups = ['status', 'priority', 'agent', 'sessionState', 'project'];
 export const ISSUE_ID = { anyOf: [{ type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER }, { type: 'string', pattern: '^#?(?:[1-9][0-9]{0,14}|[A-Za-z]{1,3}-[1-9][0-9]{0,14})$' }] };
 export const ISSUE_PROJECT = nullable(object({ name: { ...text, minLength: 1, maxLength: 200 }, path: nullable({ ...text, maxLength: 1000 }) }, ['name']));
+export const ISSUE_MODEL = object({
+  provider: { ...text, minLength: 1, maxLength: 300 }, model: { ...text, minLength: 1, maxLength: 1000 },
+  reasoningEffort: { ...text, minLength: 1, maxLength: 64 },
+}, ['provider', 'model']);
 export const ISSUE_FIELDS = object({
   title: { ...text, minLength: 1, maxLength: 300 }, brief: { ...text, maxLength: 20000 },
   status: statusId, ask: { ...text, maxLength: 2000 }, priority: choice(['none', 'urgent', 'high', 'medium', 'low']),
@@ -48,6 +52,7 @@ const promptAttachment = { anyOf: [
   object({ type: { const: 'file' }, receiptId: { ...text, pattern: '^[\\x21-\\x7e]{1,512}$' } }, ['type', 'receiptId']),
 ] };
 export const ISSUE_REQUESTS = {
+  models: object({ agent: { ...text, minLength: 1 }, project: ISSUE_PROJECT }, ['agent', 'project']),
   statuses: object({}),
   labels: object({}),
   'label-add': object({ fields: object({ name: { ...text, minLength: 1, maxLength: 50 }, color: choice(LABEL_COLORS) }, ['name']) }, ['fields']),
@@ -62,9 +67,9 @@ export const ISSUE_REQUESTS = {
   schema: object({}),
   office: object({}), list: view, facets: view, counts: object({}), export: object({}),
   get: object({ id: ISSUE_ID, logLimit: { type: 'integer', minimum: 1, maximum: 200 }, logCursor: { type: 'integer', minimum: 1 } }, ['id']),
-  add: object({ fields: { ...ISSUE_FIELDS, required: ['title'] }, ...meta }, ['fields']),
+  add: object({ fields: { ...ISSUE_FIELDS, required: ['title'] }, selection: ISSUE_MODEL, ...meta }, ['fields']),
   update: object({ id: ISSUE_ID, patch: ISSUE_FIELDS, ...meta }, ['id', 'patch']),
-  assign: object({ id: ISSUE_ID, agent: ISSUE_FIELDS.properties.agent, session: ISSUE_FIELDS.properties.session, project: ISSUE_PROJECT, ...meta }, ['id', 'agent']),
+  assign: object({ id: ISSUE_ID, agent: ISSUE_FIELDS.properties.agent, session: ISSUE_FIELDS.properties.session, project: ISSUE_PROJECT, selection: ISSUE_MODEL, ...meta }, ['id', 'agent']),
   log: object({ id: ISSUE_ID, kind: choice(['source', 'priority', 'due', 'assign', 'status', 'progress', 'decision', 'blocked', 'session', 'result', 'note']), text, data: {}, ...meta }, ['id', 'kind', 'text']),
   message: object({ id: ISSUE_ID, text: { ...text, maxLength: 20000 },
     attachmentIds: list({ ...text, minLength: 1, maxLength: 100 }), requestId: { ...text, minLength: 1, maxLength: 100 },

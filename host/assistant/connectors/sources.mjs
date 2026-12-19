@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { redact } from '../memory/secrets.mjs';
 
 /**
  * Read prompt sections, preserving original ranges so edits leave the owner's other text alone. The same reader serves CONNECTORS.md and
@@ -69,7 +68,7 @@ export function parseSources(text) {
       } catch { /* a spec that cannot be read is no spec: the entry is shown as one that must be added again */ }
     }
     entries.push({
-      id, name: redact(heading.name), description: redact(description), prompt: redact(description), source: pairs.get('source') === 'dudu' ? 'dudu' : 'owner', frequency,
+      id, name: heading.name, description, prompt: description, source: pairs.get('source') === 'dudu' ? 'dudu' : 'owner', frequency,
       notify: pairs.get('notify') === 'true',
       kinded: pairs.has('kind'), kind: pairs.get('kind') === 'mcp' ? 'mcp' : 'prompt', server: pairs.get('server') ?? '', connector: pairs.get('connector') ?? '',
       via: pairs.get('via') ?? '', spec,

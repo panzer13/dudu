@@ -31,7 +31,7 @@
 .dudu-conversation-row-preview { height: 18px; font-size: 12px; line-height: 18px; color: #96989d; }
 .dudu-conversation-row-preview > .dudu-conversation-summary { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dudu-conversation-row-preview [data-agent-logo] { width: 12px; height: 12px; }
-.dudu-conversation-subissues { position: absolute; right: 28px; top: 24px; height: 40px; border: 0; border-radius: 0; background: transparent; padding: 0 8px; color: #96989d; }
+.dudu-conversation-subissues { height: 40px; border: 0; border-radius: 0; background: transparent; padding: 0; color: #96989d; }
 .dudu-conversation-pins { display: grid; grid-template-columns: repeat(auto-fill,32px); column-gap: 22px; justify-content: space-between; padding: 4px 16px 0; }
 .dudu-conversation-pins:empty { display: none; }
 .dudu-conversation-pin { display: flex; position: relative; width: 32px; height: 64px; align-items: center; flex-direction: column; gap: 8px; background: transparent; border: 0; padding: 0; cursor: pointer; outline: none; }

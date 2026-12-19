@@ -222,7 +222,7 @@ npm run android:e2e
 To rerun only an affected flow, still with current-task E2E authorization:
 
 ```sh
-DUDU_ANDROID_TEST_CASES=failedSendKeepsDraftAndRetryUsesSameInputId npm run android:e2e
+DUDU_ANDROID_TEST_CASES=refusedSendStaysAndRetriesWithSameInputId npm run android:e2e
 ```
 
 Comma-separated method names select several flows in one emulator run. Each
@@ -235,8 +235,8 @@ The eight critical emulator flows cover:
    retention; cached home after refresh failure; no incidental reads.
 2. Project-before-Agent creation, failed creation draft retention, manual
    workflow, locked assignment and deletion preview/cancel/commit.
-3. Failed send and same-ID retry; admission through a watch with a lost HTTP
-   receipt, including the failure-persistence race; failed slash-command draft retention.
+3. Refused send retried by itself with the same ID, no toast; admission through a watch with a lost HTTP
+   receipt, including the failure-persistence race; a failed slash command leaves the box empty.
 4. Rich history/page/tool details, model configuration, queue steering and
    scalar question-answer results.
 5. Task CRUD, revision-conflict draft retention, manual run and history.

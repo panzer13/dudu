@@ -1,9 +1,11 @@
 import { constants } from 'node:fs';
 import { opendir, open, realpath, stat } from 'node:fs/promises';
 import { basename, isAbsolute, parse, relative, resolve, sep } from 'node:path';
+import { seekableVideo, videoMediaType } from './native-videos.mjs';
 
 const MAX_PATH_BYTES = 4096;
 const MAX_SEGMENT_BYTES = 255;
+const READ_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 export const MAX_NATIVE_FILE_ENTRIES = 500;
 export const MAX_NATIVE_FILE_TEXT_BYTES = 256 * 1024;
 export const MAX_NATIVE_FILE_LIST_BYTES = 256 * 1024;
@@ -81,7 +83,14 @@ async function canonicalPath(root, segments) {
   return target;
 }
 
-/** Create two read-only file methods rooted in the cwd of a DSH session row. */
+async function openedFileInfo(handle, root, target) {
+  const info = await handle.stat();
+  const path = await realpath(target);
+  if (!info.isFile() || !within(root, path) || path !== target) fail(NATIVE_FILES_ERROR_CODES.NOT_FOUND);
+  return info;
+}
+
+/** Read workspace files rooted in the cwd of a DSH session row. */
 export function createNativeFiles({ getSessionRow }) {
   if (typeof getSessionRow !== 'function') {
     throw new TypeError('Native files require a DSH session-row lookup.');
@@ -218,13 +227,8 @@ export function createNativeFiles({ getSessionRow }) {
 
       let handle;
       try {
-        handle = await open(target,
-          constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
-        const openedInfo = await handle.stat();
-        const openedPath = await realpath(target);
-        if (!openedInfo.isFile() || !within(root, openedPath) || openedPath !== target) {
-          fail(NATIVE_FILES_ERROR_CODES.NOT_FOUND);
-        }
+        handle = await open(target, READ_FLAGS);
+        const openedInfo = await openedFileInfo(handle, root, target);
 
         const buffer = Buffer.alloc(MAX_NATIVE_FILE_TEXT_BYTES + 1);
         let bytesRead = 0;
@@ -262,6 +266,19 @@ export function createNativeFiles({ getSessionRow }) {
       } finally {
         await handle?.close();
       }
+    },
+
+    /** An authorized video link selected from a recorded reply. */
+    async videoSource(params) {
+      const { id, segments } = paramsOf(params);
+      const name = segments.at(-1);
+      const mediaType = name && videoMediaType(name);
+      if (!mediaType) fail(NATIVE_FILES_ERROR_CODES.NOT_FOUND);
+      const { root, target, info } = await targetFor(id, segments);
+      if (!info.isFile() || !videoMediaType(target) || !Number.isSafeInteger(info.size) || info.size < 1) {
+        fail(NATIVE_FILES_ERROR_CODES.NOT_FOUND);
+      }
+      return seekableVideo(target, { name, mediaType, info, inspect: (handle) => openedFileInfo(handle, root, target) });
     },
   });
 }

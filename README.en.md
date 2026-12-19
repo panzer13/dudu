@@ -4,7 +4,7 @@
 
 ### An efficient multi-agent collaboration assistant built on DSH
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE) ![version](https://img.shields.io/badge/version-0.3.1-orange?style=flat-square) ![Node.js](https://img.shields.io/badge/node-%E2%89%A5%2024-339933?style=flat-square&logo=node.js&logoColor=white) ![DeepSeek Harness](https://img.shields.io/badge/DeepSeek%20Harness-%E2%89%A5%200.2.1--alpha.3-4D6BFE?style=flat-square)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE) ![version](https://img.shields.io/npm/v/dsh-dudu/latest?style=flat-square&label=version&color=orange) ![Node.js](https://img.shields.io/badge/node-%E2%89%A5%2024-339933?style=flat-square&logo=node.js&logoColor=white) [![DeepSeek Harness 0.2.1 ～ 0.3.x](https://img.shields.io/badge/DeepSeek%20Harness-0.2.1%20%EF%BD%9E%200.3.x-4D6BFE?style=flat-square)](docs/dsh-compatibility.md)
 
 [Features](#features) • [Design philosophy](#design-philosophy) • [Development guide](#development-guide) • [简体中文](README.md) · **English**
 
@@ -64,7 +64,7 @@ Personal agents such as OpenClaw, Hermes and Muse have long been very popular, a
 
 ## Development guide
 
-Bug reports and suggestions are welcome in [GitHub Issues](https://github.com/weiwenhao/dudu/issues), and so are pull requests. For a larger change, please open an Issue first to talk about your idea.
+Report bugs and suggestions in [GitHub Issues](https://github.com/weiwenhao/dudu/issues). Pull requests are welcome. For substantial changes, consider discussing the proposed design in an Issue first.
 
 ### Development environment
 
@@ -79,26 +79,26 @@ npm install
 ### Run
 
 ```sh
-npm run desktop:update     # package and install into the DSH Desktop on this computer; macOS only for now
+npm run desktop:update     # build and install the local DSH Desktop plugin (macOS only)
 npm run native:install     # build the iOS app and install it on an iPhone
 npm run android:install    # build the Android app and install it on an emulator
 ```
 
-Before building the iOS app, replace the developer team and the bundle ID in `native/ios/project.yml` with your own.
+Before building the iOS app, configure the development team and bundle ID in `native/ios/project.yml`.
 
-Without `desktop:update`, run `npm run package:desktop`, then install `dsh-dudu-<version>.tgz` from `.local/release/` in DSH's "Add plugin".
+For manual plugin installation, run `npm run package:desktop`, then install `.local/release/dsh-dudu-<version>.tgz` through DSH's "Add plugin".
 
 ### Test
 
 ```sh
 npm run typecheck
 npm test             # unit tests
-npm run test:e2e     # end-to-end tests, slower
+npm run test:e2e     # end-to-end tests
 ```
 
 ### Developing widgets
 
-Widgets can be written by Dudu itself. It creates an `.mjs` file under `widgets/` in its home directory, and the widget then appears under "Add widget" in "Edit layout". See [WIDGETS.md](host/dudu-plugin/WIDGETS.md) for the format.
+Dudu can generate `.mjs` widget files in the `widgets/` folder of its home directory. Generated widgets appear under "Add widget" in "Edit layout". See [WIDGETS.md](host/dudu-plugin/WIDGETS.md) for the format.
 
 To distribute a widget to other users, package it as a DSH plugin; see the [widget template](examples/dudu-widget/README.md).
 

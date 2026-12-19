@@ -2,16 +2,19 @@ import PhotosUI
 import SwiftUI
 
 enum IssueCreationPicker: Hashable {
-    case status, priority, project, agent, labels, due, parent, newProject
+    case status, priority, project, agent, model, modelEffort, labels, due, parent, newProject
 }
 
 /// Desktop's New issue values, in the app's native sheet and context pills.
 struct NewIssueSheet: View {
+    private enum Field: Hashable { case title, brief }
     @ObservedObject var board: BoardModel
     @ObservedObject var store: DuduStore
     @Environment(\.dismiss) private var dismiss
     @State private var draft: IssueCreationDraft
     @State private var options: IssueCreationOptions?
+    @State private var modelOptions: IssueModelOptions?
+    @State private var loadedModelTarget = ""
     @State private var path: [IssueCreationPicker] = []
     @State private var optionsFailed = false
     @State private var computerID: String?
@@ -22,30 +25,37 @@ struct NewIssueSheet: View {
     @State private var photoLoadGeneration = 0
     @State private var photosSkipped = false
     @State private var formHeight: CGFloat = 0
+    @State private var propertiesHeight: CGFloat = 0
     @State private var formTopInset: CGFloat?
-    @State private var detent: PresentationDetent = .height(360)
+    @State private var pickerHeight: CGFloat?
+    @State private var created = false
+    @State private var discarded = false
+    @State private var confirmingDiscard = false
     @State private var hasAppeared = false
     @State private var didFocusTitle = false
-    @FocusState private var titleFocused: Bool
+    @FocusState private var focusedField: Field?
 
     let record: Int?
     let onCreated: () -> Void
     private let parentToLoad: BoardIssue?
+    private let draftKey: IssueCreationDraftKey
 
     init(board: BoardModel, store: DuduStore, title: String = "", brief: String = "", record: Int? = nil, parent: BoardIssue? = nil, onCreated: @escaping () -> Void = {}) {
         self.board = board
         self.store = store
         self.record = record
         parentToLoad = parent?.projectInfo == nil && parent?.project != nil ? parent : nil
-        _draft = State(initialValue: IssueCreationDraft(title: title, brief: brief, project: parent?.projectInfo, parent: parent))
+        let key = IssueCreationDraftKey(computer: store.activeComputer?.id, record: record, parent: parent?.id)
+        draftKey = key
+        _draft = State(initialValue: board.creationDrafts[key] ?? IssueCreationDraft(title: title, brief: brief, project: parent?.projectInfo, parent: parent))
         _computerID = State(initialValue: store.activeComputer?.id)
         self.onCreated = onCreated
     }
 
     private var formDetent: PresentationDetent {
         let homeInset = DuduLayout.windowSafeAreaBottom
-        let measuredHeight = formHeight > 0
-            ? formHeight + (formTopInset ?? 0)
+        let measuredHeight = !path.isEmpty ? pickerHeight ?? DuduLayout.screenHeight * 0.9 : formHeight > 0
+            ? formHeight + propertiesHeight + (formTopInset ?? 0)
             : 360
         // A height detent already includes the bottom safe area outside its content height.
         let maximumHeight = max(0, DuduLayout.screenHeight * 0.9 - homeInset)
@@ -55,11 +65,23 @@ struct NewIssueSheet: View {
     private var canCreate: Bool {
         !draft.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && status != nil && options != nil && !isCreating && sameComputer && store.status == .connected
+            && (!needsModel || selectedModel != nil)
     }
+    private var needsModel: Bool { options?.modelSelection == true && draft.agent != nil && draft.project?.path?.isEmpty == false }
+    private var modelTarget: String { "\(draft.agent?.rawValue ?? "")/\(draft.project?.path ?? "")" }
+    private var currentModels: [IssueModelChoice] { loadedModelTarget == modelTarget ? modelOptions?.models ?? [] : [] }
+    private var selectedModel: IssueModelChoice? { currentModels.first { $0.matches(draft.selection) } }
+    private var effortName: String? { selectedModel?.efforts.first { $0.id == draft.selection?.reasoningEffort }?.name }
     private var status: IssueWorkflowStatus? { options?.statuses.first { $0.id == draft.status } }
-    private var selectedLabels: [IssueLabel] { (options?.labels ?? []).filter { draft.labels.contains($0.id) } }
     private var readyToFocusTitle: Bool {
-        hasAppeared && path.isEmpty && formHeight > 0 && formTopInset != nil && detent == formDetent
+        hasAppeared && path.isEmpty && formHeight > 0 && propertiesHeight > 0 && formTopInset != nil
+    }
+    private var hasDraft: Bool {
+        !draft.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !draft.brief.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !draft.photos.isEmpty || !pickedPhotos.isEmpty || draft.project != nil || draft.agent != nil
+            || draft.parent != nil || draft.priority != .none || !draft.labels.isEmpty || draft.dueAt != nil
+            || (draft.status != nil && draft.status != options?.initialStatus?.id)
     }
 
     var body: some View {
@@ -71,7 +93,7 @@ struct NewIssueSheet: View {
                         .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(DuduStyle.chatInk)
                         .lineLimit(1...4)
-                        .focused($titleFocused)
+                        .focused($focusedField, equals: .title)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 12)
                         .background(DuduStyle.sheet, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -80,6 +102,7 @@ struct NewIssueSheet: View {
                         .font(.system(size: 16))
                         .foregroundStyle(DuduStyle.chatInk)
                         .lineLimit(4...8)
+                        .focused($focusedField, equals: .brief)
                         .padding(16)
                         .background(DuduStyle.sheet, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                         .accessibilityIdentifier("newissue.brief")
@@ -91,7 +114,6 @@ struct NewIssueSheet: View {
                             .accessibilityIdentifier("newissue.photos.skipped")
                     }
                     // The buttons are buttons, loaded or not (owner, 2026-11-17: "按钮不就是按钮吗"): what the computer supplies (the statuses, labels and projects) fills in when it arrives, and only a failure to load says so, under the row.
-                    properties
                     if optionsFailed {
                         HStack(spacing: 12) {
                             Text(L10n.text("事项没能加载")).foregroundStyle(DuduStyle.muted)
@@ -111,12 +133,25 @@ struct NewIssueSheet: View {
                 }
                 .disabled(isCreating)
                 .padding(20)
+                .fixedSize(horizontal: false, vertical: true)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
                     if height > 0, abs(formHeight - height) > 0.5 { formHeight = height }
                 }
             }
             .scrollDismissesKeyboard(.interactively)
             .scrollBounceBehavior(.basedOnSize)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                properties
+                    .disabled(isCreating)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 8)
+                    .padding(.bottom, 16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(DuduStyle.canvas)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                        if abs(propertiesHeight - height) > 0.5 { propertiesHeight = height }
+                    }
+            }
             .photosPicker(
                 isPresented: $isPhotoPickerPresented,
                 selection: $pickedPhotos,
@@ -138,7 +173,10 @@ struct NewIssueSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    SheetCloseButton(label: L10n.text("取消")) { dismiss() }
+                    SheetCloseButton(label: L10n.text("取消")) {
+                        focusedField = nil
+                        if hasDraft { confirmingDiscard = true } else { discard() }
+                    }
                         .disabled(isCreating)
                         .accessibilityIdentifier("newissue.cancel")
                 }
@@ -165,18 +203,24 @@ struct NewIssueSheet: View {
         }
         .background {
             SheetOutsideTapDismiss(
-                isEnabled: !isCreating,
+                isEnabled: !isCreating && !confirmingDiscard,
                 onAppear: { hasAppeared = true },
                 updatesDetentsForKeyboard: true,
                 onDismiss: { dismiss() }
             )
         }
-        // Follow the fitted detent as the form grows, then scroll within the capped height.
-        .presentationDetents(path.isEmpty ? [formDetent] : [.large], selection: $detent)
-        .onChange(of: formDetent, initial: true) { _, new in if path.isEmpty { detent = new } }
-        .onChange(of: path.isEmpty) { _, empty in detent = empty ? formDetent : .large }
+        .presentationDetents([formDetent])
+        .onPreferenceChange(IssueCreationPageHeightKey.self) { height in
+            if !path.isEmpty, let height { pickerHeight = height }
+        }
         .presentationCornerRadius(32)
-        .interactiveDismissDisabled(isCreating)
+        .interactiveDismissDisabled(isCreating || confirmingDiscard)
+        .alert(L10n.text("放弃创建"), isPresented: $confirmingDiscard) {
+            Button(L10n.text("继续"), role: .cancel) {}
+            Button(L10n.text("放弃"), role: .destructive) { discard() }
+        } message: {
+            Text(L10n.text("内容将被清空"))
+        }
         .task(id: readyToFocusTitle) {
             guard readyToFocusTitle, !didFocusTitle else { return }
             // The presentation and measured detent are in place before the keyboard changes either.
@@ -184,21 +228,31 @@ struct NewIssueSheet: View {
             #if DEBUG && targetEnvironment(simulator)
             await reviewPhotos()
             #endif
-            titleFocused = true
+            focusedField = .title
         }
         .task(id: "\(store.connectionRevision)/\(store.status)") { await loadOptions() }
+        .task(id: "\(needsModel)/\(modelTarget)/\(store.connectionRevision)/\(store.status)") { await loadModels() }
         .onChange(of: store.activeComputer?.id) { _, id in
             if id != computerID { dismiss() }
         }
+        .onDisappear {
+            if !created && !discarded { board.creationDrafts[draftKey] = draft }
+        }
+    }
+
+    private func discard() {
+        discarded = true
+        photoLoadGeneration += 1
+        pickedPhotos = []
+        draft = IssueCreationDraft()
+        board.creationDrafts[draftKey] = draft
+        dismiss()
     }
 
     private var properties: some View {
         IssueValueFlow(spacing: 6) {
             chip(status?.title ?? L10n.text("状态"), identifier: "status", picker: .status, needsOptions: true) {
                 IssueStatusIcon(type: status?.type ?? "todo", color: status?.color, iconProgress: status?.iconProgress)
-            }
-            chip(draft.priority == .none ? L10n.text("优先级") : draft.priority.title, identifier: "priority", picker: .priority) {
-                IssuePriorityIcon(priority: draft.priority)
             }
             chip(draft.project?.name ?? L10n.text("项目"), identifier: "project", picker: .project, needsOptions: true) {
                 DuduIcon(.issueProject, size: 16, scalesStroke: true)
@@ -208,9 +262,19 @@ struct NewIssueSheet: View {
                     if let agent = draft.agent { AgentLogo(agent: agent, size: 16) }
                     else { DuduIcon(.stateUnassigned, size: 16, scalesStroke: true) }
                 }
-            }
-            chip(selectedLabels.isEmpty ? L10n.text("标签") : selectedLabels.map(\.name).joined(separator: ", "), identifier: "labels", picker: .labels, needsOptions: true) {
-                DuduIcon(.issueLabel, size: 16, scalesStroke: true)
+                if needsModel {
+                    Button { choose(.model) } label: {
+                        ContextChipLabel(title: selectedModel?.name ?? L10n.text("模型"), maxTextWidth: 220, detail: effortName) {
+                            if currentModels.isEmpty { DuduLoadingRing(size: 16) }
+                            else { DuduIcon(.model, size: 16, scalesStroke: true) }
+                        }
+                        .frame(minHeight: 44)
+                    }
+                    .buttonStyle(DuduQuietPressStyle())
+                    .disabled(currentModels.isEmpty)
+                    .accessibilityLabel(L10n.text("模型"))
+                    .accessibilityIdentifier("newissue.model")
+                }
             }
             if let due = draft.dueAt {
                 chip(due.formatted(.dateTime.month().day()), identifier: "due", picker: .due) {
@@ -218,12 +282,16 @@ struct NewIssueSheet: View {
                 }
             }
             Menu {
+                Button { choose(.priority) } label: { DuduLabel(L10n.text("优先级"), icon: .issuePriority, ink: 16) }
+                Button { choose(.labels) } label: { DuduLabel(L10n.text("标签"), icon: .issueLabel, ink: 16) }
+                    .disabled(options == nil)
+                Divider()
                 Button { choose(.due) } label: { DuduLabel(L10n.text("截止日期"), icon: .dueDate, ink: 16) }
                 Button { choose(.parent) } label: { DuduLabel(L10n.text("设置父事项…"), icon: .open, ink: 16) }
-                // Pictures are offered only where the computer can keep them (an older plugin does not say so), and the row greys out at nine.
+                // Pictures are offered only where the computer can keep them (an older plugin does not say so), and the row greys out at nine, and through Relay (text only: the pictures travel inside `issue.create`).
                 if options?.attachments == true {
                     Button { choosePhotos() } label: { DuduLabel(L10n.text("添加图片"), icon: .plus, ink: 16) }
-                        .disabled(draft.photos.count >= PhotoAttachments.maximumPhotoCount)
+                        .disabled(draft.photos.count >= PhotoAttachments.maximumPhotoCount || !store.allowsImages)
                         .accessibilityIdentifier("newissue.more.photos")
                 }
             } label: {
@@ -254,13 +322,15 @@ struct NewIssueSheet: View {
     private var addPhotoTile: some View {
         Button { choosePhotos() } label: {
             DuduIcon(.plus, size: 24, strokeWidth: 1.5)
-                .foregroundStyle(DuduStyle.chatInk)
+                // Through Relay (text only) no picture is added: the same grey as the chat box's tiles when they cannot be used.
+                .foregroundStyle(store.allowsImages ? DuduStyle.chatInk : DuduStyle.muted)
                 .frame(width: AttachmentTile.size, height: AttachmentTile.size)
                 .background(DuduStyle.sheet, in: AttachmentTile.shape)
                 .overlay { AttachmentTile.shape.stroke(DuduStyle.chatBorder, lineWidth: 0.5) }
                 .contentShape(AttachmentTile.shape)
         }
         .buttonStyle(DuduQuietPressStyle())
+        .disabled(!store.allowsImages)
         .accessibilityLabel(L10n.text("添加图片"))
         .accessibilityIdentifier("newissue.photos.add")
     }
@@ -321,7 +391,7 @@ struct NewIssueSheet: View {
             }
         case .project:
             IssueProjectPicker(projects: options?.projects ?? [], selected: draft.project) { project in
-                if project?.path != draft.project?.path { draft.agent = nil }
+                if project?.path != draft.project?.path { draft.agent = nil; draft.selection = nil }
                 draft.project = project
                 path.removeLast()
             }
@@ -329,11 +399,30 @@ struct NewIssueSheet: View {
             IssueChoiceList(title: L10n.text("智能体")) {
                 IssueChoiceRow(title: L10n.text("未分配"), selected: draft.agent == nil) {
                     DuduIcon(.stateUnassigned, size: 18, scalesStroke: true)
-                } action: { draft.agent = nil; path.removeLast() }
+                } action: { draft.agent = nil; draft.selection = nil; path.removeLast() }
                 ForEach(store.agentChoices(keeping: draft.agent), id: \.rawValue) { item in
                     IssueChoiceRow(title: item.name, selected: draft.agent == item) {
                         AgentLogo(agent: item, size: 20)
-                    } action: { draft.agent = item; path.removeLast() }
+                    } action: {
+                        if draft.agent != item { draft.selection = nil; modelOptions = nil; loadedModelTarget = "" }
+                        draft.agent = item
+                        path.removeLast()
+                    }
+                }
+            }
+        case .model:
+            IssueCreationModelPicker(models: currentModels, selection: Binding(
+                get: { draft.selection }, set: { draft.selection = $0 }
+            ), chooseEffort: { path.append(.modelEffort) }, finish: { path.removeLast() })
+        case .modelEffort:
+            IssueChoiceList(title: selectedModel?.name ?? L10n.text("推理等级")) {
+                ForEach(selectedModel?.efforts ?? []) { effort in
+                    IssueChoiceRow(title: effort.name, selected: draft.selection?.reasoningEffort == effort.id) {
+                        EmptyView()
+                    } action: {
+                        draft.selection?.reasoningEffort = effort.id
+                        path = []
+                    }
                 }
             }
         case .labels:
@@ -351,6 +440,7 @@ struct NewIssueSheet: View {
                 options?.projects.append(project)
                 draft.project = project
                 draft.agent = nil
+                draft.selection = nil
                 path = []
             }
         }
@@ -362,7 +452,7 @@ struct NewIssueSheet: View {
         let args = ProcessInfo.processInfo.arguments
         guard args.contains("-dudu-ui-review") else { return }
         defer {
-            if args.contains("-dudu-review-new-issue-nokeyboard") { Task { try? await Task.sleep(for: .milliseconds(800)); titleFocused = false } }
+            if args.contains("-dudu-review-new-issue-nokeyboard") { Task { try? await Task.sleep(for: .milliseconds(800)); focusedField = nil } }
         }
         guard let index = args.firstIndex(of: "-dudu-review-new-issue-photos"), args.indices.contains(index + 1),
               let count = Int(args[index + 1]), draft.photos.isEmpty else { return }
@@ -384,7 +474,8 @@ struct NewIssueSheet: View {
     #endif
 
     private func choosePhotos() {
-        titleFocused = false
+        guard store.allowsImages else { return }
+        focusedField = nil
         photosSkipped = false
         isPhotoPickerPresented = true
     }
@@ -405,7 +496,7 @@ struct NewIssueSheet: View {
     }
 
     private func choose(_ picker: IssueCreationPicker) {
-        titleFocused = false
+        focusedField = nil
         path.append(picker)
     }
 
@@ -426,7 +517,7 @@ struct NewIssueSheet: View {
         }
         // Reconnecting refreshes the catalog while retaining every value already chosen for this draft.
         options = fresh
-        if draft.status == nil { draft.status = fresh.statuses.first(where: \.isDefault)?.id ?? fresh.statuses.first?.id }
+        if draft.status == nil { draft.status = fresh.initialStatus?.id }
     }
 
     private func submit() {
@@ -437,11 +528,34 @@ struct NewIssueSheet: View {
             let made = await board.create(draft, record: record, using: store)
             isCreating = false
             if made != nil {
+                created = true
+                board.creationDrafts.removeValue(forKey: draftKey)
                 onCreated()
                 dismiss()
             } else {
                 failed = true
             }
+        }
+    }
+
+    private func loadModels() async {
+        guard needsModel, let agent = draft.agent, let project = draft.project, sameComputer, store.status == .connected else { return }
+        let target = modelTarget
+        if loadedModelTarget != target { modelOptions = nil }
+        do {
+            let fresh = try await ReadRecovery.read(
+                while: { sameComputer && needsModel && modelTarget == target && store.status == .connected },
+                operation: {
+                    guard let value = await board.creationModels(agent: agent, project: project, using: store),
+                          value.outcome == "success", !value.models.isEmpty else { throw URLError(.badServerResponse) }
+                    return value
+                }
+            )
+            modelOptions = fresh
+            loadedModelTarget = target
+            if !fresh.models.contains(where: { $0.matches(draft.selection) }) { draft.selection = fresh.selection }
+        } catch {
+            if !Task.isCancelled { DuduLog.networkFailure("issue.models.fail", error: error) }
         }
     }
 }

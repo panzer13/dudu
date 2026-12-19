@@ -72,11 +72,12 @@ class PairingAttempt(val link: String, val name: String, val address: String, va
 /** The attempt for a link the phone could read (null for one it could not: nothing was tried then): the name is the link's own or the computer's address, the address the LAN one when the link has both, without `http://`. */
 fun pairingAttemptOf(link: String, problem: String): PairingAttempt? {
     val endpoint = runCatching { Endpoint.parse(link) }.getOrNull() ?: return null
-    val route = endpoint.addresses.firstOrNull { it.kind == "lan" } ?: endpoint.addresses.firstOrNull()
-    val address = (route?.origin ?: endpoint.origin).substringAfter("://").trimEnd('/')
+    val route = endpoint.addresses.firstOrNull { it.kind == ConnectionAddress.LAN } ?: endpoint.addresses.firstOrNull()
+    // Said as it is said everywhere: the address without `http://`, and a Relay route only by its name.
+    val address = route?.display ?: endpoint.displayAddress
     return PairingAttempt(link, pairingLinkName(link).trim().ifEmpty { endpoint.name }, address, problem)
 }
 
-/** A saved computer's address as the guide and the lists say it: the origin without `http://`. */
+/** A saved computer's address as the guide and the lists say it: the origin without `http://`, and only the name Relay for a computer last reached through Relay. */
 fun shortAddress(link: String): String? =
-    runCatching { Endpoint.parse(link).origin.substringAfter("://").trimEnd('/') }.getOrNull()
+    runCatching { Endpoint.parse(link).displayAddress }.getOrNull()

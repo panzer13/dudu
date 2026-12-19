@@ -1,6 +1,7 @@
 package app.dudu.android.ui
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -21,17 +22,26 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.res.imageResource
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.dudu.android.R
@@ -44,7 +54,6 @@ import java.util.Locale
 internal fun TranscriptTurn(
     row: TranscriptRow.Turn,
     session: Session,
-    connected: Boolean,
     openTool: (JSONObject) -> Unit,
     openChanges: (Long) -> Unit,
     files: @Composable (List<JSONObject>) -> Unit,
@@ -99,8 +108,7 @@ internal fun TranscriptTurn(
         if (row.finalFragment) {
             turnNotices(row.timing).forEach { notice -> key(notice.optString("id")) { TurnNotice(notice) } }
             row.timing?.takeUnless { it.isNull("changesSeq") }?.let { timing ->
-                TurnChangesCard(timing.getLong("changesSeq"), timing.optJSONObject("changesSummary"),
-                    enabled = connected && !session.cached, open = openChanges)
+                TurnChangesCard(timing.getLong("changesSeq"), timing.optJSONObject("changesSummary"), open = openChanges)
             }
             files(row.timing?.rows("files").orEmpty())
         }
@@ -192,16 +200,16 @@ private fun ShimmerText(text: String, color: Color, highlight: Color) {
 
 /** The existing iPhone file card. Its summary comes with the transcript; only a tap reads the comparison. */
 @Composable
-private fun TurnChangesCard(seq: Long, summary: JSONObject?, enabled: Boolean, open: (Long) -> Unit) {
+private fun TurnChangesCard(seq: Long, summary: JSONObject?, open: (Long) -> Unit) {
     val dark = androidx.compose.foundation.isSystemInDarkTheme()
-    Surface(onClick = { open(seq) }, enabled = enabled,
+    Surface(onClick = { open(seq) },
         modifier = Modifier.fillMaxWidth().testTag("changes-toggle"),
         shape = RoundedCornerShape(16.dp),
         color = if (dark) MaterialTheme.colorScheme.surfaceContainer else Color(0xFFF9FAFB),
         border = BorderStroke(.5.dp, if (dark) MaterialTheme.colorScheme.outlineVariant else Color.Black.copy(alpha = .04f))) {
         Row(Modifier.heightIn(min = 56.dp).padding(14.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            if (summary?.optInt("total") == 1) FileTypeIcon(summary.nullableString("fileName"))
+            FileTypeIcon(summary?.nullableString("fileName"))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(summary?.nullableString("fileName") ?: summary?.let { wp("已编辑 %lld 个文件", it.getInt("total")) } ?: w("已编辑文件"),
                     fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium, maxLines = 1,
@@ -300,9 +308,8 @@ internal fun ToolCallRow(call: JSONObject, session: Session, open: (JSONObject) 
     val reference = session.transcript?.optJSONObject("tools")?.optJSONObject(call.optString("id"))
     val status = reference?.nullableString("status") ?: call.nullableString("status")
     val color = if (status == "error") MaterialTheme.colorScheme.error else chatTertiary()
-    val seq = reference?.optLong("seq", -1) ?: call.optLong("seq", -1)
     Row(Modifier.fillMaxWidth().heightIn(min = 24.dp).testTag("chat-process-call")
-        .clickable(enabled = seq >= 0 && !session.cached, role = Role.Button) { open(call) },
+        .clickable(role = Role.Button) { open(call) },
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         Glyph(activityIcon(activity(call)), size = 14, tint = color)
         Text(toolTitle(call.optString("name")), fontSize = 15.sp, lineHeight = 21.sp, color = color, maxLines = 1)
@@ -330,6 +337,116 @@ internal fun TimeSeparated(time: Long?, content: @Composable () -> Unit) {
         Text(transcriptClock(time, appLocale()), Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 4.dp),
             fontSize = 13.sp, color = chatTertiary(), textAlign = TextAlign.Center)
         content()
+    }
+}
+
+/**
+ * The row of an owner's message that carried an agent switch (`conversation.handoff`): the strip of the switch directly above the message, in the same row of the history and 18 dp apart, as the row
+ * stacks its time over it (`TimeSeparated`, the iPhone's row `VStack(spacing: 18)`), so a time over the row stays above both. A message without a handoff is drawn as it is.
+ */
+@Composable
+internal fun HandoffAbove(handoff: Handoff?, content: @Composable () -> Unit) {
+    if (handoff == null) { content(); return }
+    Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
+        HandoffStrip(handoff)
+        content()
+    }
+}
+
+/**
+ * The line of an agent switch, the Desktop's ⇄ 已交接 row as the owner chose it for the phones (C of `.local/designs/phone-handoff-strip-2026-12-09/`): a hairline, ⇄ 已交接, the agent before → the agent
+ * now, a hairline. 24 dp high, one line that never wraps, with no touch of its own. It spans the history's side margins. Its words are the 13 sp of the time over a row in the tertiary grey (the word in
+ * medium weight); the marks are the agents' own (`AgentLogo`, 14 dp) and the names are as the computer sent them, in the conversation's ink for every agent (owner, 2026-12-09). What is too wide gives way in this order: the two hairlines, with
+ * their 8 dp gaps, shrink to nothing; then the names are cut with … (`HandoffAgents`); the word, the marks and the arrow stay whole. One element for TalkBack, described by the switch.
+ * `pending`: the same line reads 待交接 after the last message while another agent is chosen and no message has carried it yet (`conversation.handoff.pending`, 2026-12-14).
+ */
+@Composable
+internal fun HandoffStrip(handoff: Handoff, pending: Boolean = false) {
+    val tertiary = chatTertiary()
+    val rule = chatDivider()
+    val description = stringResource(if (pending) R.string.handoff_pending_description else R.string.handoff_description, handoff.from.name, handoff.to.name)
+    Row(Modifier.fillMaxWidth().heightIn(min = 24.dp).clearAndSetSemantics { contentDescription = description },
+        verticalAlignment = Alignment.CenterVertically) {
+        HorizontalDivider(Modifier.weight(1f).padding(end = 8.dp), thickness = .5.dp, color = rule)
+        // Not weighted, so it is measured before the hairlines, which take what is left of the width.
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            StrokeGlyph(13.dp, tertiary, arrowRightLeft)
+            Spacer(Modifier.width(6.dp))
+            Text(stringResource(if (pending) R.string.handoff_pending else R.string.handoff), fontSize = 13.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium, color = tertiary,
+                maxLines = 1, softWrap = false)
+            Spacer(Modifier.width(8.dp))
+            HandoffAgents(handoff.from, handoff.to, chatInk(), tertiary)
+        }
+        HorizontalDivider(Modifier.weight(1f).padding(start = 8.dp), thickness = .5.dp, color = rule)
+    }
+}
+
+/** An agent of the strip: its mark at 14 dp, 6 dp, then its name on one line in 13 sp, cut with … when it has less room than it needs. */
+@Composable
+private fun HandoffEnd(side: HandoffSide, ink: Color) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        AgentLogo(side.agent, 14)
+        Spacer(Modifier.width(6.dp))
+        Text(side.name, fontSize = 13.sp, lineHeight = 18.sp, color = ink, maxLines = 1, softWrap = false,
+            overflow = TextOverflow.Ellipsis)
+    }
+}
+
+/**
+ * The agent before, an arrow of 12 dp with 10 dp on each side, and the agent now. The arrow and the marks keep their width; the names share what is left. Nothing is cut while both fit; when they
+ * do not, the one that needs less than half keeps all it needs and the other is cut to the rest, and two that both need more are cut to half each (a plain Row would cut the later one first,
+ * or give each half and cut a long name next to a short one that left room).
+ */
+@Composable
+private fun HandoffAgents(from: HandoffSide, to: HandoffSide, ink: Color, arrow: Color) {
+    Layout(content = {
+        HandoffEnd(from, ink)
+        Box(Modifier.padding(horizontal = 10.dp)) { StrokeGlyph(12.dp, arrow, arrowRight) }
+        HandoffEnd(to, ink)
+    }) { measurables, constraints ->
+        val middle = measurables[1].measure(Constraints(maxHeight = constraints.maxHeight))
+        val room = (constraints.maxWidth - middle.width).coerceAtLeast(0)
+        val wantFrom = measurables[0].maxIntrinsicWidth(constraints.maxHeight)
+        val wantTo = measurables[2].maxIntrinsicWidth(constraints.maxHeight)
+        val half = room / 2
+        val widthFrom = when {
+            wantFrom + wantTo <= room || wantFrom <= half -> wantFrom
+            wantTo <= half -> room - wantTo
+            else -> half
+        }
+        val widthTo = if (wantFrom + wantTo <= room) wantTo else room - widthFrom
+        val first = measurables[0].measure(Constraints(maxWidth = widthFrom, maxHeight = constraints.maxHeight))
+        val last = measurables[2].measure(Constraints(maxWidth = widthTo, maxHeight = constraints.maxHeight))
+        val height = maxOf(first.height, middle.height, last.height)
+        layout(first.width + middle.width + last.width, height) {
+            first.placeRelative(0, (height - first.height) / 2)
+            middle.placeRelative(first.width, (height - middle.height) / 2)
+            last.placeRelative(first.width + middle.width, (height - last.height) / 2)
+        }
+    }
+}
+
+/** Lucide's `arrow-right-left` and `arrow-right` (lucide-react 1.65.0), as the points of their straight strokes in the 24 × 24 box. */
+private val arrowRightLeft = listOf(
+    listOf(16f to 3f, 20f to 7f, 16f to 11f), listOf(20f to 7f, 4f to 7f),
+    listOf(8f to 21f, 4f to 17f, 8f to 13f), listOf(4f to 17f, 20f to 17f))
+private val arrowRight = listOf(listOf(5f to 12f, 19f to 12f), listOf(12f to 5f, 19f to 12f, 12f to 19f))
+
+/**
+ * A Lucide glyph of straight strokes, drawn from its 24 × 24 source with round ends and joins. `strokeWidth` is in the units of that box, as Lucide's own prop is, so the line scales with the glyph:
+ * 1.8 is 0.98 dp at 13 dp, the line of the Desktop's row and of the picture the owner chose. (The bitmaps of `DuduGlyphs` are made at Lucide's 2.)
+ */
+@Composable
+private fun StrokeGlyph(side: Dp, color: Color, strokes: List<List<Pair<Float, Float>>>, strokeWidth: Float = 1.8f) {
+    Canvas(Modifier.size(side)) {
+        val unit = size.minDimension / 24f
+        val line = Stroke(width = strokeWidth * unit, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        strokes.forEach { points ->
+            drawPath(Path().apply {
+                moveTo(points[0].first * unit, points[0].second * unit)
+                points.drop(1).forEach { lineTo(it.first * unit, it.second * unit) }
+            }, color, style = line)
+        }
     }
 }
 
@@ -523,15 +640,6 @@ internal fun ConversationEmptyState() {
         horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Image(painterResource(R.drawable.dudu), null, Modifier.size(44.dp))
         Text(w("探索未至之境"), fontSize = 26.sp, fontWeight = FontWeight.Medium, color = chatInk(), maxLines = 1, overflow = TextOverflow.Ellipsis)
-    }
-}
-
-/** A page of earlier history that could not be read, at the top of the history (the iPhone's `ConversationFailureView` in its controls row): the reason in red, 14 sp, and 重试 under it. */
-@Composable
-internal fun HistoryFailure(code: String, retry: () -> Unit) {
-    Column(Modifier.fillMaxWidth().testTag("chat-history-failure"), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        SelectionContainer { Text(problemText(code), fontSize = 14.sp, color = chatError()) }
-        Text(w("重试"), Modifier.clickable(role = Role.Button, onClick = retry), fontSize = 14.sp, color = chatInk())
     }
 }
 

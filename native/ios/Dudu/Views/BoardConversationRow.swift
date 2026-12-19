@@ -23,6 +23,7 @@ extension BoardConversation {
 struct BoardConversationRow: View {
     let entry: BoardConversation
     var busy = false
+    var properties = BoardDisplayProperties()
     let onSubIssues: (BoardIssue) -> Void
     let onOpen: (BoardOpenTrace) -> Void
     @State private var rowToken = UUID()
@@ -33,13 +34,23 @@ struct BoardConversationRow: View {
         return value
     }
 
+    private var projectName: String? {
+        guard properties.project, let name = entry.issue?.project, !name.isEmpty else { return nil }
+        return name
+    }
+
+    private var progressTrailing: CGFloat {
+        BoardHomeLayout.horizontalInset + BoardHomeLayout.agentSize
+            + (projectName.map { BoardProjectChip.width(for: $0) + 8 } ?? 0)
+    }
+
     var body: some View {
         // Separate buttons: the subissue hit area must never invoke the row's open action.
         ZStack(alignment: .trailing) {
             openButton
             if let progress, let issue = entry.issue {
                 BoardSubIssueProgressButton(progress: progress) { onSubIssues(issue) }
-                    .padding(.trailing, BoardHomeLayout.horizontalInset + BoardHomeLayout.agentSize)
+                    .padding(.trailing, progressTrailing)
                     .offset(y: (BoardHomeLayout.titleLineHeight + BoardHomeLayout.lineSpacing) / 2)
             }
         }
@@ -54,15 +65,20 @@ struct BoardConversationRow: View {
             HStack(alignment: .center, spacing: BoardHomeLayout.avatarTextSpacing) {
                 BoardConversationAvatar(entry: entry, size: BoardHomeLayout.avatarSize)
                 VStack(alignment: .leading, spacing: BoardHomeLayout.lineSpacing) {
-                    HStack(spacing: 8) {
-                        BoardConversationTitle(
-                            title: entry.isAssistant ? L10n.text("嘟嘟") : entry.title,
-                            parent: entry.issue?.parent
-                        )
-                            .font(.system(size: 17))
-                            .foregroundStyle(DuduStyle.ink)
-                            .lineLimit(1)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                    HStack(spacing: 6) {
+                        HStack(spacing: 4) {
+                            if properties.priority, let issue = entry.issue {
+                                IssuePriorityIcon(priority: IssuePriority(rawValue: issue.priority) ?? .none)
+                            }
+                            BoardConversationTitle(
+                                title: entry.isAssistant ? L10n.text("嘟嘟") : entry.title,
+                                parent: entry.issue?.parent
+                            )
+                                .font(.system(size: 17))
+                                .foregroundStyle(DuduStyle.ink)
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                         if entry.receivedAt > 0 {
                             Text(receivedTime)
                                 .font(.system(size: 14))
@@ -83,6 +99,9 @@ struct BoardConversationRow: View {
                             BoardSubIssueProgressLabel(progress: progress)
                                 .hidden()
                                 .accessibilityHidden(true)
+                        }
+                        if let projectName {
+                            BoardProjectChip(name: projectName)
                         }
                         if busy {
                             DuduLoadingRing(size: 12)
@@ -108,6 +127,53 @@ struct BoardConversationRow: View {
     }
 
     private var receivedTime: String { entry.receivedLabel }
+}
+
+private struct BoardProjectChip: View {
+    let name: String
+
+    private static let font = UIFont.systemFont(ofSize: 11)
+
+    private static func textWidth(_ text: String) -> CGFloat {
+        (text as NSString).size(withAttributes: [.font: font]).width
+    }
+
+    private static func label(for name: String) -> String {
+        let maximum = textWidth("housesigma")
+        if name.count <= 10, textWidth(name) <= maximum { return name }
+        var prefix = String(name.prefix(9))
+        while !prefix.isEmpty, textWidth(prefix + "…") > maximum { prefix.removeLast() }
+        return prefix + "…"
+    }
+
+    static func width(for name: String) -> CGFloat {
+        ceil(textWidth(label(for: name))) + 29
+    }
+
+    private var color: Color {
+        let colors = ["26b5ce", "f2994a", "8f6bde", "4cb782", "eb5757", "5e6ad2", "f2c94c", "95a2b3"]
+        let hash = name.unicodeScalars.reduce(UInt32(0)) { ($0 &* 31) &+ $1.value }
+        return Color(issueHex: colors[Int(hash % UInt32(colors.count))]) ?? DuduStyle.muted
+    }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            DuduIcon(.issueProject, size: 12, scalesStroke: true)
+                .foregroundStyle(color)
+                .accessibilityHidden(true)
+            Text(Self.label(for: name))
+                .font(.system(size: 11))
+                .foregroundStyle(DuduStyle.chatSecondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .padding(.horizontal, 6)
+        .frame(width: Self.width(for: name), height: 18)
+        .fixedSize(horizontal: true, vertical: false)
+        .overlay(Capsule().strokeBorder(DuduStyle.chatBorder, lineWidth: 0.5))
+        .layoutPriority(1)
+        .accessibilityLabel(name)
+    }
 }
 
 extension BoardConversation {

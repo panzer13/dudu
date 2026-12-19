@@ -82,11 +82,10 @@ export function IssueCard({ issue, now, show, menuOpen, onMenuOpenChange, onStat
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
           {show.agent && <AgentAvatar agent={issue.agent} state={issue.sessionState} compact showTitle={false} />}
           {show.priority && (
-            // As in Linear: a round chip, the same height and border as the due date and the project beside it, the icon at its full 16px; a click opens the priority menu.
             <PriorityMenu priority={issue.priority} onSelect={(next) => onChange(issue, { priority: next })}>
               <button type="button" data-issue-priority={issue.id} aria-label={T.priorityOf(priority)} title={T.priorityOf(priority)}
                 onClick={(event) => event.stopPropagation()}
-                className="inline-flex size-6 shrink-0 items-center justify-center rounded-full border outline-none hover:bg-accent focus-visible:ring-[3px] focus-visible:ring-ring/50">
+                className="inline-flex size-6 shrink-0 items-center justify-center rounded outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50">
                 <PriorityIcon priority={issue.priority} />
               </button>
             </PriorityMenu>

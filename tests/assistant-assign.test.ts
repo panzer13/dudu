@@ -202,6 +202,22 @@ test('a second agent cannot replace an assigned worker or its session', async ()
   w.stop();
 });
 
+test('switching the agent (T3 Code\'s provider switch) keeps the conversation and sends nothing', async () => {
+  const w = world();
+  const issue = w.add();
+  await w.give(issue.id, 'claude');
+  w.say.answer('s1', '先看了一遍。');
+  await tick();
+  const switched = await w.assignment.onSwitch(w.get(issue.id), 'codex', { provider: 'codex', model: 'gpt-5.5' }, { actor: 'owner' });
+  assert.equal(switched.outcome, 'success');
+  const after = w.get(issue.id);
+  assert.deepEqual([after.agent, after.session, after.status], ['codex', 'dsh:s1', 'todo']);
+  assert.deepEqual(w.ofKind('selectModel').at(-1).slice(1), ['s1', { provider: 'codex', model: 'gpt-5.5' }]);
+  assert.deepEqual([w.ofKind('createSession').length, w.ofKind('prompt').length, w.ofKind('archive').length], [1, 1, 0], 'no new session, no message, nothing closed');
+  assert.deepEqual(w.issues.get(issue.id).issue.sessions.map((s: any) => [s.key, s.agent, s.open]), [['dsh:s1', 'codex', true]]);
+  w.stop();
+});
+
 test('an assignment is locked even while its first session is starting', async () => {
   const w = world();
   const issue = w.add();

@@ -33,8 +33,13 @@ const SIMPLE = { stripe: 'stripe', hubspot: 'hubspot', intercom: 'intercom', mai
 const ICONIFY = { dingtalk: ['ant-design', 'dingtalk-circle-filled', '#3296FA'], wecom: ['tdesign', 'logo-wecom-filled', '#0082EF'] };
 // key -> a picture of the logo
 const COMMONS = { lark: 'https://upload.wikimedia.org/wikipedia/commons/4/42/Lark_Suite_logo_2022.png' };
-// key -> the icon file of an app installed on this Mac. None now: WeChat's came from WeChat.app until 2026-11-11, and is Simple Icons' CC0 mark like QQ's.
-const APP_ICONS = {};
+// key -> the icon file of an app installed on this Mac. WeChat's came from WeChat.app until 2026-11-11, and is Simple Icons' CC0 mark like QQ's.
+// ego lite and Cua Driver (owner, 2026-12-02, on a hand-drawn ego.svg that did not match: "直接去我电脑里面取这个图标吧，不要自己画"): both ship no CC0 mark of
+// their own, so their own macOS app icon is the source, as ego lite's already was meant to be (docs/assistant.md 3.1) before it was hand-approximated instead.
+const APP_ICONS = {
+  ego: '/Applications/ego lite.app/Contents/Resources/app.icns',
+  cua: '/Applications/CuaDriver.app/Contents/Resources/AppIcon.icns',
+};
 
 // curl, not fetch: it goes through the proxy the owner's machine is set to (HTTPS_PROXY), which Node's fetch does not.
 const get = async (url) => execFileSync('curl', ['-sfL', '--max-time', '60', url], { maxBuffer: 64 * 1024 * 1024 });

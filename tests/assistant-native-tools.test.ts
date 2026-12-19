@@ -1,6 +1,39 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { conversationToolNames, isConversationTool } from '../host/assistant/home/native-tools.mjs';
+import { admitsConversationTool, conversationToolNames, conversationToolsForStep, isConversationTool } from '../host/assistant/home/native-tools.mjs';
+import { executeNativeTool, mountNativeTools } from '../host/dsh-tools.mjs';
+
+test('DSH 0.3 exposes standard tools and checks the exact entries admitted for the step', async () => {
+  const agent = {};
+  const shell = { name: 'bash' };
+  const entries = [shell, { name: 'schedule' }, { name: 'cua_run_code' }];
+  class NativeToolRegistry {
+    get(name: string) { return entries.find((entry) => entry.name === name); }
+    getAll() { return entries; }
+  }
+  const tools = {
+    names(scope: object) { assert.equal(scope, agent); return { restrictable: new Set(['bash', 'schedule']) }; },
+    setRoot(root: NativeToolRegistry) { return root; },
+  };
+  const root = await mountNativeTools({ loader: { import: async () => ({ NativeToolRegistry }) } }, { tools });
+  const registry = Object.assign(root, tools);
+  const declared = new Set(root.getAll(agent));
+  const toolStep = { agent, declares: (entry: object) => declared.has(entry) };
+  const exec = { agent, name: 'bash', toolStep, callId: 'shell', arguments: {} };
+  assert.deepEqual(conversationToolNames(registry, agent), ['bash', 'schedule']);
+  assert.deepEqual([...declared], [shell, entries[1]]);
+  assert.equal(root.get('cua_run_code', agent), undefined);
+  assert.equal(admitsConversationTool(registry, exec), true);
+  assert.equal(admitsConversationTool(registry, { ...exec, name: 'schedule' }, { scheduled: true }), false);
+  assert.equal(admitsConversationTool(registry, { ...exec, agent: {} }), false);
+  assert.equal(await executeNativeTool({ ...tools, execute(batch: any) {
+    assert.equal(batch.toolStep, toolStep);
+    return { results: [{ callId: batch.calls[0].id, result: 'ok' }] };
+  } }, exec), 'ok');
+  entries[0] = { name: 'bash' };
+  assert.equal(admitsConversationTool(registry, exec), false, 'a replacement waits for the next step');
+  assert.deepEqual(conversationToolsForStep(registry, exec), [entries[1]]);
+});
 
 test('assistant restrictions include preset tools and can recover them after an older global-only mask', () => {
   const agent = {};

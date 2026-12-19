@@ -247,10 +247,13 @@ for (const waiting of ['model', 'tool']) test(`stopping during a native ${waitin
   await page.close();
 });
 
-test('real Codex compaction uses the native compact row and survives page reload without losing the new instruction', async () => {
+test('real Codex compaction uses the native compact row and survives page reload without losing the new instruction', async context => {
   const config = join(dudu.folder, 'user', '.codex', 'config.toml');
   const original = await readFile(config, 'utf8');
+  context.after(() => writeFile(config, original));
   await writeFile(config, 'model_auto_compact_token_limit = 1\ncompact_prompt = "DUDU_NATIVE_COMPACT_REQUEST"\n' + original);
+  // The app server reads its compaction settings at startup.
+  await dudu.restart();
   const compactReply = Promise.withResolvers<void>();
   dudu.model!.responseReplies = [
     { when: 'DUDU_NATIVE_COMPACT_REQUEST', say: 'Native compact summary.', waitFor: compactReply.promise },
@@ -312,7 +315,6 @@ test('real Codex compaction uses the native compact row and survives page reload
     }
   } finally {
     compactReply.resolve();
-    await writeFile(config, original);
     await page.close();
   }
 });

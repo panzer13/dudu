@@ -161,8 +161,7 @@ struct QuickSheetPage<Actions: View, Filters: View, Content: View, Footer: View>
                 if loading { DuduLoadingRing() }
             }
 #if DEBUG && targetEnvironment(simulator)
-            .defaultScrollAnchor(reviewAtBottom ? .bottom : nil, for: .initialOffset)
-            .defaultScrollAnchor(reviewAtBottom ? .bottom : nil, for: .sizeChanges)
+            .modifier(LegacyScrollAnchor(anchor: reviewAtBottom ? .bottom : nil, roles: .initialAndSizeChanges))
 #endif
         }
         .modifier(SheetFooter {

@@ -6,6 +6,29 @@ import { opencodeRuntime as opencode } from './.generated/oar/dist/runtimes/open
 import { parseOpencodeRelease } from './.generated/oar/dist/runtimes/opencode/version.js';
 import { environmentHome } from './.generated/oar/dist/shared/environment-home.js';
 import { environmentValue, sessionEnvironment } from './.generated/oar/dist/shared/environment.js';
+import { startAppServerClient } from './.generated/oar/dist/runtimes/codex/app-server-client.js';
+
+/** Read native defaults without opening a thread or refreshing every provider's model list. */
+export async function codexConfiguration(installation, options = {}, startClient = startAppServerClient) {
+  const client = startClient(installation.command, options.env);
+  const timer = setTimeout(() => client.kill(), options.timeoutMs ?? 2400);
+  try {
+    await client.spawned;
+    client.handle({ onNotification() {}, onServerRequest() {} });
+    await client.request('initialize', { clientInfo: { name: 'dudu-defaults', version: '0' }, capabilities: { experimentalApi: true } });
+    client.notify('initialized', {});
+    const result = await client.request('config/read', { cwd: options.cwd ?? process.cwd(), includeLayers: false });
+    const config = result.config ?? {};
+    return {
+      ...(typeof config.model === 'string' ? { model: config.model } : {}),
+      ...(typeof config.model_reasoning_effort === 'string' ? { effort: config.model_reasoning_effort } : {}),
+    };
+  } finally {
+    clearTimeout(timer);
+    client.kill();
+    await client.exited;
+  }
+}
 
 function withDesktopDiscovery(runtime, { binaryEnv, candidates, acceptsVersion, skipWindowsAppAlias = false }) {
   return {
@@ -104,7 +127,7 @@ export const claudeRuntime = withDesktopDiscovery(claude, {
   skipWindowsAppAlias: true,
 });
 
-export const codexRuntime = withDesktopDiscovery(codex, {
+export const codexRuntime = withDesktopDiscovery({ ...codex, configuration: codexConfiguration }, {
   binaryEnv: 'OAR_CODEX_BIN',
   candidates: env => process.platform === 'darwin'
     ? macAppExecutables(env, ['ChatGPT.app', 'Codex.app'], 'Resources/codex-cli/bin/codex')

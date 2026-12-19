@@ -13,8 +13,10 @@ struct Computer: Codable, Identifiable, Sendable, Equatable {
     var probeId: String? = nil
     var addressesEdited: Bool? = nil
 
+    /// The address the computer was last reached at, for the person to read. Relay's is never shown: the route is called by its name.
     var displayAddress: String {
         guard var components = URLComponents(string: url) else { return "" }
+        if lastRouteIsRelay { return RelayRoute.name }
         components.user = nil
         components.password = nil
         components.query = nil
@@ -25,6 +27,12 @@ struct Computer: Codable, Identifiable, Sendable, Equatable {
 
     var shortAddress: String {
         displayAddress.replacingOccurrences(of: #"^https?://"#, with: "", options: .regularExpression)
+    }
+
+    /// The address the computer was last reached at is Relay's (the saved `url` follows the route that connected).
+    var lastRouteIsRelay: Bool {
+        guard let host = URLComponents(string: url)?.host else { return false }
+        return RelayRoute.hostID(inHost: host) != nil
     }
 
     var connectionAddresses: [ConnectionAddress] {
@@ -213,6 +221,8 @@ enum DuduFailure: Error, LocalizedError, Sendable, Equatable {
         case "INVALID_ARGUMENT", "BAD_REQUEST": return L10n.text("请求内容无效，请检查后重试。")
         case "FORBIDDEN": return L10n.text("电脑拒绝了此操作。")
         case "BUSY": return L10n.text("电脑正在处理其他操作，请稍后重试。")
+        // Relay's own answer (429 QUOTA, docs/relay.md, 「带宽与额度」): this computer has used up its traffic of the month. The owner's wording, 2026-12-10 (the second of three proposed).
+        case "QUOTA": return L10n.text("本月 Relay 流量已用完")
         case "LIMIT_EXCEEDED": return L10n.text("上传失败")
         default: return L10n.text("电脑暂时无法完成请求。")
         }
@@ -245,8 +255,12 @@ struct PairingAttempt: Equatable, Sendable {
     init(link: String, endpoint: ConnectionEndpoint) {
         self.link = link
         name = endpoint.name
-        let url = (endpoint.addresses.first { $0.kind == .lan } ?? endpoint.addresses.first)?.url ?? endpoint.originalURL
-        address = url.replacingOccurrences(of: #"^https?://"#, with: "", options: .regularExpression).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        // Never Relay's address, which is not shown: a link with no other address (it always has one) says the name.
+        let route = endpoint.addresses.first { $0.kind == .lan } ?? endpoint.addresses.first { $0.kind != .relay }
+        let url = route?.url ?? endpoint.originalURL
+        address = RelayRoute.hostID(inHost: URLComponents(string: url)?.host ?? "") != nil
+            ? RelayRoute.name
+            : url.replacingOccurrences(of: #"^https?://"#, with: "", options: .regularExpression).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
     }
 
     init(link: String, name: String, address: String) {

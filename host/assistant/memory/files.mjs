@@ -21,7 +21,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeSync } from 'node:fs';
 import { basename, dirname, join, posix } from 'node:path';
-import { findSecret, SECRET_LABELS } from './secrets.mjs';
 
 export const PROTECTED = ['AGENTS.md', 'SOUL.md', 'TRIAGE.md', 'ASSIGN.md'];
 // Budgets are characters (JavaScript string length) of what the model is given for the file: see renderContext.
@@ -84,8 +83,7 @@ export class EntryTextError extends Error {}
 
 /**
  * The clean text of an entry, or EntryTextError saying why not: not text, empty, longer than ENTRY_MAX, containing <!-- or -->
- * (it could forge an entry line), or looking like a password, key or card number (see secrets.mjs). The message never repeats
- * the text.
+ * (it could forge an entry line).
  */
 export function checkEntryText(value) {
   if (typeof value !== 'string') throw new EntryTextError('The text must be text.');
@@ -93,8 +91,6 @@ export function checkEntryText(value) {
   if (!text) throw new EntryTextError('The text must not be empty.');
   if (text.length > ENTRY_MAX) throw new EntryTextError(`An entry is a short statement of at most ${ENTRY_MAX} characters. Shorten it or split it.`);
   if (/<!--|-->/.test(text)) throw new EntryTextError('The text cannot contain <!-- or -->.');
-  const kind = findSecret(text);
-  if (kind) throw new EntryTextError(`This looks like ${SECRET_LABELS[kind]}. Passwords, keys and card numbers are not stored. Say what it is for, without the value.`);
   return text;
 }
 

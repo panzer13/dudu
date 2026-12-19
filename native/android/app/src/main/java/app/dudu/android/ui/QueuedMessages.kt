@@ -78,8 +78,8 @@ private fun QueuedRow(message: Message, sessionId: String, model: DuduViewModel,
         if (images.isNotEmpty()) {
             Row(Modifier.width(minOf(102, images.size * 34 - 4).dp).height(30.dp)
                 .horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                images.forEach { image -> key(image.nullableString("id") ?: image.toString()) {
-                    Attachment(sessionId, image, null, model, AttachmentImageStyle.Queue)
+                images.forEachIndexed { index, image -> key(image.nullableString("id") ?: image.toString()) {
+                    Attachment(sessionId, image, null, model, AttachmentImageStyle.Queue, message.sentPhoto(sessionId, index))
                 } }
             }
             Spacer(Modifier.width(6.dp))

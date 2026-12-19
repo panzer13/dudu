@@ -6,7 +6,7 @@ import org.json.JSONObject
 /**
  * The app's diagnostics, as the iPhone keeps its own (`DuduLog`; owner, 2026-11-19: "各种日志都需要加上，不然我都没法排查问题"): one JSON line for a thing that happened, written to
  * a file on the phone and to logcat by the app's sink (`Diagnostics`). A line has an event name and only the fields below, each checked against a pattern or a list. Nothing of a
- * conversation, an address, a link, a token or an identity goes in: a request is named by its method, a route by its kind (`lan` / `public`), a failure by its code and the class of
+ * conversation, an address, a link, a token or an identity goes in: a request is named by its method, a route by its kind (`lan` / `public` / `relay`, whose address is never written anywhere), a failure by its code and the class of
  * what was thrown, never by its message. `requestId` is the app's own random id of one request or one sent message.
  */
 object DuduLog {

@@ -1,8 +1,8 @@
 package app.dudu.android.ui
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.size
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -63,7 +63,7 @@ fun IssueStatusMark(type: String, colorHex: String?, iconProgress: Float?, size:
 
 @Composable
 fun IssuePriorityMark(priority: String) {
-    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    val secondary = if (isSystemInDarkTheme()) Color(0xFFCFD3D6) else Color(0xFF61666B)
     Canvas(Modifier.size(16.dp)) {
         scale(this.size.width / 16, this.size.height / 16, pivot = Offset.Zero) {
             when (priority) {
@@ -72,14 +72,12 @@ fun IssuePriorityMark(priority: String) {
                     drawLine(Color.White, Offset(8f, 4.6f), Offset(8f, 8.6f), 1.7f, StrokeCap.Round)
                     drawCircle(Color.White, 1f, Offset(8f, 11f))
                 }
-                "none" -> listOf(2f, 6.7f, 11.4f).forEach { x ->
-                    drawLine(muted, Offset(x, 8f), Offset(x + 2.6f, 8f), 1.7f, StrokeCap.Round)
-                }
                 else -> {
-                    val level = when (priority) { "high" -> 3; "medium" -> 2; else -> 1 }
+                    val level = when (priority) { "high" -> 3; "medium" -> 2; "none" -> 0; else -> 1 }
+                    val ink = if (priority == "none") Color(0xFFDCDEE2) else secondary
                     listOf(2f, 6.5f, 11f).forEachIndexed { index, x ->
                         val height = 5f + index * 3
-                        drawRoundRect(muted.copy(alpha = if (index < level) 1f else .28f),
+                        drawRoundRect(ink.copy(alpha = if (level == 0 || index < level) 1f else .28f),
                             Offset(x, 14f - height), Size(3f, height), CornerRadius(1f))
                     }
                 }

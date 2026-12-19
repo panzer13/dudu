@@ -176,10 +176,14 @@ export function createHarnessTeams({ host, driver, log = console }) {
       }
       const saved = host.tokenUsageOf?.(child.handle.agent.session);
       if (saved) {
-        child.accounted = inclusiveUsage({
-          input: saved.uncachedInputTokens + saved.cacheReadTokens + saved.cacheWriteTokens,
-          output: saved.outputTokens, cacheRead: saved.cacheReadTokens, cacheWrite: saved.cacheWriteTokens,
-        });
+        child.accounted = {
+          ...child.accounted,
+          ...inclusiveUsage({
+            input: saved.uncachedInputTokens + saved.cacheReadTokens + saved.cacheWriteTokens,
+            output: saved.outputTokens, cacheRead: saved.cacheReadTokens, cacheWrite: saved.cacheWriteTokens,
+            ...(saved.reasoningTokens !== undefined ? { reasoning: saved.reasoningTokens } : {}),
+          }),
+        };
       } else child.accounted ??= {};
       child.handle.agent.followup({
         id: randomUUID(), role: 'user', content: [{ type: 'text', text: child.prompt || child.label }],

@@ -189,6 +189,13 @@ final class EmbeddedPageSession: ObservableObject {
         isLoading = true
         error = nil
         self.location = location
+        // Through Relay no web page is opened (`/web/open` and `web.open` are the computer's to refuse): the page fails as that refusal would make it, without a request.
+        guard !store.isTextOnly else {
+            error = DuduFailure.remote("FORBIDDEN").localizedDescription
+            isLoading = false
+            openStartedAt = nil
+            return
+        }
         let openingRevision = revision
         let openingComputer = computerID
         var unpublishedDocumentID: String?

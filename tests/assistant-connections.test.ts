@@ -263,6 +263,19 @@ test('a server signed in to by a device code: the code is on the row while it wa
   assert.equal(seen.asked.length, 1);
 });
 
+// Cua Driver: a program dudu starts itself (how: 'local'), not a hosted server or a command-line tool the owner signs into (owner, 2026-12-02, "那就注册成 mcp"). Its own
+// tools reach sessions, the same as a hosted server's, because connecting it makes a kind:'mcp' connector, not a kind:'prompt' one.
+test('a catalog item dudu starts itself (how: "local") is connected as its own MCP server, not a prompt', async (t) => {
+  const catalog = loadCatalog({ groups: ['ai-native'], items: [{ id: 'cua', name: 'Cua Driver', group: 'ai-native', icon: 'cua', line: 'x', how: 'local', command: 'cua-driver', args: ['mcp'] }] });
+  const w = world(t, { catalog });
+  assert.deepEqual(await w.connections.connect('cua'), { outcome: 'success', id: 'cua' });
+  await w.connections.idle();
+  assert.deepEqual(w.state.get('cua')?.status, 'connected');
+  const opened = w.calls.opened.at(-1);
+  assert.deepEqual(opened.spec, { transport: 'stdio', command: 'cua-driver', args: ['mcp'], env: {} }, 'no url, no prompt: its own command, started directly');
+  assert.equal(w.connections.list().connectors[0].kind, 'mcp');
+});
+
 test('a device sign-in that is not approved asks again; a code that ran out or a server that did not answer is an error; cancel ends the wait; a token the server refuses is replaced', async (t) => {
   const catalog = loadCatalog({ groups: ['dev'], items: [{ id: 'github', name: 'GitHub', group: 'dev', icon: 'github', line: 'x', how: 'device', url: 'https://mcp.example/readonly', clientId: 'c', scope: 'repo', deviceUrl: 'https://login.example/device/code', tokenUrl: 'https://login.example/token' }] });
   const code = async () => ({ ok: true, userCode: 'AAAA-1111', verificationUri: 'https://login.example/device', deviceCode: 'd', interval: 5, expiresIn: 900 });

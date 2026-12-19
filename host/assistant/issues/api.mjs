@@ -9,6 +9,7 @@
 // the change that was made, a failure of it is only reported on the console.
 import { issueMessage } from './message.mjs';
 import { issueApiDocument } from './contract.mjs';
+import { validIssueSelection } from './models.mjs';
 const NO_STORE = { 'cache-control': 'no-store' };
 
 const meta = ({ reason, groupId }, { actor = 'owner' } = {}) => ({ reason, groupId, actor });
@@ -50,16 +51,25 @@ async function reply(issues, { id, text, ...rest }, scope) {
 
 // Naming an agent gives the issue to it. `onAssign(issue)` is the plugin's start of the work (a session for the agent). Naming the agent the
 // issue has already, while it has a session, changes nothing: the session that works is not thrown away for a click on the same name.
-async function assign(issues, { id, agent, session, project, ...rest }, scope) {
-  const { onAssign } = scope;
+async function assign(issues, { id, agent, session, project, selection, ...rest }, scope) {
+  const { onAssign, onSwitch } = scope;
+  if (!validIssueSelection(selection, agent)) return { outcome: 'needs_clarification', code: 'invalid_model' };
   if (agent && session === undefined) {
     const current = issues.get(id, { logLimit: 1 });
-    if (current.outcome === 'success' && current.issue.agent === agent && current.issue.session && (!project || project.path === current.issue.project?.path)) {
+    const live = current.outcome === 'success' && current.issue.agent && current.issue.session && (!project || project.path === current.issue.project?.path);
+    // Another agent, or another model, for an issue whose session works: the same conversation goes on with it (T3 Code's provider
+    // switch, `onSwitch`); no new session and nothing sent until the next message.
+    if (live && onSwitch && (selection || current.issue.agent !== agent)) {
+      const switched = await hand(onSwitch, current.issue, agent, selection, meta(rest, scope));
+      if (switched?.outcome !== 'success') return switched ?? { outcome: 'error', message: 'The agent could not be changed.' };
+      return { outcome: 'success', issue: issues.get(id, { logLimit: 1 }).issue ?? switched.issue ?? current.issue };
+    }
+    if (live && current.issue.agent === agent) {
       return { outcome: 'no_op', message: 'The issue has this agent and its session already.', issue: current.issue };
     }
   }
-  const result = issues.assign(id, { agent, session, ...(project === undefined ? {} : { project }), ...meta(rest, scope) });
-  if (result.outcome === 'success') await hand(onAssign, result.issue);
+  const result = issues.assign(id, { agent, session, ...(project === undefined ? {} : { project }), ...meta(rest, scope), ...(selection ? { selection } : {}) });
+  if (result.outcome === 'success') await hand(onAssign, result.issue, selection ? { selection } : undefined);
   return result;
 }
 
@@ -82,6 +92,7 @@ async function resume(issues, { id, session }, { onResume }) {
 }
 
 const CALLS = {
+  models: (_issues, params, { onModels }) => onModels?.(params) ?? { outcome: 'error', code: 'unavailable' },
   statuses: (issues) => issues.statuses(),
   'status-add': (issues, { fields }, scope) => ownerChanges(scope) ? issues.statusAdd(fields) : { outcome: 'error', code: 'owner_only' },
   'status-update': (issues, { id, patch }, scope) => ownerChanges(scope) ? issues.statusUpdate(id, patch) : { outcome: 'error', code: 'owner_only' },
@@ -97,10 +108,11 @@ const CALLS = {
   office: (issues) => issues.office(),
   list: (issues, body) => issues.list(body),
   get: (issues, { id, logLimit, logCursor }) => issues.get(id, { logLimit, logCursor }),
-  add: async (issues, { fields, ...rest }, scope) => {
+  add: async (issues, { fields, selection, ...rest }, scope) => {
     const { onAssign } = scope;
-    const result = issues.add(fields ?? {}, meta(rest, scope));
-    if (result.outcome === 'success' && result.issue.agent) await hand(onAssign, result.issue);
+    if (!validIssueSelection(selection, fields?.agent)) return { outcome: 'needs_clarification', code: 'invalid_model' };
+    const result = issues.add(fields ?? {}, { ...meta(rest, scope), ...(selection ? { selection } : {}) });
+    if (result.outcome === 'success' && result.issue.agent) await hand(onAssign, result.issue, selection ? { selection } : undefined);
     return result;
   },
   update: async (issues, { id, patch, ...rest }, scope) => {

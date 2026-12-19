@@ -57,10 +57,30 @@ actor ConversationImageCache {
 
     func store(_ payload: ConversationImagePayload, for key: ConversationImageKey, fullSize: Bool) throws -> PreparedPhotoImage? {
         guard !removedComputers.contains(key.target.computerID) else { return nil }
-        guard ["image/png", "image/jpeg", "image/webp", "image/gif"].contains(payload.mediaType),
-              payload.data.utf8.count <= (maximumBytes + 2) / 3 * 4,
-              let data = Data(base64Encoded: payload.data), data.count <= maximumBytes,
+        guard let data = imageData(payload.data, type: payload.mediaType),
               let image = prepare(data, fullSize: fullSize) else { throw DuduFailure.protocolError }
+        write(data, for: key)
+        if !fullSize { remember(image, for: key) }
+        return image
+    }
+
+    func storeSubmission(_ submission: AcceptedSubmission, target: DraftTarget) {
+        guard !removedComputers.contains(target.computerID) else { return }
+        for (index, image) in submission.images.enumerated() {
+            guard let data = imageData(image.dataBase64, type: image.mimeType) else { continue }
+            let id = AcceptedSubmission.imageID(requestId: submission.requestId, index: index)
+            write(data, for: ConversationImageKey(target: target, attachmentID: id))
+        }
+    }
+
+    private func imageData(_ encoded: String, type: String) -> Data? {
+        guard ["image/png", "image/jpeg", "image/webp", "image/gif"].contains(type),
+              encoded.utf8.count <= (maximumBytes + 2) / 3 * 4,
+              let data = Data(base64Encoded: encoded), data.count <= maximumBytes else { return nil }
+        return data
+    }
+
+    private func write(_ data: Data, for key: ConversationImageKey) {
         do {
             let url = try fileURL(for: key)
             var directory = url.deletingLastPathComponent()
@@ -73,14 +93,10 @@ actor ConversationImageCache {
         } catch {
             DuduLog.networkFailure("conversation.image.cache.fail", error: error)
         }
-        if !fullSize { remember(image, for: key) }
-        return image
     }
 
     func prepareSubmission(_ attachment: UploadAttachment, fullSize: Bool) -> PreparedPhotoImage? {
-        guard ["image/png", "image/jpeg", "image/webp", "image/gif"].contains(attachment.mimeType),
-              attachment.dataBase64.utf8.count <= (maximumBytes + 2) / 3 * 4,
-              let data = Data(base64Encoded: attachment.dataBase64), data.count <= maximumBytes else { return nil }
+        guard let data = imageData(attachment.dataBase64, type: attachment.mimeType) else { return nil }
         return prepare(data, fullSize: fullSize)
     }
 

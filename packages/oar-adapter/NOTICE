@@ -4,7 +4,7 @@ Upstream package: @botiverse/oar 0.120.0, Apache-2.0.
 
 Dudu builds a modified copy from the official npm dependency and the patches in
 @dudu/oar-adapter 0.1.0. Changes cover Claude opening
-cancellation and configuration/permission readback, Antigravity opening cancellation, Codex child attribution,
+cancellation, native stop settlement and configuration/permission readback, Antigravity opening cancellation, Codex child attribution,
 native background task controls, compact-specific command provenance validation,
 process ownership on terminating signals, and model listing session cleanup for Kimi and CodeBuddy.
 The original OAR license and upstream attribution are retained.

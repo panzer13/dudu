@@ -50,7 +50,10 @@ export function apply(ctx) {
       if (action === 'cancel') return Response.json(await ctx.sessionController.cancel({ sessionId }));
       if (action === 'commands') return Response.json({ names: ctx.commands.list(agent()).map((c) => c.name) });
       if (action === 'execute') {
-        try { return Response.json(await ctx.commands.execute(agent(), body.line, [], new AbortController().signal) ?? { none: true }); }
+        try {
+          const { agent: target } = await ctx.sessionController.resolveAgent(sessionId);
+          return Response.json(await ctx.commands.execute(target, body.line, [], new AbortController().signal) ?? { none: true });
+        }
         catch (error) { return Response.json({ threw: String(error?.message ?? error) }); }
       }
       if (action === 'jobs') return Response.json({ jobs: JSON.parse(JSON.stringify(ctx.jobs?.list?.({ ownerId: sessionId }) ?? [])) });
@@ -267,7 +270,12 @@ test('/compact compacts a Pi session by Pi itself, and a session too small to co
   const tiny = await probe({ action: 'execute', sessionId: small.sessionId, line: '/compact' });
   assert.equal(tiny.result?.kind ?? 'none', 'success', JSON.stringify(tiny));   // nothing was said yet: DSH's own "no history" answer
   const { sessionId } = await pi('one hello');
-  for (const text of ['two hello', 'three hello', 'four hello']) await pi(`${text} ${'and some more words '.repeat(30)}`, { sessionId });
+  for (const text of ['two hello', 'three hello', 'four hello']) {
+    const { turn } = await pi(`${text} ${'and some more words '.repeat(30)}`, { sessionId });
+    assert.equal(turn.at(-1).data.reason.kind, 'completed');
+  }
+  // Start manual compaction on durable history with no outstanding native turn.
+  await dudu.restart();
   const done = await probe({ action: 'execute', sessionId, line: '/compact' });
   assert.equal(done.result?.kind, 'success', JSON.stringify(done));
   const after = await pi('hello after compacting', { sessionId });

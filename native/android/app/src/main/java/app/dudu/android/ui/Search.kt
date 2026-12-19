@@ -7,6 +7,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
@@ -27,6 +28,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -38,7 +41,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.roundToIntRect
 import androidx.compose.ui.unit.sp
 import app.dudu.android.*
 import app.dudu.android.R
@@ -141,7 +146,8 @@ fun SearchScreen(state: UiState, model: DuduViewModel) {
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 if (phrase.isEmpty() && range == null) {
                     SearchIdle(state.searchMemory, rows, again = { words -> model.rememberSearch(words); model.search.type(words) },
-                        clear = model::clearSearchHistory, open = { row -> used(); openRow(row) })
+                        clear = model::clearSearchHistory, open = { row -> used(); openRow(row) }, changing = state.changing,
+                        menu = { row, anchor -> focus.clearFocus(); model.show(Panel.Actions(row, anchor)) })
                 } else {
                     SearchBody(ui, answer, rows, model, openRow = { row -> used(); openRow(row) }, openRecord = { card ->
                         used()
@@ -281,7 +287,8 @@ private fun FilterPill(title: String, value: String?, tag: String, enabled: Bool
  * conversations, all of the board's (the first six, the one opened last first).
  */
 @Composable
-private fun SearchIdle(memory: SearchMemory, rows: List<Conversation>, again: (String) -> Unit, clear: () -> Unit, open: (Conversation) -> Unit) {
+private fun SearchIdle(memory: SearchMemory, rows: List<Conversation>, again: (String) -> Unit, clear: () -> Unit,
+    open: (Conversation) -> Unit, changing: Set<String>, menu: (Conversation, IntRect) -> Unit) {
     val colors = MaterialTheme.colorScheme
     val dark = isSystemInDarkTheme()
     val card = if (dark) colors.surfaceContainerHigh else Color.White
@@ -307,11 +314,17 @@ private fun SearchIdle(memory: SearchMemory, rows: List<Conversation>, again: (S
             .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 8.dp).testTag("search-frequent")) {
             Text(w("常用"), Modifier.height(28.dp), fontSize = 17.sp, fontWeight = FontWeight.Medium)
             Spacer(Modifier.height(4.dp))
-            for (row in frequent) Row(Modifier.fillMaxWidth().height(62.dp).clickable(role = Role.Button) { open(row) }.testTag("search-frequent-${row.id}"),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                TitleAvatar(row, 48)
-                Text(if (row.id == "assistant") stringResource(R.string.dudu) else row.title, Modifier.weight(1f), fontSize = 17.sp, lineHeight = 22.sp,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            for (row in frequent) key(row.id) {
+                var anchor by remember { mutableStateOf(IntRect.Zero) }
+                Row(Modifier.fillMaxWidth().height(62.dp)
+                    .onGloballyPositioned { anchor = it.boundsInWindow().roundToIntRect() }
+                    .combinedClickable(enabled = row.id !in changing, role = Role.Button, onClick = { open(row) }, onLongClick = { menu(row, anchor) })
+                    .testTag("search-frequent-${row.id}"),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    TitleAvatar(row, 48)
+                    Text(if (row.id == "assistant") stringResource(R.string.dudu) else row.title, Modifier.weight(1f), fontSize = 17.sp, lineHeight = 22.sp,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
             }
         }
     }
@@ -394,7 +407,11 @@ private fun SearchFailure(code: String, retry: () -> Unit) {
 
 @Composable
 private fun SessionResult(hit: SessionHit, phrase: String, open: (Conversation) -> Unit, model: DuduViewModel) {
-    ConversationRow(hit.row, busy = false, onClick = { open(hit.row) }, onLongClick = null, highlight = phrase, snippet = hit.snippet,
+    val state by model.state.collectAsState()
+    val focus = LocalFocusManager.current
+    val row = state.home?.rows?.firstOrNull { it.id == hit.row.id } ?: hit.row
+    ConversationRow(row, busy = row.id in state.changing, onClick = { open(row) },
+        onLongClick = { anchor -> focus.clearFocus(); model.show(Panel.Actions(row, anchor)) }, highlight = phrase, snippet = hit.snippet,
         onChildren = { model.navigate(Route("subissues", target = hit.row.issue?.id?.toString())) })
 }
 

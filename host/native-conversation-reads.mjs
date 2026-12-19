@@ -1,7 +1,7 @@
 import { Buffer } from 'node:buffer';
 import { isAbsolute } from 'node:path';
 import { ConversationError } from './native-conversation.mjs';
-import { openVideoFile, readVideoFile } from './native-videos.mjs';
+import { openVideoFile, readVideoFile, seekableVideoFile } from './native-videos.mjs';
 
 const ROUTES = Object.freeze({ summary: '/api/changes.summary', diff: '/api/changes.diff', file: '/api/file' });
 const MAX_BYTES = 16 * 1024 * 1024;
@@ -13,6 +13,9 @@ export function createConversationReads({ connection, peer, workspaceChanges, at
   return Object.freeze({
     openVideo(coordinates, signal) {
       return openVideoFile(coordinates, attachments?.(), signal);
+    },
+    videoSource(coordinates) {
+      return seekableVideoFile(coordinates, attachments?.());
     },
     changeCounts(sessionId, seq) {
       // DSH retains this summary alongside its comparison. Reading it does not

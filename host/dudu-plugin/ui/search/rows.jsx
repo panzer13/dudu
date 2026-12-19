@@ -21,12 +21,12 @@ const enter = (open) => (event) => { if (event.key === 'Enter' && event.target =
  * A conversation, as the list has it (the same row: its avatar with the state mark, title, time, and the agent's mark): the text of the conversation that matched, up to two lines, in place of the
  * last message, and the open conversation shaded as it is in the list. `badge(entry, size)` is the list's own avatar.
  */
-export function SessionResultRow({ entry, words, selected, badge, onOpen }) {
+export function SessionResultRow({ entry, words, selected, badge, menu, onOpen }) {
   const issue = issueOf(entry);
   const label = issue.parent ? `${issue.parent.title}#${issue.title}` : issue.title;
   return (
     <div role="listitem">
-      <div tabIndex={0} className="dudu-conversation-row" data-search-row="session" data-snippet={entry.snippet ? '' : undefined} aria-label={label} aria-current={selected ? 'true' : undefined} title={label}
+      {menu(entry, <div tabIndex={0} className="dudu-conversation-row" data-search-row="session" data-snippet={entry.snippet ? '' : undefined} aria-label={label} aria-current={selected ? 'true' : undefined} title={label}
         onClick={() => onOpen(entry)} onKeyDown={enter(() => onOpen(entry))}>
         {badge(entry, 40)}
         <div className="dudu-conversation-row-copy">
@@ -39,7 +39,7 @@ export function SessionResultRow({ entry, words, selected, badge, onOpen }) {
             {entry.issue && (issue.agent ? <AgentLogo agent={issue.agent} className="size-3" /> : <AgentAvatar compact className="!size-3" />)}
           </div>
         </div>
-      </div>
+      </div>)}
     </div>
   );
 }

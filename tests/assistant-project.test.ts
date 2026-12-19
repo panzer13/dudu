@@ -5,7 +5,6 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createMemory } from '../host/assistant/memory/index.mjs';
 import { parseCurated, serializeCurated } from '../host/assistant/memory/files.mjs';
-import { redact } from '../host/assistant/memory/secrets.mjs';
 import { checkFolder, defaultFolder, ensureFolder, MARKER, migrate, REASONS, tempRoots } from '../host/assistant/project.mjs';
 import { TEMPLATE_NAMES, TEMPLATES } from '../host/assistant/templates.mjs';
 
@@ -41,14 +40,13 @@ test('a new project folder gets the eight template files, never overwrites what 
   assert.deepEqual(TEMPLATE_NAMES, ['AGENTS.md', 'SOUL.md', 'USER.md', 'MEMORY.md', 'CONNECTORS.md', 'COLLECTORS.md', 'TRIAGE.md', 'ASSIGN.md']);
   assert.deepEqual(readdirSync(folder).sort(), [...TEMPLATE_NAMES].sort());
 
-  // The templates: complete, short, plain; the marker is the first line of AGENTS.md; nothing in them looks like a secret.
+  // The templates: complete, short, plain; the marker is the first line of AGENTS.md.
   for (const name of TEMPLATE_NAMES) {
     const text = readFileSync(join(folder, name), 'utf8');
     assert.equal(text, TEMPLATES[name]);
     assert.ok(text.length > 40 && text.length < 1500, `${name} is short`);
     assert.ok(text.endsWith('\n') && !text.endsWith('\n\n') && !text.includes('\r'), name);
     assert.match(text, /[\u4e00-\u9fff]/, `${name} is written in Chinese`);
-    assert.equal(redact(text), text, name);
   }
   assert.equal(MARKER, '<!-- dudu-home -->');
   assert.equal(TEMPLATES['AGENTS.md'].split('\n')[0], MARKER);

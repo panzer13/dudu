@@ -8,7 +8,6 @@
 // to do; the rule files are the owner's and sit in it, behind their own begin and end lines.
 import { randomBytes } from 'node:crypto';
 import { stripComments } from '../memory/files.mjs';
-import { redact } from '../memory/secrets.mjs';
 
 const RULES_CHARS = 12_000;
 
@@ -40,7 +39,7 @@ const block = (name, body) => {
 };
 
 // One cell of a line of a block: one line, no secret, no "|" that would end the cell early.
-const cell = (value, max) => [...redact(String(value ?? '').replace(/\s+/g, ' ').trim()).replaceAll('|', '/')].slice(0, max).join('');
+const cell = (value, max) => [...String(value ?? '').replace(/\s+/g, ' ').trim().replaceAll('|', '/')].slice(0, max).join('');
 
 function rulesBlock(name, what, raw) {
   const text = stripComments(String(raw ?? '')).trim().slice(0, RULES_CHARS);
@@ -64,7 +63,7 @@ export function assignMessages({ assign, issue, agents, history }) {
     `kind: ${cell(issue.kind, 100) || '-'}`,
     `project: ${issue.project ? cell(issue.project.name, 100) : '-'}`,
     `source: ${issue.source}${issue.sourceRef ? ` (${cell(issue.sourceRef, 120)})` : ''}`,
-    `summary: ${redact(String(issue.brief ?? '')).replace(/\s+/g, ' ').trim().slice(0, 1500) || '-'}`,
+    `summary: ${String(issue.brief ?? '').replace(/\s+/g, ' ').trim().slice(0, 1500) || '-'}`,
   ];
   const user = [
     block('issue', lines.join('\n')),

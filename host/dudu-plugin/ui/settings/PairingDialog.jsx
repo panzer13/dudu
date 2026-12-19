@@ -22,9 +22,9 @@ function PairingContent({ code, copyState, onCopy, onClose, returnFocus }) {
           <img alt={T.shell.pair} className="block h-auto w-full" src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(code.svg)}`} />
         </div>
         {code.addresses?.length ? <div className="flex flex-col gap-2">
-          {code.addresses.map((address) => <div key={address.url} className="flex items-baseline justify-between gap-3 text-xs text-muted-foreground">
-            <span className="shrink-0">{address.kind === 'lan' ? T.shell.lanLabel : T.shell.publicLabel}</span>
-            <code className="min-w-0 text-right break-all">{new URL(address.url).host}</code>
+          {code.addresses.map((address) => <div key={address.url ?? address.kind} className="flex items-baseline justify-between gap-3 text-xs text-muted-foreground">
+            <span className="shrink-0">{address.kind === 'lan' ? T.shell.lanLabel : address.kind === 'relay' ? T.shell.relay : T.shell.publicLabel}</span>
+            {address.kind === 'relay' ? <span>{T.shell.groupOn}</span> : <code className="min-w-0 text-right break-all">{new URL(address.url).host}</code>}
           </div>)}
         </div> : <p className="text-center text-xs break-all text-muted-foreground">{new URL(code.url).host}</p>}
         <div className="flex justify-center">

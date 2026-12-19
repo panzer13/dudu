@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { piSessionsRoot, piStore, readPiHistory } from '../host/providers/native/pi-store.mjs';
@@ -134,6 +136,21 @@ test('a session is found by its id in whichever folder Pi put it, and nothing el
   assert.equal(found?.provider, 'pi');
   assert.equal(await piStore.summary('01a1e899-0000-0000-0000-000000000000', { env }), undefined);
   for (const bad of ['../../etc/passwd', '', 'a/b', '*']) assert.equal(await piStore.summary(bad, { env }), undefined);
+});
+
+test('reading a Pi session summary releases the stream before the end of a long transcript', async (t) => {
+  const { home, file } = await store(t, [header, say('x'.repeat(256 * 1024))]);
+  const read = t.mock.method(fs, 'createReadStream');
+  syncBuiltinESMExports();
+  try {
+    const summary = await piStore.summary(SESSION, { env: { PI_CODING_AGENT_DIR: home } });
+    assert.equal(summary?.file, file);
+    assert.equal(read.mock.calls[0]?.result?.destroyed, true);
+  } finally {
+    for (const { result } of read.mock.calls) result?.destroy();
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
 });
 
 // The case this exists for (2026-11-27): a DSH session on a harness lost the end of a turn, and the harness's own store still has it. DSH's loop records each tool call of a Pi message as a

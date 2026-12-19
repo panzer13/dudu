@@ -77,6 +77,63 @@ test('Android clients identify their platform without changing existing iPhone c
   assert.equal((await rpc(server, token, 'catalog.get')).result.clientName, 'iPhone');
 });
 
+test('video covers send only JPEG data and playback tickets read byte ranges from the current watch', async (t) => {
+  const bytes = Buffer.from('0123456789');
+  const ranges: Array<[number, number]> = [];
+  const params = { id: 'clip', attachmentId: 'message:0', seq: 1 };
+  const poster = { mediaType: 'image/jpeg', data: '/9j/' };
+  let covers = 0;
+  const { pairingStore, server } = await setup(t, {
+    async prepareVideo(value, connection) {
+      assert.deepEqual(value, params);
+      assert.ok(understands(connection.client, 'conversation.video-stream'));
+      return {
+        source: {
+          bytes: bytes.length, mediaType: 'video/mp4',
+          async *read(start, end) {
+            ranges.push([start, end]);
+            yield bytes.subarray(start, end + 1);
+          },
+        },
+        assertCurrent() {},
+      };
+    },
+    async readVideoCover() { covers++; return poster; },
+  });
+  const root = `${server.address}${API}/file/video`;
+  const token = tokenFrom(await pairingStore.issue({ address: `${server.address}` }));
+  await post(server, `${API}/connect`, token, { capabilities: ['conversation.video-stream'] });
+  const request = (action, authorized = true) => fetch(`${root}/${action}`, {
+    method: 'POST',
+    headers: {
+      ...(authorized ? headers(token) : {}), 'content-type': 'application/json', 'x-dudu-request-id': randomUUID(),
+    },
+    body: JSON.stringify(params),
+  });
+  for (const action of ['cover', 'stream']) {
+    assert.equal((await request(action, false)).status, 401);
+  }
+  assert.deepEqual((await (await request('cover')).json()).result, { poster });
+  assert.equal(covers, 1);
+  const { result: { ticket } } = await (await request('stream')).json();
+  assert.match(ticket, /^[A-Za-z0-9_-]{43}$/u);
+  const url = `${root}/stream/${ticket}`;
+  const metadata = await fetch(url, { method: 'HEAD' });
+  assert.equal(metadata.headers.get('accept-ranges'), 'bytes');
+  assert.equal(metadata.headers.get('content-length'), '10');
+  assert.deepEqual(ranges, []);
+  const response = await fetch(url, { headers: { Range: 'bytes=-3' } });
+  assert.equal(response.status, 206);
+  assert.equal(response.headers.get('content-range'), 'bytes 7-9/10');
+  assert.equal(await response.text(), '789');
+  assert.deepEqual(ranges, [[7, 9]]);
+  const unsatisfiable = await fetch(url, { headers: { Range: 'bytes=10-' } });
+  assert.equal(unsatisfiable.status, 416);
+  assert.equal(unsatisfiable.headers.get('content-range'), 'bytes */10');
+  await rpc(server, token, 'session.watch');
+  assert.equal((await fetch(url)).status, 404);
+});
+
 test('a phone may say what it is and what it understands; one that says nothing is the baseline, and nothing it says can fail the connection', async (t) => {
   const { pairingStore, server } = await setup(t, { dispatch: async (_method, _params, connection) => ({ client: connection.client }) });
   const token = tokenFrom(await pairingStore.issue({ address: `${server.address}` }));
@@ -339,4 +396,101 @@ test('authenticated HTTP disconnect disposes embedded page streams', { timeout: 
   });
   assert.equal((await post(server, `${API}/disconnect`, token)).status, 200);
   await disposed;
+});
+
+test('background wake connections isolate from foreground connections and closed connections report DISCONNECTED', async (t) => {
+  let midRequestBlocked;
+  let releaseMidRequest;
+  const blocked = new Promise((resolve) => { midRequestBlocked = resolve; });
+  const gate = new Promise((resolve) => { releaseMidRequest = resolve; });
+  const { pairingStore, server } = await setup(t, {
+    dispatch: async (method) => {
+      if (method === 'session.watch') {
+        midRequestBlocked();
+        await gate;
+        throw new Error('connection closed while waiting');
+      }
+      return { ok: true, method };
+    },
+  });
+  const code = await pairingStore.issue({ address: `${server.address}` });
+  const token = tokenFrom(code);
+  const deviceId = code.id;
+
+  // 1. A background connect starts first (e.g. silent push / NotificationService) and does not mark the phone live.
+  const bg = await (await post(server, `${API}/connect`, token, { background: true })).json();
+  assert.equal(typeof bg.connectionId, 'string');
+  assert.equal(server.isLive(deviceId), false);
+
+  // 2. Foreground opens while background is still running: neither kills the other.
+  const fg = await (await post(server, `${API}/connect`, token, { capabilities: ['board.push', 'connection.id'] })).json();
+  assert.equal(typeof fg.connectionId, 'string');
+  assert.notEqual(fg.connectionId, bg.connectionId);
+  assert.equal(server.isLive(deviceId), true);
+
+  // 3. Background completes its board read and disconnects by its own connectionId: foreground stays alive.
+  const bgRead = await fetch(`${server.address}${API}/request`, {
+    method: 'POST',
+    headers: headers(token, { 'content-type': 'application/json', 'x-dudu-connection-id': bg.connectionId }),
+    body: JSON.stringify({ id: randomUUID(), method: 'board.list', params: {} }),
+  });
+  assert.equal(bgRead.status, 200);
+  assert.equal((await bgRead.json()).ok, true);
+
+  const bgClose = await fetch(`${server.address}${API}/disconnect`, {
+    method: 'POST',
+    headers: headers(token, { 'content-type': 'application/json', 'x-dudu-connection-id': bg.connectionId }),
+    body: '{}',
+  });
+  assert.equal(bgClose.status, 200);
+  assert.equal(server.isLive(deviceId), true);
+
+  const fgRead = await fetch(`${server.address}${API}/request`, {
+    method: 'POST',
+    headers: headers(token, { 'content-type': 'application/json', 'x-dudu-connection-id': fg.connectionId }),
+    body: JSON.stringify({ id: randomUUID(), method: 'catalog.get', params: {} }),
+  });
+  assert.equal(fgRead.status, 200);
+  assert.equal((await fgRead.json()).ok, true);
+
+  // 4. Reusing the closed background connectionId returns 409 DISCONNECTED (not UPSTREAM_UNAVAILABLE).
+  const stale = await fetch(`${server.address}${API}/events`, {
+    method: 'POST',
+    headers: headers(token, { 'content-type': 'application/json', 'x-dudu-connection-id': bg.connectionId }),
+    body: JSON.stringify({ cursor: 0, waitMs: 0 }),
+  });
+  assert.equal(stale.status, 409);
+  assert.equal((await stale.json()).error.code, 'DISCONNECTED');
+
+  // 5. A stale disconnect from an older foreground connection does not close the newer one.
+  const fg2 = await (await post(server, `${API}/connect`, token, { capabilities: ['board.push', 'connection.id'] })).json();
+  await fetch(`${server.address}${API}/disconnect`, {
+    method: 'POST',
+    headers: headers(token, { 'content-type': 'application/json', 'x-dudu-connection-id': fg.connectionId }),
+    body: '{}',
+  });
+  const fg2Read = await fetch(`${server.address}${API}/request`, {
+    method: 'POST',
+    headers: headers(token, { 'content-type': 'application/json', 'x-dudu-connection-id': fg2.connectionId }),
+    body: JSON.stringify({ id: randomUUID(), method: 'catalog.get', params: {} }),
+  });
+  assert.equal(fg2Read.status, 200);
+  assert.equal((await fg2Read.json()).ok, true);
+
+  // 6. A request whose connection closes mid-dispatch also returns 409 DISCONNECTED.
+  const inFlight = fetch(`${server.address}${API}/request`, {
+    method: 'POST',
+    headers: headers(token, { 'content-type': 'application/json', 'x-dudu-connection-id': fg2.connectionId }),
+    body: JSON.stringify({ id: randomUUID(), method: 'session.watch', params: {} }),
+  });
+  await blocked;
+  await fetch(`${server.address}${API}/disconnect`, {
+    method: 'POST',
+    headers: headers(token, { 'content-type': 'application/json', 'x-dudu-connection-id': fg2.connectionId }),
+    body: '{}',
+  });
+  releaseMidRequest();
+  const dropped = await inFlight;
+  assert.equal(dropped.status, 409);
+  assert.equal((await dropped.json()).error.code, 'DISCONNECTED');
 });

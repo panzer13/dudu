@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { AsyncQueue } from '../host/providers/async.mjs';
 import { analyzeRequest, createHarnessAdapter, harnessError, HarnessBridge } from '../host/providers/harness-bridge.mjs';
+import { contextUsageTracker } from '../host/providers/context-usage.mjs';
 
 type Chunk = { type: string; [key: string]: any };
 
@@ -80,8 +81,36 @@ test('model switching keeps the full DSH transcript outside native harness conte
   assert.equal(driver.started[0].model, modelId);
   assert.equal(driver.started[0].resume, 'native-old');
   assert.equal(driver.started[0].prompt, 'continue');
+  driver.handles[0].push({ type: 'context-usage', contextWindow: 272_000, usedTokens: 12_345 });
+  driver.handles[0].push({ type: 'usage', usage: { inputTokens: 4321, outputTokens: 10 } });
   driver.handles[0].push({ type: 'turn-end', ok: true });
-  assert.equal(finishOf(await pending).replayState.nativeSessionId, 'native-old');
+  const chunks = await pending;
+  assert.equal(finishOf(chunks).replayState.nativeSessionId, 'native-old');
+  assert.deepEqual(contextUsageTracker.snapshotOf('s1', 'fake', modelId), { contextWindow: 272_000, usedTokens: 12_345 });
+  assert.equal(chunks.find(chunk => chunk.type === 'usage')?.usage.inputTokens, 4321);
+});
+
+test('a switch to a model DSH runs itself gets a summary of the finished turns, not a refusal', async () => {
+  let seq = 0;
+  const turn = (n: number, said: string, answered: string) => [
+    { seq: ++seq, type: 'turn/start', data: { turn: n } },
+    { seq: ++seq, type: 'user/message', surfaceOp: 'append', data: { role: 'user', id: `m${n}`, source: { kind: 'user', rpcId: `rpc-${n}` }, content: [{ type: 'text', text: said }] } },
+    { seq: ++seq, type: 'assistant/message', surfaceOp: 'append', data: { turn: n, message: { role: 'assistant', content: [{ type: 'text', text: answered }], source: { kind: 'model', provider: 'fake', model: 'm' } } } },
+    { seq: ++seq, type: 'turn/end', data: { turn: n, reason: { kind: 'completed' } } },
+  ];
+  const events = [{ seq: ++seq, type: 'model/selection', data: { provider: 'fake', model: 'm' } }, ...turn(1, 'Paint a pelican', 'Painted'), ...turn(2, 'Now a goose', 'Done')];
+  const { adapter, driver } = setup(events);
+  const chunks = await collect(adapter.stream({ purpose: 'compaction', sessionId: 's', messages: [], maxTokens: 4000 }));
+  assert.equal(finishOf(chunks).type, 'finish');
+  assert.equal((finishOf(chunks) as any).reason.kind, 'stop');
+  const summary = chunks.find((chunk) => chunk.type === 'text-delta')!.text as string;
+  assert.match(summary, /Paint a pelican/);
+  assert.match(summary, /Now a goose/);
+  assert.equal(driver.started.length, 0, 'the harness is not started to summarize');
+  // Nothing finished yet: still a text, which DSH needs to accept the summary.
+  const bare = setup([]);
+  const empty = await collect(bare.adapter.stream({ purpose: 'compaction', sessionId: 's', messages: [] }));
+  assert.ok((empty.find((chunk) => chunk.type === 'text-delta')!.text as string).length > 0);
 });
 
 test('a request is the opener of a turn, one more step of it, or steering that arrived on the way', () => {
@@ -274,31 +303,63 @@ test('input typed while the harness works is handed over once, as steering', asy
   assert.equal(bridge.runOf('s1')!.forwarded.has('u2'), true);
 });
 
-// A harness that cannot take a message while it works (no steering) must not be told it was handed one: it would be lost.
-test('input typed while a harness that cannot steer works is not marked as handed over, and the next turn carries it', async () => {
-  const { driver, bridge, adapter } = setup();
-  const first = collect(adapter.stream({ sessionId: 's1', messages: [user('u1', 'go')] }));
-  await new Promise((resolve) => setImmediate(resolve));
-  const handle = driver.handles[0];
-  handle.pushUserMessage = function pushUserMessage(text: string) { this.userMessages.push(text); return false; };
-  handle.push({ type: 'tool-call', id: 't1', name: 'Bash', input: {} });
-  handle.push({ type: 'step-end' });
-  await first;
-  handle.push({ type: 'tool-result', id: 't1', output: 'ok', isError: false });
-  const messages = [user('u1', 'go'), assistant(['t1']), tool('t1', 'ok'), user('u2', 'actually use tabs')];
-  const again = collect(adapter.stream({ sessionId: 's1', messages }));
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(bridge.runOf('s1')!.forwarded.has('u2'), false, 'nothing was sent, so it is not forwarded');
-  handle.push({ type: 'text-delta', text: 'Done.' });
-  handle.push({ type: 'step-end', reason: 'stop' });
-  handle.push({ type: 'turn-end', ok: true });
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(driver.started.length, 2, 'a turn of its own starts for the message');
-  assert.equal(driver.started[1].prompt, 'actually use tabs');
-  driver.handles[1].push({ type: 'step-end', reason: 'stop' });
-  driver.handles[1].push({ type: 'turn-end', ok: true });
-  await again;
-  await bridge.dispose();
+test('undelivered messages wait for a successful native turn to end', async (t) => {
+  for (const outcome of ['completed', 'failed', 'aborted']) {
+    await t.test(outcome, async (t) => {
+      const { driver, bridge, adapter } = setup();
+      t.after(() => bridge.dispose());
+      const controller = new AbortController();
+      const original = user('u1', 'go');
+      const first = collect(adapter.stream({ sessionId: 's1', messages: [original], signal: controller.signal }));
+      await new Promise((resolve) => setImmediate(resolve));
+      const handle = driver.handles[0];
+      handle.pushUserMessage = () => false;
+      handle.push({ type: 'tool-call', id: 't1', name: 'Bash', input: {} });
+      handle.push({ type: 'step-end' });
+      await first;
+      handle.push({ type: 'tool-result', id: 't1', output: 'ok', isError: false });
+      const messages = [
+        original, assistant(['t1']), tool('t1', 'ok'),
+        user('u2', 'actually use tabs'), user('u3', 'update the examples too'),
+      ];
+      let finished = false;
+      const again = collect(adapter.stream({ sessionId: 's1', messages, signal: controller.signal })).then((chunks) => {
+        finished = true;
+        return chunks;
+      });
+      handle.push({ type: 'text-delta', text: 'Done.' });
+      handle.push({ type: 'step-end', reason: 'stop' });
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual([...bridge.runOf('s1')!.forwarded], ['u1']);
+      assert.equal(finished, false, 'the final assistant step can end before the native turn');
+      assert.equal(driver.started.length, 1);
+
+      if (outcome === 'aborted') {
+        const stopped = assert.rejects(again, /stopped/);
+        controller.abort(new Error('stopped'));
+        await stopped;
+        assert.equal(handle.interrupted, 1);
+        assert.equal(driver.started.length, 1);
+        return;
+      }
+      if (outcome === 'failed') {
+        handle.push({ type: 'turn-end', ok: false, error: harnessError('The model failed.', 'HARNESS_FAILED') });
+        assert.equal(finishOf(await again).reason.failure.code, 'HARNESS_FAILED');
+        assert.equal(driver.started.length, 1);
+        return;
+      }
+
+      handle.push({ type: 'turn-end', ok: true });
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(driver.started.length, 2, 'one turn starts for both pending messages');
+      assert.equal(driver.started[1].resume, 'native-1');
+      assert.equal(driver.started[1].prompt, 'actually use tabs\n\nupdate the examples too');
+      driver.handles[1].push({ type: 'step-end', reason: 'stop' });
+      driver.handles[1].push({ type: 'turn-end', ok: true });
+      assert.equal(finishOf(await again).reason.kind, 'stop');
+      assert.equal(driver.started.length, 2);
+    });
+  }
 });
 
 test('input admitted after the native answer resumes the same session once instead of steering a disposed writer', async () => {

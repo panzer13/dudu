@@ -38,6 +38,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpOffset
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -121,11 +122,12 @@ private fun SheetHandle() {
 fun DuduSheet(dismiss: () -> Unit, containerColor: Color = MaterialTheme.colorScheme.surfaceContainer,
     canDismiss: Boolean = true,
     showsConnectionToast: Boolean = false,
+    cornerRadius: Dp = 28.dp,
     content: @Composable ColumnScope.() -> Unit) {
     val guard = remember { SheetDismissGuard() }
     ModalBottomSheet(
         onDismissRequest = { if (canDismiss && !guard.blocked) dismiss() }, containerColor = containerColor,
-        tonalElevation = 0.dp, shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        tonalElevation = 0.dp, shape = RoundedCornerShape(topStart = cornerRadius, topEnd = cornerRadius),
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true,
             confirmValueChange = { it != SheetValue.Hidden || canDismiss && !guard.blocked }),
         dragHandle = { SheetHandle() },
@@ -280,6 +282,7 @@ internal fun LibraryRowGroup(first: Boolean, last: Boolean, grouped: Boolean, in
 fun Line(title: String, detail: String? = null, icon: Int? = null, danger: Boolean = false,
     enabled: Boolean = true, tag: String = "", leading: @Composable (() -> Unit)? = null,
     trailing: @Composable (() -> Unit)? = null,
+    badge: @Composable (() -> Unit)? = null,
     minHeight: Int = 56,
     onLongClick: (() -> Unit)? = null,
     action: (() -> Unit)? = null) {
@@ -291,8 +294,13 @@ fun Line(title: String, detail: String? = null, icon: Int? = null, danger: Boole
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         if (leading != null) leading() else icon?.let { Glyph(it, size = 21, tint = color) }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(title, color = color, fontSize = 15.sp, lineHeight = 21.sp,
+            if (badge == null) Text(title, color = color, fontSize = 15.sp, lineHeight = 21.sp,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
+            else Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(title, Modifier.weight(1f, fill = false), color = color, fontSize = 15.sp, lineHeight = 21.sp,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                badge()
+            }
             detail?.takeIf(String::isNotBlank)?.let {
                 Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp,
                     lineHeight = 18.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
@@ -458,7 +466,7 @@ fun Confirm(title: String, body: String? = null, actions: Actions, dismiss: () -
 @Composable
 fun DuduConfirmation(title: String, body: String?, enabled: Boolean, dismiss: () -> Unit,
     confirm: () -> Unit, destructive: Boolean = true, error: String? = null, tag: String = "",
-    confirmLabel: String? = null, content: (@Composable ColumnScope.() -> Unit)? = null) {
+    confirmLabel: String? = null, dismissLabel: String? = null, content: (@Composable ColumnScope.() -> Unit)? = null) {
     Dialog(onDismissRequest = { if (enabled) dismiss() },
         properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = enabled,
             dismissOnClickOutside = enabled)) {
@@ -477,7 +485,7 @@ fun DuduConfirmation(title: String, body: String?, enabled: Boolean, dismiss: ()
                     Button(onClick = dismiss, enabled = enabled, modifier = Modifier.weight(1f).heightIn(min = 46.dp),
                         shape = RoundedCornerShape(50), colors = ButtonDefaults.buttonColors(
                             containerColor = MaterialTheme.colorScheme.onSurface.copy(alpha = .08f),
-                            contentColor = MaterialTheme.colorScheme.onSurface)) { Text(stringResource(R.string.cancel)) }
+                            contentColor = MaterialTheme.colorScheme.onSurface)) { Text(dismissLabel ?: stringResource(R.string.cancel)) }
                     Button(onClick = confirm, enabled = enabled,
                         modifier = Modifier.weight(1f).heightIn(min = 46.dp).testTag(tag),
                         shape = RoundedCornerShape(50), colors = ButtonDefaults.buttonColors(
@@ -570,17 +578,20 @@ fun FeatureScreen(route: Route, state: UiState, model: DuduViewModel, openDrawer
     }
 }
 
-fun DuduViewModel.navigateItem(item: JSONObject) {
+fun DuduViewModel.navigateItem(item: JSONObject, onOpen: () -> Unit = {}) {
     val open = item.optJSONObject("open") ?: return
     val title = item.optString("title")
+    val route = navigationRoute(item, state.value.session?.id)
+    if (route?.name == "web" && state.value.textOnly)
+        return toast("Relay 模式下无法打开此页面", ToastKind.Error, millis = 5_000, showsClose = false)
+    onOpen()
     when (open.optString("native")) {
         "assistant" -> state.value.home?.rows?.find { it.id == "assistant" }?.let(::open)
             ?: openSession(null, title, assistant = true)
         "board" -> selectHomeTab(HomeTab.Board)
         else -> {
-            // An entry the phone has no page for, or a conversation's page with no conversation open, says so, as the iPhone's drawer does.
-            val route = navigationRoute(item, state.value.session?.id)
-                ?: return toast(word("手机端暂不支持「{0}」"), ToastKind.Information, args = listOf(title)).also { DuduLog.record("navigation.unsupported") }
+            if (route == null)
+                return toast(word("手机端暂不支持「{0}」"), ToastKind.Information, args = listOf(title)).also { DuduLog.record("navigation.unsupported") }
             if (route.name == "web" && embeddedPageNeedsSession(route.params.optString("page")) && state.value.session == null)
                 return toast(word("先打开一个会话"), ToastKind.Information)
             DuduLog.record("navigation.open", state = route.name)

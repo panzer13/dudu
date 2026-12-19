@@ -4,20 +4,22 @@ import { localized } from './lib/locale.mjs';
 import { compileDiagnostics } from './lib/diagnostics.mjs';
 import { TEXT as CONNECTOR_TEXT } from '../../assistant/connectors/text.mjs';
 
-// Owner-approved color names, 2026-11-10. Keep these exact reviewed names in both
-// locales until English names are reviewed too; Color and Default already exist.
+// Owner-approved Chinese color names, 2026-11-10.
 const NEEDS_YOU_COLORS = {
   mist: '雾蓝', indigo: '靛蓝', teal: '青绿', mauve: '灰紫', 'rose-gray': '玫瑰灰', slate: '蓝灰', gold: '金色',
   blue: '亮蓝', violet: '电光紫', orange: '鲜橙', rose: '玫红', green: '墨绿', graphite: '石墨黑',
 };
 
 // Current-conversation find proposal approved by the owner, 2026-11-17.
-// Keep the reviewed Chinese wording in both locales until English wording is reviewed.
 const CONVERSATION_FIND = { label: '搜索当前会话', empty: '无匹配', previous: '上一处', next: '下一处' };
 
 const en = {
-  conversationFind: CONVERSATION_FIND,
-  needsYouColors: NEEDS_YOU_COLORS,
+  codexSpeed: { standard: 'Standard', priority: 'Fast', ultrafast: 'Ultrafast' },
+  conversationFind: { label: 'Search this conversation', empty: 'No matches', previous: 'Previous match', next: 'Next match' },
+  needsYouColors: {
+    mist: 'Mist blue', indigo: 'Indigo', teal: 'Teal', mauve: 'Mauve', 'rose-gray': 'Rose gray', slate: 'Slate', gold: 'Gold',
+    blue: 'Bright blue', violet: 'Electric violet', orange: 'Bright orange', rose: 'Rose', green: 'Forest green', graphite: 'Graphite black',
+  },
   // Scheduled-task modal design approved by the owner, 2026-11-10.
   // NEW: targets.new/existing, kinds.weekly/monthly/interval/cron, delivery.delivering/failed/uncertain await review (docs/issues-ui-wording.md).
   // NEW (2026-11-11): runFailed, in front of the reason when a run of a task of 嘟嘟 failed (its line in 嘟嘟's conversation); it awaits the owner's review. 嘟嘟 as a provider is the brand word, not a new one.
@@ -76,7 +78,7 @@ const en = {
     completed: { all: 'All', day: 'Past day', week: 'Past week', month: 'Past month', none: 'None' },
     listOptions: 'List options', showEmptyGroups: 'Show empty groups',
     boardOptions: 'Board options', showEmptyColumns: 'Show empty columns',
-    properties: 'Display properties',
+    properties: 'Properties',
     property: { id: 'ID', status: 'Status', agent: 'Agent', priority: 'Priority', project: 'Project', labels: 'Labels', dueDate: 'Due date', source: 'Source', created: 'Created', updated: 'Updated' },
     reset: 'Reset',
   },
@@ -128,6 +130,7 @@ const en = {
   newIssue: {
     title: 'New issue', description: 'Create an issue with a title and an optional description.', titlePlaceholder: 'Issue title', briefPlaceholder: 'Add description…',
     cancel: 'Cancel', create: 'Create issue', failed: 'Could not create the issue',
+    discardTitle: 'Discard draft', discardBody: 'This draft will be cleared', keep: 'Continue', discard: 'Discard',
   },
   // NEW: ticking rows for a bulk change, and the bar that appears.
   bulk: { toolbar: 'Bulk actions', selected: (count) => `${count} selected`, clear: 'Clear selection', select: (label) => `Select ${label}`, selectAll: 'Select all' },
@@ -175,6 +178,7 @@ const en = {
   // The dashboard. "Edit layout", "Add widget", "Restore default" and "Done" are the design's words; the rest is mine (NEW).
   dashboard: {
     menu: 'Dudu menu', // NEW
+    updatePlugin: 'Update', updatingPlugin: 'Updating',
     editLayout: 'Edit layout', editHint: 'Drag to move, pull an edge to resize', addWidget: 'Add widget', restoreDefault: 'Restore default', done: 'Done', // the hint is the design's line
     settings: 'Settings', board: 'Dashboard', remove: 'Remove widget', addTitle: 'Add widget', addDescription: 'Pick a widget to put on the dashboard.', added: 'Added',
     searchWidgets: 'Search widgets', fullWidth: 'Full width', fullHeight: 'Full height', // design/ui.html gallery; Chinese translations await review; Full height is NEW (2026-11-01)
@@ -198,7 +202,7 @@ const en = {
     setParent: 'Set parent issue…', removeParent: 'Remove parent', searchParent: 'Search issues…', progress: (done, total) => `${done}/${total}`, noMatch: 'No issues found',
     createFailed: 'Could not create the sub-issue',
   },
-  newIssue2: { more: 'More', parent: 'Parent issue' },
+  newIssue2: { more: 'More', parent: 'Parent issue', searchModels: 'Search models' },
   // NEW: Linear's Copy submenu (2026-11-05): the words are Linear's; what each puts on the clipboard is in issues/copy.js.
   copy: {
     menu: 'Copy', title: 'Copy title', markdown: 'Copy issue as Markdown', everything: 'Copy everything as Markdown', branch: 'Copy git branch name', prompt: 'Copy as prompt', duplicate: 'Make a copy…',
@@ -270,7 +274,7 @@ const en = {
     statuses: {
       title: 'Status', name: 'Name', description: 'Description', color: 'Color', create: 'Create', add: (category) => `Add status to ${category}`,
       // Owner approved the Chinese preview on 2026-11-10; English wording awaits review.
-      icon: '状态图标', progress: '完成度',
+      icon: 'Status icon', progress: 'Progress',
       options: 'Status options', reorder: 'Reorder', moveUp: 'Move up', moveDown: 'Move down', makeDefault: 'Set as default', moveIssues: 'Move issues to',
       categories: { backlog: 'Backlog', unstarted: 'Unstarted', started: 'Started', completed: 'Completed', canceled: 'Canceled' },
       errors: {
@@ -298,7 +302,7 @@ const en = {
     connectorsPage: {
       addCustom: 'Add custom connector', addLabel: 'Connector', search: 'Search', back: 'Back',
       views: { available: 'Available', connected: 'Connected' },
-      groups: { here: 'Discovered', work: 'Work', projects: 'Projects', dev: 'Development', web: 'Web' }, // NEW: Projects and Web (the owner's list of 2026-11-06); Discovered (2026-11-23)
+      groups: { here: 'Discovered', work: 'Work', projects: 'Projects', dev: 'Development', 'ai-native': 'AI Native', web: 'Web' }, // NEW: Projects and Web (the owner's list of 2026-11-06); Discovered (2026-11-23); AI Native (2026-12-02, the owner's own words, kept in English in both locales)
       connect: 'Connect', authorize: 'Authorize', disconnect: 'Disconnect',
       // NEW (2026-11-23): the connectors page after Muse's (.local/designs/connectors-muse-2026-11-23); the Chinese is the owner's approved wording, the English awaits review.
       sheet: {
@@ -398,7 +402,8 @@ const en = {
     actions: { tasks_create: 'Task created', tasks_update: 'Task updated', tasks_pause: 'Task paused', tasks_resume: 'Task resumed', tasks_duplicate: 'Task duplicated', tasks_run: 'Run now', tasks_delete: 'Task deleted', issues_add: 'Issue added', issues_update: 'Issue updated', issues_assign: 'Issue assigned', issues_complete: 'Issue completed', issues_cancel: 'Issue canceled', memory_remember: 'Remembered', memory_forget: 'Forgotten', connector_register: 'Connector added', collector_register: 'Collector added', dashboard_add: 'Widget added', dashboard_remove: 'Widget removed', dashboard_reset: 'Layout restored' },
   },
   attachments: { download: 'Download', copyImage: 'Copy image', copyLink: 'Copy link' }, // NEW: issue attachment controls, pending wording review
-  issuePin: { on: '置顶', off: '取消置顶' }, // Owner-supplied wording; no unreviewed English translation.
+  issuePin: { on: 'Pin', off: 'Unpin' },
+  handoff: { pending: 'Context handoff pending', done: 'Context handoff', switchTitle: 'Switch agent', switchBody: 'Switching agents triggers a context handoff', confirm: 'Confirm' }, // NEW: T3 Code's two rows: before the next message (at the end of the conversation) and above the message that carried it
   noAgent: 'No agent',
   today: 'Today',
   // NEW: the hint shown when the mouse rests on a due date (the doc asks for date and days left or overdue).
@@ -432,12 +437,21 @@ const en = {
     guideInstallBefore: 'On iOS, search the App Store for “', guideAppName: 'Dudu - Multi-Agent Assistant',
     guideInstallAfter: '”, or install the latest version through TestFlight. On Android, install the apk from GitHub Release.',
     guideOpen: 'Open Dudu and tap “Scan pairing code”', guideScan: 'Tap “Generate QR code” at the top right and scan it with Dudu',
-    guideNetwork: 'When the phone and the computer are on the same network, pair over the LAN address; otherwise add a public address under “Connection addresses” first.',
+    guideNetwork: 'When the phone and the computer are on the same network, pair over the LAN address; otherwise add a public address under “Connection addresses” first, or turn on Relay.',
     scanHint: 'Tap “Scan pairing code” and point it at the QR code below',
+    // NEW (2026-12-09, updated 2026-12-10): Relay, the card of Phone control that lets the phone reach this computer from any network (docs/relay.md). The Chinese is approved by the owner
+    // (`.local/designs/relay-desktop-confirm-2026-12-10/boards/board-v4.png`), the English is the agent's. Its address is not shown anywhere.
+    relay: 'Relay', relayIntro: 'A free relay server that lets the phone connect to Dudu on this computer at any time',
+    relayConnecting: 'Connecting…', relayConnected: 'Connected',
+    relayConfirmTitle: 'Turn on Relay?', relayConfirmBody: 'Data goes via Dudu’s relay server. Text only, no images or videos',
+    relayTurnOn: 'Turn on',
+    // NEW (2026-12-10): delete confirmation for manually added connection addresses in Phone control (`.local/designs/public-address-delete-2026-12-10/boards/board-v1.png`, option B; Chinese title and body approved).
+    removeRouteTitle: 'Confirm deletion', removeRouteBody: (address) => `Remove ${address}`,
   },
 };
 
 const zh = {
+  codexSpeed: { standard: 'Standard', priority: 'Fast', ultrafast: 'Ultrafast' },
   conversationFind: CONVERSATION_FIND,
   needsYouColors: NEEDS_YOU_COLORS,
   tasks: {
@@ -478,7 +492,7 @@ const zh = {
     reverse: (what) => `反转${what}`, recency: '已完成事项按最近更新排序', completedIssues: '已完成事项',
     completed: { all: '全部', day: '过去一天', week: '过去一周', month: '过去一个月', none: '不显示' },
     listOptions: '列表选项', showEmptyGroups: '显示空分组', boardOptions: '看板选项', showEmptyColumns: '显示空列',
-    properties: '显示属性', property: { id: '编号', status: '状态', agent: '智能体', priority: '优先级', project: '项目', labels: '标签', dueDate: '截止日期', source: '来源', created: '创建时间', updated: '更新时间' }, reset: '重置',
+    properties: '属性', property: { id: '编号', status: '状态', agent: '智能体', priority: '优先级', project: '项目', labels: '标签', dueDate: '截止日期', source: '来源', created: '创建时间', updated: '更新时间' }, reset: '重置',
   },
   collapse: (name) => `折叠${name}`, expand: (name) => `展开${name}`,
   detail: {
@@ -515,7 +529,11 @@ const zh = {
     sessionDropped: '指定的会话不可用，已开启新会话',
     urgentNeedsRule: 'TRIAGE.md 没有紧急规则，优先级按影响和工作量判断。', // NEW
   },
-  newIssue: { title: '新建事项', description: '填写标题，可补充描述。', titlePlaceholder: '事项标题', briefPlaceholder: '添加描述…', cancel: '取消', create: '创建事项', failed: '事项没能创建' },
+  newIssue: {
+    title: '新建事项', description: '填写标题，可补充描述。', titlePlaceholder: '事项标题', briefPlaceholder: '添加描述…',
+    cancel: '取消', create: '创建事项', failed: '事项没能创建',
+    discardTitle: '放弃创建', discardBody: '内容将被清空', keep: '继续', discard: '放弃',
+  },
   bulk: { toolbar: '批量操作', selected: (n) => `已选 ${n} 条`, clear: '取消选择', select: (label) => `选择 ${label}`, selectAll: '全选' },
   toast: {
     markedDone: '已标记为完成', status: (name) => `状态已改为${name}`, priority: (name) => `优先级已改为${name}`,
@@ -549,6 +567,7 @@ const zh = {
   },
   addTo: (name) => `在${name}中新建事项`, lane: { options: '列选项', collapse: '折叠列', expand: '展开列' },
   dashboard: {
+    updatePlugin: '更新', updatingPlugin: '正在更新',
     menu: '嘟嘟菜单', // NEW
     editLayout: '编辑版面', editHint: '拖动移动，拉边调整大小', addWidget: '添加小组件', restoreDefault: '恢复默认', done: '完成', settings: '设置', board: '仪表盘',
     remove: '移除小组件', addTitle: '添加小组件', addDescription: '选择要放到仪表盘上的小组件。', added: '已添加', add: '添加', source: (name) => `来自 ${name}`,
@@ -572,7 +591,7 @@ const zh = {
     setParent: '设置父事项…', removeParent: '移除父事项', searchParent: '搜索事项…', progress: (done, total) => `${done}/${total}`, noMatch: '没有找到事项',
     createFailed: '子事项没能创建',
   },
-  newIssue2: { more: '更多', parent: '父事项' },
+  newIssue2: { more: '更多', parent: '父事项', searchModels: '搜索模型' },
   // NEW: 复制菜单（2026-11-05，参照 Linear），待主人审核。
   copy: {
     menu: '复制', title: '复制标题', markdown: '复制事项为 Markdown', everything: '复制全部内容为 Markdown', branch: '复制 Git 分支名', prompt: '复制为提示词', duplicate: '复制一份…',
@@ -652,7 +671,7 @@ const zh = {
     connectorsPage: {
       addCustom: '添加自定义连接器', addLabel: '连接器', search: '搜索', back: '返回',
       views: { available: '可用', connected: '已连接' },
-      groups: { here: '发现', work: '办公', projects: '项目', dev: '开发', web: '网页' }, // NEW: 项目、网页（主人 2026-11-06 点头的那份清单里的组名）；发现（主人 2026-11-23）
+      groups: { here: '发现', work: '办公', projects: '项目', dev: '开发', 'ai-native': 'AI Native', web: '网页' }, // NEW: 项目、网页（主人 2026-11-06 点头的那份清单里的组名）；发现（主人 2026-11-23）；AI Native（主人 2026-12-02 原话，两种语言都保留英文）
       connect: '连接', authorize: '授权', disconnect: '断开',
       // 主人 2026-11-23 审过的连接器新流程的字（见英文那边的说明）
       sheet: {
@@ -730,6 +749,7 @@ const zh = {
       memory_remember: '已记录', memory_forget: '已忘记', connector_register: '已添加连接器', collector_register: '已添加收集器', dashboard_add: '已添加小组件', dashboard_remove: '已移除小组件', dashboard_reset: '已恢复版面' },
   },
   issuePin: { on: '置顶', off: '取消置顶' },
+  handoff: { pending: '待交接', done: '已交接', switchTitle: '切换智能体', switchBody: '切换智能体会触发会话交接', confirm: '确认' }, // the owner's words (2026-12-09: 「嘟嘟也区分待交接已交接」)
   noAgent: '未分配', today: '今天', dueIn: (n) => `${n} 天后`, overdue: (n) => `逾期 ${n} 天`, empty: '没有事项', loadFailed: '事项没能加载', retry: '重试',
   shell: {
     unavailable: '连接暂时不可用。', reading: '正在读取连接配置…', loading: '正在读取…', busy: '处理中…', phone: '手机控制',
@@ -747,8 +767,15 @@ const zh = {
     guideInstallBefore: 'iOS 在 App Store 搜索「', guideAppName: 'Dudu-多智能体协作助手',
     guideInstallAfter: '」，也可以通过 TestFlight 安装最新版；安卓从 GitHub Release 安装 apk。',
     guideOpen: '打开嘟嘟，点「扫描配对码」', guideScan: '点右上角的「生成二维码」，用嘟嘟扫描',
-    guideNetwork: '手机和电脑在同一个网络时，用内网地址配对；不在同一个网络，请先在「连接地址」里添加公网地址。',
+    guideNetwork: '手机和电脑在同一个网络时，用内网地址配对；不在同一个网络，请先在「连接地址」里添加公网地址，或开启 Relay。',
     scanHint: '点「扫描配对码」，对准下面的二维码',
+    // NEW (2026-12-09, updated 2026-12-10), see the English
+    relay: 'Relay', relayIntro: '免费中继服务器，让手机可以随时连接到这台电脑的 Dudu',
+    relayConnecting: '正在连接…', relayConnected: '已连接',
+    relayConfirmTitle: '确认开启', relayConfirmBody: '数据将经过 Dudu 的中继服务器，只支持文字，不支持图片和视频',
+    relayTurnOn: '开启',
+    // NEW (2026-12-10), see the English
+    removeRouteTitle: '确认删除', removeRouteBody: (address) => `将移除 ${address}`,
   },
 };
 

@@ -85,7 +85,7 @@ fun IssueContextMenu(panel: Panel.Actions, state: UiState, model: DuduViewModel)
                                         model.navigate(Route("issue", issue.title, issue.id.toString()))
                                     }
                                 } else ContextAction(issuePropertyTitle(property), issuePropertyIcon(property),
-                                    enabled && (issue.agent == null || property !in listOf(IssueProperty.Agent, IssueProperty.Project)),
+                                    enabled && (issue.agent == null || property != IssueProperty.Project),
                                     "issue-${property.name.lowercase()}") { model.show(Panel.EditIssue(issue, property)) }
                             }
                             // Sub-issues do not nest: a sub-issue has no "add sub-issue".

@@ -1,3 +1,4 @@
+import { modelBadge } from './model-badge.mjs';
 import { nativeLabels, nativeLocale, nativeText } from './native-locale.mjs';
 // 嘟嘟's own settings for the phone, drawn by the app itself (owner, 2026-11-07: "嘟嘟自己的设置不用 webview 用原生实现"). The plugin describes a page, the app draws it with its own controls, and what the
 // person changes goes back here: the actions are the desktop interface's (`assistant/settings`, `issues/status-update`, `collectors/add`…), the same list the web pages were allowed
@@ -46,6 +47,9 @@ const RULE_TITLES = nativeLabels({ 'TRIAGE.md': '影响、工作量和截止', '
 const KIND_WORDS = { prompt: 'Prompt', mcp: 'MCP' };
 const GROUP_ORDER = ['here', 'work', 'projects', 'dev', 'web'];
 const GROUP_NAMES = nativeLabels({ here: '这台电脑', work: '办公', projects: '项目', dev: '开发', web: '网页' });
+// Tools built for an agent to drive a GUI (ego lite, Cua Driver), not a service a person signs into: desktop-only (owner, 2026-12-02, "只放在电脑端吧"). Left out of
+// GROUP_ORDER and GROUP_NAMES too, so a phone never draws a row for them even if a future change stops skipping unlisted groups.
+const DESKTOP_ONLY_GROUPS = new Set(['ai-native']);
 const VERB_WORDS = nativeLabels({ authorize: '授权', cancel: '取消', retry: '重试' });
 const VERB_GLYPHS = { authorize: 'key-round', cancel: 'x', retry: 'rotate-cw' };
 const NOT_CONNECTED = new Set(['needs-auth', 'waiting', 'needs-login', 'missing', 'error']);
@@ -145,7 +149,7 @@ const FIELDS = {
   'assistant/settings': { settings: { deepSleep: true } },
   'assistant/conversation-settings': {
     model: { provider: true, model: true, reasoningEffort: true }, settings: { permission: true }, permissions: { value: true, name: true },
-    groups: { id: true, name: true, models: { id: true, name: true, reasoning: { efforts: { id: true, name: true }, defaultEffort: true } } },
+    groups: { id: true, name: true, models: { id: true, name: true, badge: true, reasoning: { efforts: { id: true, name: true }, defaultEffort: true } } },
   },
   'issues/statuses': { counts: true, statuses: { id: true, name: true, description: true, color: true, category: true, type: true, isDefault: true, archived: true, iconProgress: true } },
   // `how`, `trying`, `from`, `fresh`, `state.url` and `attempts` (2026-11-23) are for the connectors page of the apps after 0.1.1; an older app reads none of them.
@@ -180,7 +184,8 @@ function shape(value, spec) {
 const READS = {
   general: () => [['assistant/state'], ['assistant/conversation-settings'], ['assistant/settings']],
   statuses: () => [['issues/statuses']],
-  connectors: (target) => (target === 'add' ? [] : String(target ?? '').startsWith('connector:') ? [['connectors/list']] : [['connectors/catalog'], ['connectors/list']]),
+  // A connector's detail page needs the catalog too now (2026-12-02): to know whether it is one built for an agent to drive, hidden on the phone whether connected or not.
+  connectors: (target) => (target === 'add' ? [] : [['connectors/catalog'], ['connectors/list']]),
   providers: () => [['providers/state']],
   collectors: (target) => [['collectors/list'], ['connectors/list'], ...(/^(?:edit:|add$)/u.test(target ?? '') ? [] : [['dispatch/state', {}, true]])],
   rules: () => [['rules/get']],
@@ -192,10 +197,30 @@ const READS = {
 };
 
 export function createNativeSettings({ call }) {
+  /** The raw connectors/catalog answer's items, by id, with the group each is in (before any filtering, for connectors/list's own lookup below). */
+  async function rawCatalogGroups() {
+    const answer = await call('connectors/catalog', {});
+    if (!answer || answer.status !== 200 || !isRecord(answer.body)) throw new Error('connectors/catalog');
+    return new Map((answer.body.groups ?? []).flatMap((group) => (group.items ?? []).map((item) => [item.id, group.id])));
+  }
+
   /** The plugin's own answer to an action of the desktop interface; one that did not answer is a failure the page says. */
   async function ask(action, body = {}) {
     const answer = await call(action, body);
     if (!answer || answer.status !== 200 || !isRecord(answer.body)) throw new Error(action);
+    // A tool built for an agent to drive, not a service a person signs into (owner, 2026-12-02, "只放在电脑端吧"): kept off the
+    // phone here, the one place every reader of these two actions goes through (settings.page's own builder below, and
+    // settings.data's generic dataOf), so neither can show one, connected or not, without this filter being bypassed too.
+    if (action === 'connectors/catalog') {
+      return { ...answer.body, groups: (answer.body.groups ?? []).filter((group) => !DESKTOP_ONLY_GROUPS.has(group.id)),
+        trying: (answer.body.trying ?? []).filter((item) => !DESKTOP_ONLY_GROUPS.has(item.group)) };
+    }
+    if (action === 'connectors/list') {
+      // A reader of connectors/list alone (collectors' pages, which only look up a connector by id) must not break when
+      // this extra lookup does: filtering out an agent-driven tool is a nicety here, not something to fail the page over.
+      const groupOf = await rawCatalogGroups().catch(() => new Map());
+      return { ...answer.body, connectors: (answer.body.connectors ?? []).filter((connector) => !DESKTOP_ONLY_GROUPS.has(groupOf.get(connector.from))) };
+    }
     return answer.body;
   }
 
@@ -221,7 +246,7 @@ export function createNativeSettings({ call }) {
       })] },
       { header: nativeText('嘟嘟 · 默认'), rows: [
         { id: 'model', kind: 'choice', title: nativeText('模型'), selected: current ? JSON.stringify([current.provider, current.id]) : '', act: { name: 'conversation', args: { field: 'model' } },
-          options: models.map((model) => ({ id: JSON.stringify([model.provider, model.id]), title: model.name, ...((conversation.groups ?? []).length > 1 ? { subtitle: model.group } : {}) })) },
+          options: models.map((model) => ({ id: JSON.stringify([model.provider, model.id]), title: model.name, ...((conversation.groups ?? []).length > 1 ? { subtitle: model.group } : {}), ...modelBadge(model.badge) })) },
         ...(efforts.length ? [{ id: 'effort', kind: 'choice', title: nativeText('推理等级'), selected: conversation.model?.reasoningEffort ?? current.reasoning.defaultEffort ?? '', act: { name: 'conversation', args: { field: 'effort' } },
           options: [...(!current.reasoning.defaultEffort ? [{ id: '', title: nativeText('默认') }] : []), ...efforts.map((item) => ({ id: item.id, title: item.name }))] }] : []),
         { id: 'permission', kind: 'choice', title: nativeText('访问模式'), selected: conversation.settings?.permission ?? '', act: { name: 'conversation', args: { field: 'permission' } },
@@ -372,8 +397,8 @@ export function createNativeSettings({ call }) {
 
   async function connectors(target, context = {}) {
     if (target === 'add') return customConnector();
-    const detail = String(target ?? '').startsWith('connector:');
-    const [catalog, list] = await Promise.all([detail ? {} : ask('connectors/catalog'), ask('connectors/list')]);
+    // ask() already leaves out a tool built for an agent to drive (ai-native), connected or not: both reads go through it.
+    const [catalog, list] = await Promise.all([ask('connectors/catalog'), ask('connectors/list')]);
     const connected = list.connectors ?? [];
     const [kind, ...rest] = String(target ?? '').split(':');
     if (kind === 'connector') {
@@ -411,7 +436,7 @@ export function createNativeSettings({ call }) {
     if (working.length) sections.push({ header: nativeText('已连接'), rows: working.map(connectorRow) });
     if (unconnected.length) sections.push({ header: nativeText('可用'), rows: unconnected.map(connectorRow) });
     const groups = new Map((catalog.groups ?? []).map((group) => [group.id, group]));
-    for (const id of [...GROUP_ORDER, ...[...groups.keys()].filter((key) => !GROUP_ORDER.includes(key))]) {
+    for (const id of [...GROUP_ORDER, ...[...groups.keys()].filter((key) => !GROUP_ORDER.includes(key) && !DESKTOP_ONLY_GROUPS.has(key))]) {
       const group = groups.get(id);
       if (!group?.items?.length) continue;
       sections.push({ header: GROUP_NAMES[id] ?? id, rows: group.items.map((item) => row({
@@ -682,7 +707,12 @@ export function createNativeSettings({ call }) {
   async function dataOf(sectionName, target) {
     const entries = await Promise.all(READS[sectionName](target).map(async ([action, body = {}, optional = false]) => {
       const answer = optional ? await ask(action, body).catch(() => ({})) : await ask(action, body);
-      return [action, shape(answer, FIELDS[action])];
+      const values = shape(answer, FIELDS[action]);
+      // A model's badge goes to the app in the one shape of every form (the text, its Chinese entry, a tone), not as DSH's translation table.
+      if (action === 'assistant/conversation-settings' && Array.isArray(values.groups)) {
+        values.groups = values.groups.map((group) => ({ ...group, models: (group.models ?? []).map(({ badge, ...model }) => ({ ...model, ...modelBadge(badge) })) }));
+      }
+      return [action, values];
     }));
     return Object.fromEntries(entries);
   }

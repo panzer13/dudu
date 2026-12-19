@@ -218,6 +218,21 @@ test('a connector that has not connected is listed among the available ones, not
   assert.deepEqual(idsUnder('可用'), ['g1', 's1']);
 });
 
+test('a tool built for an agent to drive, not a service a person signs into, is not drawn on the phone at all (owner, 2026-12-02, "只放在电脑端吧"): not in its catalog group, not once connected, connected or not', async () => {
+  const settings = createNativeSettings({ call: async (action: string) => ({ status: 200, body: action === 'connectors/list'
+    ? { outcome: 'success', connectors: [
+      { id: 'n1', name: 'Notion', state: undefined, about: { kind: 'remote', host: 'mcp.notion.com' }, from: 'notion' },
+      { id: 'c1', name: 'Cua Driver', state: undefined, about: { kind: 'local' }, from: 'cua' },
+      { id: 'e1', name: 'ego lite', state: { status: 'error', message: 'not found' }, about: { kind: 'local' }, from: 'ego' }] }
+    : { outcome: 'success', groups: [
+      { id: 'ai-native', items: [{ id: 'cua', name: 'Cua Driver', icon: 'cua', line: 'x', how: 'local' }, { id: 'ego', name: 'ego lite', icon: 'ego', line: 'x', how: 'cli' }] },
+    ] } }) });
+  const page = (await settings.dispatch('settings.page', { section: 'connectors' })).page;
+  const ids = page.sections.flatMap((one: any) => one.rows ?? []).map((row: any) => row.id);
+  assert.deepEqual(ids, ['add', 'n1']);
+  assert.equal((await settings.dispatch('settings.page', { section: 'connectors', target: 'connector:c1' })).page.sections.length, 0, 'the detail page of a hidden one is empty too');
+});
+
 test('settings.data hands an app the values of every page: the same page comes out of nothing but them, and nothing a page never reads leaves the plugin', async () => {
   // Answers richer than the others, with fields no page reads (the plugin's own state folder, a secret, a rule file of nobody's page).
   const full: Record<string, any> = {

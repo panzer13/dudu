@@ -10,8 +10,6 @@ import { Triangle } from './icons.jsx';
 
 const ISSUES = { fields: FILTER_FIELDS, rows: FILTER_ROWS, groups: FILTER_GROUPS, first: 'status' };
 
-const Kbd = ({ children }) => <kbd className="ml-auto rounded border bg-muted px-1.5 text-xs text-muted-foreground">{children}</kbd>;
-
 export function CheckBox({ on }) {
   return on
     ? <span className="flex size-4 shrink-0 items-center justify-center rounded-[4px] border border-primary bg-primary text-primary-foreground shadow-xs"><Check className="size-3.5" aria-hidden="true" /></span>
@@ -55,7 +53,7 @@ function FilterOptions({ row, sections, fields, filter, onToggle, inputRef, onBa
 }
 
 /**
- * Linear's filter menu, as designed: a box to find a field, the fields (each opens its options in a second menu beside it),
+ * The filter menu: the fields (each opens its options in a second menu beside it),
  * and the options with checkboxes and counts. The field that is highlighted, by pointer or by the arrow keys, is the one whose
  * options are showing. `anchor` is the button that opened it ({ element, align }). `schema` is what the filter holds ({ fields, rows, groups, first });
  * the Collector widget brings its own.
@@ -77,23 +75,41 @@ export function FilterMenu({ open, anchor, onOpenChange, filter, counts, facets,
   optionsAnchor.current = rows.current[hot] ?? null;
   const buttonAnchor = useRef(null);
   buttonAnchor.current = anchor?.element ?? null;
-  const fieldInput = useRef(null);
+  const fieldMenu = useRef(null);
   const menu = useRef(null);
+  const optionsMenu = useRef(null);
   const optionsInput = useRef(null);
+  const tabbing = useRef(false);
+  const rememberTab = (event) => {
+    if (event.key !== 'Tab') return;
+    tabbing.current = true;
+    requestAnimationFrame(() => { tabbing.current = false; });
+  };
+  const keepFilterFocus = (event) => {
+    const { target, relatedTarget } = event.detail.originalEvent;
+    // A conversation that finishes loading may autofocus its native editor while the filters are in use.
+    if (tabbing.current || !target?.closest?.('.dudu-host-conversation [contenteditable="true"]')
+      || !(menu.current?.contains(relatedTarget) || optionsMenu.current?.contains(relatedTarget))) return;
+    event.preventDefault();
+    relatedTarget.focus({ preventScroll: true });
+  };
   return (
     <Popover open={open} onOpenChange={onOpenChange}>
       <PopoverAnchor virtualRef={buttonAnchor} />
       <PopoverContent
         ref={menu}
         align={anchor?.align ?? 'end'} className="w-[232px]" aria-label={T.addFilter}
+        onOpenAutoFocus={(event) => { event.preventDefault(); fieldMenu.current?.focus(); }}
         onCloseAutoFocus={(event) => { event.preventDefault(); anchor?.element?.focus(); }}
+        onKeyDownCapture={rememberTab}
+        onFocusOutside={keepFilterFocus}
       >
-        <Command value={hot} onValueChange={setHot} onKeyDown={(event) => { if (event.key === 'ArrowRight') { event.preventDefault(); optionsInput.current?.focus(); } }}>
-          <CommandInput ref={fieldInput} placeholder={T.addFilter} aria-label={T.addFilter}><Kbd>F</Kbd></CommandInput>
+        <Command ref={fieldMenu} tabIndex={-1} className="outline-hidden" shouldFilter={false} value={hot} onValueChange={setHot}
+          onKeyDown={(event) => { if (event.key === 'ArrowRight') { event.preventDefault(); optionsInput.current?.focus(); } }}>
           <CommandList>
             {schema.groups.map((group, index) => (
               <Fragment key={index}>
-                <CommandSeparator />
+                {index > 0 && <CommandSeparator />}
                 {group.map((key) => (
                   <CommandItem key={key} value={key} keywords={[schema.rows[key].name]} ref={(element) => { rows.current[key] = element; }}>
                     {schema.rows[key].rowIcon}
@@ -117,13 +133,14 @@ export function FilterMenu({ open, anchor, onOpenChange, filter, counts, facets,
           <Popover open onOpenChange={(next) => { if (!next) onOpenChange(false); }}>
             <PopoverAnchor virtualRef={optionsAnchor} />
             <PopoverContent
+              ref={optionsMenu}
               side="left" align="start" alignOffset={-8} sideOffset={8} className="w-[232px]" aria-label={row.name}
               onOpenAutoFocus={(event) => event.preventDefault()}
               onFocusOutside={(event) => event.preventDefault()}
               onPointerDownOutside={(event) => { if (menu.current?.contains(event.target)) event.preventDefault(); }}
             >
               <FilterOptions
-                row={row} fields={schema.fields} filter={filter} inputRef={optionsInput} onToggle={onToggle} onBack={() => fieldInput.current?.focus()}
+                row={row} fields={schema.fields} filter={filter} inputRef={optionsInput} onToggle={onToggle} onBack={() => fieldMenu.current?.focus()}
                 sections={row.fields.map((key) => ({ key, options: schema.fields[key].options({ counts, facets }) }))}
               />
             </PopoverContent>

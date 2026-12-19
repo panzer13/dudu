@@ -19,6 +19,8 @@ const size = { anyOf: [{ type: 'integer', minimum: 1 }, { const: 'fill' }] };
 const unavailable = () => ({ outcome: 'error', code: 'unavailable' });
 const fail = (code) => { throw Object.assign(new Error(code), { code }); };
 const taskRun = (exec) => exec?.agent?.session?.id?.startsWith('dudu-assistant-task-') === true;
+const unavailableInTask = (operation, exec) => taskRun(exec)
+  && (operation.startsWith('tasks/') || operation === 'plugin-update/install');
 
 /** Validate the discovered operation, including nested fields; the outer tool deliberately has only one generic arguments slot. */
 export function matchesSchema(value, schema) {
@@ -119,6 +121,11 @@ export function createAssistantCapabilities({ assistant, assignment, issues, das
   for (const action of DASHBOARD_ACTIONS) add(`dashboard/${action}`, dashboardSchemas[action],
     `The dashboard interface's ${action} operation. Only change the layout when the owner requests it; get includes widget declarations and undo.`,
     (args) => action === 'set' ? dashboard.set(args.layout, args) : action === 'catalog' ? dashboard.catalog(args.widgets) : dashboard[action](args));
+  add('plugin-update/check', object(), 'Check for an update to Dudu through the current DSH profile’s plugin manager.',
+    (args, exec) => assignment.pluginUpdates?.('check', args, exec) ?? unavailable());
+  add('plugin-update/install', object({ version: { ...text, minLength: 1, maxLength: 128 } }, ['version']),
+    'Start the exact Dudu plugin update offered by plugin-update/check, only when the owner explicitly asks to install it now. DSH manages installation and may reload Dudu before the operation settles.',
+    (args, exec) => assignment.pluginUpdates?.('install', args, exec) ?? unavailable());
   add('projects/list', object(), 'List the existing project folders.', async () => assignment.projects?.list() ?? { outcome: 'success', projects: await dsh.projects() });
   add('projects/create', object({ path: text, name: text, createDirectory: boolean }, ['path']),
     'Add the project folder the owner chose, through DSH’s workspace registry. Create a directory only when explicitly requested.',
@@ -178,6 +185,9 @@ export function createAssistantCapabilities({ assistant, assignment, issues, das
   add('sessions/models', object(), 'Read the models and reasoning levels actually available in DSH.', () => assignment.sessionOperations?.models() ?? dsh.models());
   add('sessions/catalog', object(), 'Read the actual configured models, reasoning levels, permission options and agent presets before selecting one.',
     (args) => assignment.sessionOperations?.execute('catalog', args) ?? unavailable());
+  add('sessions/plan-review', object({ session, callId: text, decision: { type: 'string', enum: ['allow', 'deny'] } }, ['session', 'callId', 'decision']),
+    'Accept or dismiss the exact pending plan from sessions/questions, as explicitly directed by the owner. Allow starts executing the plan. Deny returns to the conversation so the owner can request changes.',
+    (args) => assignment.sessionOperations?.execute('plan-review', args) ?? unavailable());
   add('sessions/create', object({ cwd: text, title: text, workspaceTitle: text }, ['cwd']), 'Create a blank DSH conversation in the owner-selected project folder. Does not create an issue or send a message.',
     (args) => dsh.createSession(args));
   for (const [action, parameters] of Object.entries({
@@ -200,6 +210,9 @@ export function createAssistantCapabilities({ assistant, assignment, issues, das
     } }, ['session', 'callId', 'answers']),
   })) add(`sessions/${action}`, parameters, `The conversation interface's ${action} operation. Use the actual session, model, queue item or job id; never infer completion from acceptance.`,
     (args, exec) => assignment.sessionOperations?.execute(action, args, exec) ?? unavailable());
+  add('sessions/codex-speed', object({ session, model: text, tier: { type: 'string', enum: ['standard', 'priority', 'ultrafast'] } }, ['session', 'model']),
+    'Read the current ChatGPT model’s offered speed tiers. Set an offered tier or standard only when requested.',
+    args => assignment.codexSpeed?.(args) ?? unavailable());
   add('sessions/restart', object({ session }, ['session']),
     'Restart the agent process of the conversation the owner named (重启会话): it is closed now and the next message starts a new one that resumes the same conversation. A working agent is left alone (no_op).',
     (args) => assignment.restartSession?.(args) ?? unavailable());
@@ -235,7 +248,10 @@ export function createAssistantCapabilities({ assistant, assignment, issues, das
   for (const [action, parameters] of Object.entries({
     state: object(), save: object({ name: text, addresses: strings, addressKinds: { type: 'object', additionalProperties: text } }, ['name', 'addresses']),
     revoke: object({ id: text }, ['id']),
-  })) add(`phone/${action}`, parameters, 'Read phone control settings, save connection addresses or revoke the device the owner named. Pairing secrets are generated manually in DSH.',
+    relay: object({ enabled: boolean }, ['enabled']),
+  })) add(`phone/${action}`, parameters, action === 'relay'
+    ? 'Switch Relay on or off. Before enabling it, tell the owner that data goes via Dudu’s relay server, which carries text by default and permits photos only for computers on the server’s allowlist, then confirm they want to turn it on. Videos are unavailable through Relay. Turning it off needs no confirmation.'
+    : 'Read phone control settings, save connection addresses, or revoke the device the owner named. Pairing secrets are generated manually in DSH.',
     (args) => assignment.phoneOperations?.(action, args) ?? unavailable());
   // Methods implemented by older short tools remain discoverable too (remember, recall, collector_read, tidy, cards…).
   for (const tool of tools) if (![...catalog.values()].some((entry) => entry.operation.replace(/[/-]/g, '_') === tool.name)) {
@@ -245,18 +261,18 @@ export function createAssistantCapabilities({ assistant, assignment, issues, das
     list: ({ query = '', operation } = {}, exec) => {
       if (operation) {
         const found = catalog.get(operation);
-        if (taskRun(exec) && operation.startsWith('tasks/')) return { outcome: 'error', code: 'not_allowed_in_task' };
+        if (unavailableInTask(operation, exec)) return { outcome: 'error', code: 'not_allowed_in_task' };
         return found ? { outcome: 'success', operation, description: found.description, parameters: found.parameters } : { outcome: 'error', code: 'unknown_operation' };
       }
       const words = String(query).toLowerCase().split(/\s+/).filter(Boolean);
       return { outcome: 'success', operations: [...catalog.values()]
-        .filter((entry) => !taskRun(exec) || !entry.operation.startsWith('tasks/'))
+        .filter((entry) => !unavailableInTask(entry.operation, exec))
         .filter((entry) => words.every((word) => `${entry.operation} ${entry.description}`.toLowerCase().includes(word)))
         .map(({ operation, description }) => ({ operation, description })) };
     },
     async execute(operation, args = {}, exec) {
       if (typeof operation !== 'string') return { outcome: 'error', code: 'unknown_operation' };
-      if (taskRun(exec) && operation.startsWith('tasks/')) return { outcome: 'error', code: 'not_allowed_in_task' };
+      if (unavailableInTask(operation, exec)) return { outcome: 'error', code: 'not_allowed_in_task' };
       const entry = catalog.get(operation);
       if (!entry) return { outcome: 'error', code: 'unknown_operation' };
       if (!matchesSchema(args, entry.parameters)) return { outcome: 'needs_clarification', code: 'invalid_arguments', parameters: entry.parameters };

@@ -38,7 +38,7 @@ export function ProviderRow({ provider, compact, busy, onEnabled, onOpen }) {
       </button>
       <div className="ml-auto flex shrink-0 items-center gap-2">
         <span className="flex" onClick={(event) => event.stopPropagation()}>
-          <Switch checked={provider.enabled} disabled={busy || provider.state !== 'ready'} aria-label={`${S.enable}: ${provider.name}`} onCheckedChange={onEnabled} />
+          <Switch size="sm" checked={provider.enabled} disabled={busy || provider.state !== 'ready'} aria-label={`${S.enable}: ${provider.name}`} onCheckedChange={onEnabled} />
         </span>
         <ChevronRight className="size-4 text-muted-foreground/70" aria-hidden="true" />
       </div>
@@ -87,7 +87,7 @@ function ProviderPage({ provider, busy, onBack, onEnabled, onSave }) {
             </div>
           </div>
         </Row>
-        <Row title={S.enable}><Switch checked={provider.enabled} disabled={busy || saving || provider.state !== 'ready'} aria-label={`${S.enable}: ${provider.name}`} onCheckedChange={onEnabled} /></Row>
+        <Row title={S.enable}><Switch size="sm" checked={provider.enabled} disabled={busy || saving || provider.state !== 'ready'} aria-label={`${S.enable}: ${provider.name}`} onCheckedChange={onEnabled} /></Row>
       </Group>
       <Group title={S.executable}>
         <Row block>

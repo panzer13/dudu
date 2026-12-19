@@ -1,20 +1,134 @@
 import SwiftUI
 
+struct IssueCreationModelPicker: View {
+    let models: [IssueModelChoice]
+    @Binding var selection: IssueModelSelection?
+    let chooseEffort: () -> Void
+    let finish: () -> Void
+    @State private var query = ""
+
+    private var shown: [IssueModelChoice] {
+        query.isEmpty ? models : models.filter { "\($0.name) \($0.group ?? "") \($0.id)".localizedCaseInsensitiveContains(query) }
+    }
+
+    /// The models in the groups the catalog gives them, in its order; one group needs no heading.
+    private var groups: [(name: String, models: [IssueModelChoice])] {
+        var result: [(name: String, models: [IssueModelChoice])] = []
+        for model in shown {
+            let name = model.group ?? ""
+            if let index = result.firstIndex(where: { $0.name == name }) { result[index].models.append(model) } else { result.append((name, [model])) }
+        }
+        return result
+    }
+
+    var body: some View {
+        let sections = groups
+        IssueChoiceList(title: L10n.text("模型"), card: false) {
+            ForEach(sections, id: \.name) { section in
+                VStack(alignment: .leading, spacing: 8) {
+                    if sections.count > 1 {
+                        Text(section.name).font(.system(size: 13)).foregroundStyle(DuduStyle.muted).padding(.horizontal, 18)
+                    }
+                    VStack(spacing: 0) {
+                        ForEach(section.models) { model in
+                            row(model)
+                            if model.id != section.models.last?.id { Divider().padding(.horizontal, 16) }
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .background(.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                }
+            }
+            if shown.isEmpty {
+                Text(L10n.text("没有匹配的内容")).font(.system(size: 15)).foregroundStyle(DuduStyle.muted).padding(20)
+                    .frame(maxWidth: .infinity)
+                    .background(.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+            }
+        }
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: L10n.text("搜索"))
+    }
+
+    private func row(_ model: IssueModelChoice) -> some View {
+        Button {
+            if !model.matches(selection) { selection = model.selection }
+            if model.efforts.isEmpty { finish() } else { chooseEffort() }
+        } label: {
+            HStack(spacing: 8) {
+                Text(model.name).font(.system(size: 15)).lineLimit(2)
+                if let badge = model.badge { IssueModelBadgeView(badge: badge) }
+                Spacer(minLength: 4)
+                if model.matches(selection) { DuduIcon(.check, size: 18) }
+                if !model.efforts.isEmpty { DuduIcon(.right, size: 16).foregroundStyle(DuduStyle.muted) }
+            }
+            .foregroundStyle(DuduStyle.ink)
+            .padding(.horizontal, 16).padding(.vertical, 12)
+            .frame(minHeight: 48).contentShape(Rectangle())
+        }
+        .buttonStyle(DuduRowButtonStyle())
+        .accessibilityAddTraits(model.matches(selection) ? .isSelected : [])
+    }
+}
+
+/// The catalog's label as a small pill, coloured by its tone (the blue one is the usual).
+struct IssueModelBadgeView: View {
+    let badge: IssueModelBadge
+
+    private var tint: Color {
+        switch badge.tone {
+        case "info": DuduStyle.blue
+        case "success": Color(red: 0x16 / 255, green: 0xA3 / 255, blue: 0x4A / 255)
+        case "warning": Color(red: 0xB4 / 255, green: 0x6A / 255, blue: 0x00 / 255)
+        default: DuduStyle.muted
+        }
+    }
+
+    var body: some View {
+        Text(badge.label)
+            .font(.system(size: 12))
+            .foregroundStyle(tint)
+            .lineLimit(1)
+            .padding(.horizontal, 7).padding(.vertical, 3)
+            .background(tint.opacity(0.14), in: Capsule())
+            .fixedSize()
+    }
+}
+
+struct IssueCreationPageHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat? = nil
+    static func reduce(value: inout CGFloat?, nextValue: () -> CGFloat?) { value = nextValue() ?? value }
+}
+
 /// The app's settings card and choice rows, inside the new-issue sheet's navigation stack.
 struct IssueChoiceList<Content: View>: View {
     let title: String
+    /// One white card round the rows; a list of several cards (the models by group) draws its own.
+    var card = true
     @ViewBuilder var content: () -> Content
+    @State private var contentHeight: CGFloat = 0
+    @State private var topInset: CGFloat = 0
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 0, content: content)
-                .frame(maxWidth: .infinity)
-                .background(.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+            Group {
+                if card {
+                    VStack(spacing: 0, content: content)
+                        .frame(maxWidth: .infinity)
+                        .background(.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                } else {
+                    VStack(spacing: 14, content: content).frame(maxWidth: .infinity)
+                }
+            }
                 .padding(.horizontal, 18)
                 .padding(.vertical, 12)
+                .fixedSize(horizontal: false, vertical: true)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
         }
         .scrollDismissesKeyboard(.interactively)
+        .scrollBounceBehavior(.basedOnSize)
+        .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: { topInset = $0 }
+        .preference(key: IssueCreationPageHeightKey.self, value: contentHeight > 0 ? contentHeight + topInset : nil)
         .background(DuduStyle.canvas)
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)

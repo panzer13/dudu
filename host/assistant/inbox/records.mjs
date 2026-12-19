@@ -19,10 +19,9 @@
 // A record's title is the session's. One it left out is the first words of what the record says (`titleFromText`): a row is never blank.
 //
 // The session is a model that has read other people's messages, so nothing it wrote is taken as it is: text is cleaned of control and
-// bidirectional characters, secrets are blanked, lengths are cut (and a cut is counted, not silent), a link must be http or https. One bad record
+// bidirectional characters, lengths are cut (and a cut is counted, not silent), a link must be http or https. One bad record
 // is rejected with its reason and the others stay good. At most 100 records are taken; the rest is counted in `dropped`.
 import { createHash } from 'node:crypto';
-import { findSecret, redact } from '../memory/secrets.mjs';
 
 export const RECORD_LIMITS = Object.freeze({ records: 100, id: 300, version: 100, title: 300, from: 200, url: 2000, thread: 300, text: 8000, context: 8, contextText: 1000, more: 500 });
 export const KINDS = Object.freeze(['mail', 'message', 'issue', 'comment', 'page', 'task', 'other']);
@@ -37,15 +36,14 @@ const flag = (value) => (value === true || value === 'true' ? true : value === f
 const CONTROL = new RegExp(`[${[[0, 8], [0x0b, 0x0c], [0x0e, 0x1f], [0x7f, 0x7f], [0x85, 0x85], [0x2028, 0x2029], [0x202a, 0x202e], [0x2066, 0x2069]].map(([from, to]) => String.fromCharCode(from) + (to > from ? `-${String.fromCharCode(to)}` : '')).join('')}]`, 'g');
 const digest = (text) => createHash('sha256').update(text).digest('hex');
 
-/** Text without control characters and without secrets; `multiline` keeps the line breaks. Returns { text, cut }. */
+/** Text without control characters; `multiline` keeps the line breaks. Returns { text, cut }. */
 export function cleanText(value, max, { multiline = false } = {}) {
   if (typeof value !== 'string') return { text: '', cut: false };
   const head = value.length > max * 4 ? value.slice(0, max * 4) : value;
   const plain = head.replace(CONTROL, '');
   const shaped = multiline ? plain.replace(/\r\n?/g, '\n').replace(/\n{3,}/g, '\n\n').trim() : plain.replace(/\s+/g, ' ').trim();
-  const blanked = redact(shaped);
-  const chars = [...blanked];
-  return chars.length > max ? { text: chars.slice(0, max).join(''), cut: true } : { text: blanked, cut: head.length < value.length };
+  const chars = [...shaped];
+  return chars.length > max ? { text: chars.slice(0, max).join(''), cut: true } : { text: shaped, cut: head.length < value.length };
 }
 
 function timeOf(value) {
@@ -61,7 +59,7 @@ const LINK = /https?:\/\/[^\s<>"'`）)】」]+/giu;
 /**
  * A title for a record the session gave none: the first words of what it says. The session leaves the field out now and then (the prompt only showed it in the answer's example, and
  * in one session it left it out of all eleven messages it gave: records 135, 136 and 149 were shown as blank rows, owner, 2026-11-11). Links are left out of the words, and a text that
- * is only a link gives the link's host. '' when there is nothing to say. The text has been through `cleanText`, so no secret is in it.
+ * is only a link gives the link's host. '' when there is nothing to say.
  */
 export function titleFromText(text, max = TITLE_FROM_TEXT) {
   const said = typeof text === 'string' ? text : '';
@@ -81,7 +79,7 @@ export function titleFromText(text, max = TITLE_FROM_TEXT) {
 const linkOf = (value) => {
   if (typeof value !== 'string') return '';
   const text = value.trim();
-  if (!text || text.length > RECORD_LIMITS.url || /[\u0000-\u001f\u007f\s]/.test(text) || findSecret(text)) return '';
+  if (!text || text.length > RECORD_LIMITS.url || /[\u0000-\u001f\u007f\s]/.test(text)) return '';
   try {
     const url = new URL(text);
     return url.protocol === 'http:' || url.protocol === 'https:' ? text : '';
@@ -115,7 +113,7 @@ function one(raw, state) {
   if (typeof idText !== 'string' || !idText.trim()) return { problem: 'A record needs the id the service gives it.' };
   const rawId = idText.replace(CONTROL, '').trim();
   if (!rawId || rawId.length > RECORD_LIMITS.id) return { problem: `The id must be 1 to ${RECORD_LIMITS.id} characters.` };
-  const sourceId = findSecret(rawId) ? `ref-${digest(rawId).slice(0, 16)}` : rawId;
+  const sourceId = rawId;
 
   // The item is given again to change what the inbox kept of it: only the fields that are given, cleaned as a new record's are, and at least one of them.
   if (flag(raw.update) === true) {

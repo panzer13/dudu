@@ -9,6 +9,8 @@ let revision = 0;
 export const subscribeWorkflow = (listener) => { listeners.add(listener); return () => listeners.delete(listener); };
 export const workflowRevision = () => revision;
 export const workflowStatuses = () => definitions;
+export const initialIssueStatus = () => definitions.find((status) => status.type === 'in_progress' && !status.archived)?.id
+  ?? definitions.find((status) => status.isDefault && !status.archived)?.id ?? 'todo';
 export const statusDefinition = (id) => definitions.find((status) => status.id === id);
 export const statusLabel = (id) => statusDefinition(id)?.name || T.status[id] || id;
 export const statusType = (id) => statusDefinition(id)?.type ?? id;

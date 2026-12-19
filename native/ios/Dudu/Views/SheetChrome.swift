@@ -28,7 +28,7 @@ struct SheetCloseButton: View {
     }
 }
 
-/// One of the three glyphs of a sheet's or page's bar: back ‹, close ✕, confirm ✓. They are drawn alike everywhere (owner, 2026-11-28): Lucide, 22pt, its own scaled line, ink.
+/// One of the glyphs of a sheet's or page's bar: back ‹, close ✕, confirm ✓, and the + of 电脑连接. They are drawn alike everywhere (owner, 2026-11-28): Lucide, 22pt, its own scaled line, ink.
 struct DuduBarGlyph: View {
     let glyph: DuduGlyph
     init(_ glyph: DuduGlyph) { self.glyph = glyph }

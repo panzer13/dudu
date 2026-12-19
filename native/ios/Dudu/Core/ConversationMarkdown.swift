@@ -27,8 +27,10 @@ final class ConversationMarkdown: @unchecked Sendable {
         Set(rows.flatMap { row -> [String] in
             switch row {
             case let .turn(turn):
-                return (turn.answer.map { [$0] } ?? []) + turn.segments.compactMap {
-                    if case let .reply(id, text) = $0, !id.hasPrefix("live:") || turn.liveTextComplete { return text }
+                return (turn.answer.map { [turn.videoMarkdown[turn.answerID ?? ""] ?? $0] } ?? []) + turn.segments.compactMap {
+                    if case let .reply(id, text) = $0, !id.hasPrefix("live:") || turn.liveTextComplete {
+                        return turn.videoMarkdown[id] ?? text
+                    }
                     return nil
                 }
             case let .command(command):

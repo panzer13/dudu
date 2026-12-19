@@ -32,21 +32,20 @@ struct BoardView: View {
     @ObservedObject var store: DuduStore
     let topInset: CGFloat
     var isActive = true
-    let onOpen: (BoardIssue, BoardOpenTrace) async -> Void
-    let onOpenAssistant: (BoardOpenTrace) async -> Void
+    let onOpen: (BoardIssue, BoardMessagePosition?, BoardOpenTrace) async -> Void
+    let onOpenAssistant: (BoardMessagePosition?, BoardOpenTrace) async -> Void
     let onDetail: (BoardIssue) -> Void
-    @State private var removing: BoardIssue?
+    @State private var actions = BoardConversationActions()
     @State private var revealed: String?
     @State private var swiping: String?
-    @State private var editing: IssueActionRequest?
-    @State private var renaming: BoardIssue?
-    @State private var renameTitle = ""
     @State private var pinsExpanded = false
     @State private var showingFilters = false
     @State private var opening: String?
     @State private var subIssues: BoardIssue?
     @State private var subIssueSelection: SubIssueSelection?
     @State private var rest = BoardScrollRest()
+    /// iOS 17 only: reads this page's scroll view (`LegacyScroll.swift`).
+    @State private var legacyScroll = LegacyScrollHub()
 
     /// How far the list stands from its top edge (negative: pulled down), kept for the diagnostics only: read when the list comes to rest, so it is not state that redraws the page.
     private final class BoardScrollRest { var overscroll: CGFloat = 0 }
@@ -62,6 +61,7 @@ struct BoardView: View {
             LazyVStack(spacing: 0) { content }
                 .padding(.top, topInset + 8)
                 .padding(.bottom, 40)
+                .chatLegacyScrollProbe(legacyScroll)
         }
         .overlay {
             if board.state == .loading { DuduLoadingRing() }
@@ -74,12 +74,12 @@ struct BoardView: View {
             await board.refresh(using: store)
             DuduLog.record("board.pull.end", elapsedMs: (ProcessInfo.processInfo.systemUptime - began) * 1_000, state: Task.isCancelled ? "cancelled" : "done")
         }
-        .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y } action: { previous, next in
+        .onChatScrollGeometryChange(hub: legacyScroll, key: "board.offset", for: CGFloat.self) { $0.contentOffset.y } action: { previous, next in
             // Simultaneous horizontal recognition must not close its own newly revealed actions.
             if previous != next, swiping == nil, revealed != nil { revealed = nil }
         }
-        .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y + $0.contentInsets.top } action: { _, next in rest.overscroll = next }
-        .onScrollPhaseChange { _, phase in
+        .onChatScrollGeometryChange(hub: legacyScroll, key: "board.rest", for: CGFloat.self) { $0.contentOffset.y + $0.contentInsets.top } action: { _, next in rest.overscroll = next }
+        .onChatScrollPhaseChange(hub: legacyScroll, key: "board.phase") { _, phase, _ in
             // A list that stops while it is still pulled down is what a pull stuck on the screen looks like.
             if phase == .idle, rest.overscroll < -0.5 {
                 DuduLog.record("board.scroll.rest.pulled", geometry: ["contentOffset": Double(rest.overscroll)])
@@ -87,40 +87,13 @@ struct BoardView: View {
         }
         .background(.white)
         .accessibilityIdentifier("board.page")
-        .sheet(isPresented: $showingFilters) { BoardFilterSheet(board: board) }
-        .sheet(item: $editing) { request in
-            if request.action == .subIssue {
-                NewIssueSheet(board: board, store: store, parent: request.issue)
-            } else {
-                IssueActionsSheet(board: board, store: store, issue: request.issue, action: request.action)
-            }
-        }
+        .sheet(isPresented: $showingFilters) { BoardFilterSheet(board: board, store: store) }
+        .boardConversationActions($actions, board: board, store: store, isActive: isActive)
         .sheet(item: $subIssues, onDismiss: openSelectedSubIssue) { issue in
             BoardSubIssuesSheet(issue: issue, board: board, store: store) { child in
                 subIssueSelection = SubIssueSelection(issue: child, computer: store.activeComputer?.id, connection: store.connectionRevision)
                 subIssues = nil
             }
-        }
-        .alert(
-            removing.map { L10n.text("删除“{0} {1}”？", $0.reference, $0.title) } ?? L10n.text("删除"),
-            isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } })
-        ) {
-            Button(L10n.text("取消"), role: .cancel) { removing = nil }
-            Button(L10n.text("删除"), role: .destructive) {
-                guard let issue = removing else { return }
-                removing = nil
-                Task { await board.delete(issue, using: store) }
-            }
-        } message: {
-            Text(L10n.text("将删除这条事项、活动和本地关联。来源消息和会话历史会保留。"))
-        }
-        .alert(L10n.text("重命名"), isPresented: Binding(
-            get: { renaming != nil }, set: { if !$0 { renaming = nil } }
-        )) {
-            TextField("", text: $renameTitle)
-            Button(L10n.text("取消"), role: .cancel) { renaming = nil }
-            Button(L10n.text("保存")) { rename() }
-                .disabled(renameTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || renameTitle.count > 300)
         }
         .onChange(of: store.activeComputer?.id) { _, _ in clearActions(); pinsExpanded = false }
         .onChange(of: board.tab) { _, _ in revealed = nil }
@@ -171,7 +144,7 @@ struct BoardView: View {
                     onRead: { Task { await board.toggleUnread(entry, using: store) } },
                     onPin: { Task { await board.setPinned(entry, using: store) } }
                 ) {
-                    BoardConversationRow(entry: entry, busy: busy(entry), onSubIssues: { issue in
+                    BoardConversationRow(entry: entry, busy: busy(entry), properties: board.displayProperties, onSubIssues: { issue in
                         revealed = nil
                         subIssues = issue
                     }) { open(entry, trace: $0) }
@@ -184,9 +157,9 @@ struct BoardView: View {
 
     private func title(_ entry: BoardConversation) -> String { entry.isAssistant ? L10n.text("嘟嘟") : entry.title }
     private func busy(_ entry: BoardConversation) -> Bool {
-        opening == entry.id || board.changing.contains(entry.id) || entry.issue.map { board.deleting.contains($0.id) } == true
+        board.changing.contains(entry.id) || entry.issue.map { board.deleting.contains($0.id) } == true
     }
-    private func available(_ entry: BoardConversation) -> Bool { store.status == .connected && !busy(entry) }
+    private func available(_ entry: BoardConversation) -> Bool { store.status == .connected && opening != entry.id && !busy(entry) }
 
     private func pinnedCell(_ entry: BoardConversation) -> some View {
         Button {
@@ -214,42 +187,11 @@ struct BoardView: View {
         .contextMenu { menu(for: entry) } preview: { SidebarSessionCard(title: title(entry)) }
     }
 
-    @ViewBuilder private func menu(for entry: BoardConversation) -> some View {
-        Button { revealed = nil; Task { await board.setPinned(entry, using: store) } } label: {
-            DuduLabel(entry.pinned ? L10n.text("取消置顶") : L10n.text("置顶"), icon: entry.pinActionGlyph)
-        }.disabled(!available(entry))
-        Button { revealed = nil; Task { await board.toggleUnread(entry, using: store) } } label: {
-            Label(entry.unread ? L10n.text("清除未读") : L10n.text("标为未读"), image: entry.readActionImage)
-        }.disabled(!available(entry) || entry.sessionId == nil)
-        if let issue = entry.issue {
-            Divider()
-            quickAction(.status, for: issue, entry: entry)
-            Button { revealed = nil; renameTitle = issue.title; renaming = issue } label: {
-                DuduLabel(L10n.text("重命名"), icon: .rename)
-            }.disabled(!available(entry))
-            Divider()
-            ForEach(IssueQuickAction.shown(for: issue)) { action in
-                if action == .status {
-                    Button { revealed = nil; onDetail(issue) } label: {
-                        DuduLabel(L10n.text("详情"), icon: .issueDetails)
-                    }
-                } else {
-                    quickAction(action, for: issue, entry: entry)
-                }
-            }
-            Divider()
-            Button { Task { await complete(entry) } } label: { DuduLabel(L10n.text("完成"), icon: .check) }
-                .disabled(!available(entry) || issue.statusType == "done")
-            Button(role: .destructive) { revealed = nil; removing = issue } label: {
-                DuduLabel(L10n.text("删除"), icon: .trash)
-            }.disabled(!available(entry))
-        }
-    }
-
-    private func quickAction(_ action: IssueQuickAction, for issue: BoardIssue, entry: BoardConversation) -> some View {
-        Button { revealed = nil; editing = IssueActionRequest(issue: issue, action: action) } label: {
-            DuduLabel(action.title, icon: action.glyph)
-        }.disabled(!action.isAvailable(for: issue) || !available(entry))
+    private func menu(for entry: BoardConversation) -> some View {
+        BoardConversationMenu(
+            entry: entry, board: board, store: store, actions: $actions, onDetail: onDetail, onAction: { revealed = nil }
+        )
+        .disabled(opening == entry.id || busy(entry))
     }
 
     private func open(_ entry: BoardConversation, trace: BoardOpenTrace) {
@@ -267,7 +209,8 @@ struct BoardView: View {
         trace.record("accepted", state: entry.isAssistant ? "assistant" : "issue")
         Task {
             defer { if opening == entry.id { opening = nil } }
-            if let issue = entry.issue { await onOpen(issue, trace) } else { await onOpenAssistant(trace) }
+            if let issue = entry.issue { await onOpen(issue, entry.messagePosition, trace) }
+            else { await onOpenAssistant(entry.messagePosition, trace) }
             trace.record("dispatch_finished")
         }
     }
@@ -276,26 +219,16 @@ struct BoardView: View {
         guard let issue = entry.issue, available(entry), issue.statusType != "done" else { return }
         await board.complete(issue, using: store)
     }
-    private func rename() {
-        guard let issue = renaming else { return }
-        let title = renameTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        renaming = nil
-        let computer = store.activeComputer?.id
-        Task {
-            if await board.update(issue, patch: ["title": .string(title)], using: store) == nil, computer == store.activeComputer?.id {
-                board.report?(DuduToastMessage(text: L10n.text("更改没能保存"), kind: .error))
-            }
-        }
-    }
     private func openSelectedSubIssue() {
         guard let selection = subIssueSelection else { return }
         subIssueSelection = nil
         guard isActive, selection.computer == store.activeComputer?.id, selection.connection == store.connectionRevision else { return }
         // Keep the existing issue-conversation route, after the sheet has actually dismissed.
-        Task { await onOpen(selection.issue, BoardOpenTrace()) }
+        Task { await onOpen(selection.issue, nil, BoardOpenTrace()) }
     }
     private func clearActions() {
-        removing = nil; revealed = nil; swiping = nil; editing = nil; renaming = nil; opening = nil
+        actions = BoardConversationActions()
+        revealed = nil; swiping = nil; opening = nil
         subIssueSelection = nil; subIssues = nil; showingFilters = false
     }
 }

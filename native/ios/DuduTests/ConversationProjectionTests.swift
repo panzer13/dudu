@@ -153,6 +153,24 @@ final class ConversationProjectionTests: XCTestCase {
         XCTAssertEqual(projection.rows, TranscriptBuilder.rows(from: try XCTUnwrap(projection.transcript), isRunning: false))
     }
 
+    func testLiveContinuationAppearsAfterFollowUpOnlyWhileItHasOutput() async throws {
+        let projector = ConversationProjector()
+        var transcript = Transcript(entries: [
+            TranscriptEntry(type: "assistant", id: "before", seq: 1, text: "Checking", turn: 1, step: 1),
+            TranscriptEntry(type: "user", id: "follow-up", seq: 2, text: "Continue")
+        ], turns: [TranscriptTurn(turn: 1, start: 100)])
+        var projection = await projector.project(current: nil, incoming: transcript, currentRows: [], isRunning: true)
+        let waiting = projection.rows
+        let indicator = ConversationHistoryItem.transcriptItems(waiting).last
+        transcript.live = TranscriptLive(id: "live:1", text: "Next step")
+        projection = await projector.project(current: projection.transcript, incoming: transcript, currentRows: waiting, isRunning: true)
+        XCTAssertEqual(projection.rows.map(\.id), ["turn:turn-1", "user:follow-up", "turn:turn-1:after:user:follow-up"])
+        XCTAssertEqual(ConversationHistoryItem.transcriptItems(projection.rows).last, indicator)
+        transcript.live = nil
+        projection = await projector.project(current: projection.transcript, incoming: transcript, currentRows: projection.rows, isRunning: true)
+        XCTAssertEqual(projection.rows, waiting)
+    }
+
     func testWaitingForFirstOutputKeepsTheSameTurnThroughStreamingAndCompletion() async throws {
         let projector = ConversationProjector()
         var transcript = Transcript(entries: [

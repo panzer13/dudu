@@ -11,6 +11,8 @@ struct NavigationCatalog: Decodable, Equatable, Sendable {
     var sidebar: [NavigationItem]
     var views: [NavigationItem]
     var settings: [NavigationItem]
+    /// What the plugin calls exactly this list, when it says (`navigation.version`). The app sends it back as `known` and is not sent the list again while it is the same.
+    var version: String?
 
     static let empty = NavigationCatalog(
         schemaVersion: 1, available: false, updatedAt: 0, sidebar: [], views: [], settings: []
@@ -18,7 +20,7 @@ struct NavigationCatalog: Decodable, Equatable, Sendable {
 
     init(
         schemaVersion: Int, available: Bool, updatedAt: Double,
-        sidebar: [NavigationItem], views: [NavigationItem], settings: [NavigationItem]
+        sidebar: [NavigationItem], views: [NavigationItem], settings: [NavigationItem], version: String? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.available = available
@@ -26,10 +28,11 @@ struct NavigationCatalog: Decodable, Equatable, Sendable {
         self.sidebar = sidebar
         self.views = views
         self.settings = settings
+        self.version = version
     }
 
     private enum CodingKeys: String, CodingKey {
-        case schemaVersion, available, updatedAt, sidebar, views, settings
+        case schemaVersion, available, updatedAt, sidebar, views, settings, version
     }
 
     init(from decoder: Decoder) throws {
@@ -43,6 +46,7 @@ struct NavigationCatalog: Decodable, Equatable, Sendable {
         sidebar = try container.decodeIfPresent([NavigationItem].self, forKey: .sidebar) ?? []
         views = try container.decodeIfPresent([NavigationItem].self, forKey: .views) ?? []
         settings = try container.decodeIfPresent([NavigationItem].self, forKey: .settings) ?? []
+        version = try container.decodeIfPresent(String.self, forKey: .version)
     }
 
     /// The plugin identifies the primary entries. Native routes also recognize older snapshots

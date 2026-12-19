@@ -1,0 +1,13 @@
+# The image for a host that cannot pull golang or gcr.io images (bookprd is in mainland China): the binary is built elsewhere
+# (CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dudu-relay ./cmd/dudu-relay in relay/) and put next
+# to this file. FROM scratch needs no pull at all. The data directory is a bind mount owned by 65532 (see README.md).
+FROM scratch
+COPY dudu-relay /dudu-relay
+ENV RELAY_DATA=/data \
+    RELAY_LISTEN=0.0.0.0:8080
+VOLUME /data
+EXPOSE 8080
+USER 65532:65532
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD ["/dudu-relay", "healthcheck"]
+ENTRYPOINT ["/dudu-relay"]
+CMD ["serve"]

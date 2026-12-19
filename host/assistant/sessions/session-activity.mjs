@@ -1,9 +1,10 @@
 import { mapLimit, withAbort } from '../../providers/async.mjs';
-import { activityRevision, EMPTY_ATTENTION, sessionStateForActivity } from './session-state.mjs';
+import { activityRevision, EMPTY_ATTENTION, sessionStateForActivity, streamWasRead } from './session-state.mjs';
 import { validReadPosition } from './read-receipts.mjs';
 
 const LIST_WAIT_MS = 1_500; // how long a request waits for DSH's list of all sessions
 const LIST_RETRY_MS = 30_000; // after a list failed, none is started for this long
+const LIST_TTL_MS = 30_000; // reuse a recent catalog scan while every requested cold session is already covered
 
 /** Shared session status and exact read boundaries. Lifecycle and workflow remain their own facts. */
 export function createSessionActivity({ receipts, projected, readProjection, listProjections, snapshotOf, nativeSnapshotOf, liveOf, diagnostics, changed, readLog, onContent, now = Date.now }) {
@@ -12,13 +13,19 @@ export function createSessionActivity({ receipts, projected, readProjection, lis
   const flights = new Map();
   const stop = new AbortController();
   let listing;
+  let listedAt = -Infinity;
   let listFailedAt = -Infinity;
   let hydration = Promise.resolve();
   const attempted = new Map();
+  const seen = new Map(); // id -> sourceStamp(id) checked by a completed catalog listing
   const sourceStamp = (id) => {
     const source = nativeSnapshotOf(`dsh:${id}`);
     // Completion need not add another assistant message. Also invalidate when foreground work ends.
     return `${source?.incomingAt ?? 0}:${source?.foregroundActive === true}:${source?.foregroundActive ? 0 : source?.lastActivityAt ?? 0}`;
+  };
+  const covered = (id) => {
+    const stamp = sourceStamp(id);
+    return cache.get(id)?.stamp === stamp || seen.get(id) === stamp || attempted.get(id) === stamp;
   };
   const observe = (id, attention, stamp = sourceStamp(id), exact = true) => {
     const previous = cache.get(id);
@@ -47,13 +54,13 @@ export function createSessionActivity({ receipts, projected, readProjection, lis
     const stamp = sourceStamp(id);
     if (projected(id) || saved?.exact && saved.stamp === stamp) return;
     if (flights.has(id)) return flights.get(id);
-    const began = Date.now();
+    const began = now();
     const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(15_000)]);
     const flight = withAbort(Promise.resolve().then(() => readProjection(id, signal)), signal).then((attention) => {
       // A source change during this read must still invalidate it on the next refresh.
       if (!stop.signal.aborted) observe(id, attention, stamp);
     }).catch((error) => {
-      if (!stop.signal.aborted) diagnostics?.record({ event: 'session.activity.read', provider: 'dsh', id, outcome: 'failure', elapsedMs: Date.now() - began, error });
+      if (!stop.signal.aborted) diagnostics?.record({ event: 'session.activity.read', provider: 'dsh', id, outcome: 'failure', elapsedMs: now() - began, error });
       throw error;
     }).finally(() => { if (flights.get(id) === flight) flights.delete(id); });
     flights.set(id, flight);
@@ -64,28 +71,34 @@ export function createSessionActivity({ receipts, projected, readProjection, lis
     const cold = [...new Set(ids)].filter((id) => !projected(id));
     if (!cold.length) return;
     // DSH's list of every session is as slow as DSH is busy (12 to 26 seconds were measured, on 2026-11-17), and the phone's lists and
-    // the desktop's wait here before they answer. A list that failed is not asked for again for a while, and a request waits for it
-    // only a moment: what is known answers, and what the list brings is taken in when it comes.
-    if (!listing && Date.now() - listFailedAt < LIST_RETRY_MS) return;
+    // the desktop's wait here before they answer. A list that succeeded is reused for a while when every requested cold session is already
+    // covered for its current stamp; a list that failed is not asked for again for a while; a request waits only a moment.
+    if (!listing && now() - listedAt < LIST_TTL_MS && cold.every(covered)) return;
+    if (!listing && now() - listFailedAt < LIST_RETRY_MS) return;
     if (!listing) {
-      const began = Date.now();
+      const began = now();
       const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(12_000)]);
       listing = withAbort(Promise.resolve().then(() => listProjections(signal)), signal)
-        .then((rows) => new Map(rows.map((row) => [row.sessionId ?? row.id, row.projections?.values?.duduSessionActivity])))
+        .then((rows) => {
+          listedAt = now();
+          return new Map(rows.map((row) => [row.sessionId ?? row.id, row.projections?.values?.duduSessionActivity]));
+        })
         .catch((error) => {
-          listFailedAt = Date.now();
-          if (!stop.signal.aborted) diagnostics?.record({ event: 'session.activity.list', provider: 'dsh', id: 'list', outcome: 'failure', elapsedMs: Date.now() - began, error });
+          listFailedAt = now();
+          if (!stop.signal.aborted) diagnostics?.record({ event: 'session.activity.list', provider: 'dsh', id: 'list', outcome: 'failure', elapsedMs: now() - began, error });
           throw error;
         }).finally(() => { listing = undefined; });
     }
     const taken = listing.then((rows) => {
       if (stop.signal.aborted) return;
       for (const id of cold) {
+        const stamp = sourceStamp(id);
+        seen.set(id, stamp);
         // DSH validates persisted hints against the session lifecycle. A hint is for display only:
         // it must never certify the exact boundary used by acknowledge/markUnread/rebind.
-        observe(id, rows.get(id), undefined, false);
-        if (projected(id) || cache.has(id) || attempted.get(id) === sourceStamp(id)) continue;
-        attempted.set(id, sourceStamp(id));
+        observe(id, rows.get(id), stamp, false);
+        if (projected(id) || cache.has(id) || attempted.get(id) === stamp) continue;
+        attempted.set(id, stamp);
         // Only requested, genuinely uncached sessions need a first fold. One cold log at a time,
         // off the list's response path; an unreadable session cannot blank every other row.
         hydration = hydration.then(() => {
@@ -97,13 +110,13 @@ export function createSessionActivity({ receipts, projected, readProjection, lis
     try { await Promise.race([taken, new Promise((done) => { timer = setTimeout(done, LIST_WAIT_MS); timer.unref?.(); })]); }
     finally { clearTimeout(timer); }
   }
-  const statusOf = (key) => {
+  const statusOf = (key, includeRead = false) => {
     const snapshot = snapshotOf(key);
     const native = nativeSnapshotOf(key);
     const incomingAt = native?.incomingAt;
     if (!key?.startsWith('dsh:')) {
       // Once imported, both identities name the same journal and share its exact read coordinates.
-      if (native?.dshSessionId) return statusOf(`dsh:${native.dshSessionId}`);
+      if (native?.dshSessionId) return statusOf(`dsh:${native.dshSessionId}`, includeRead);
       const unread = Number.isFinite(incomingAt) && incomingAt > 0 && incomingAt > (receipts.get(key)?.seq ?? -1);
       return { ...snapshot, sessionState: sessionStateForActivity({
         running: snapshot?.foregroundActive === true, pendingInteraction: snapshot?.state === 'waiting_owner',
@@ -116,11 +129,16 @@ export function createSessionActivity({ receipts, projected, readProjection, lis
     // Reading the raw native cache again would let an older running scan override a newer completion.
     const running = live?.status === 'running' || (snapshot?.provider !== 'dsh' && snapshot?.foregroundActive === true)
       || (!live && snapshot?.provider === 'dsh' && snapshot.state === 'running');
+    const unread = receipts.unread(key, attention);
     const sessionState = sessionStateForActivity({
       running,
       pendingInteraction: live?.status === 'waiting' || snapshot?.state === 'waiting_owner',
-    }, { state: 'idle', sessionState: receipts.unread(key, attention) ? 'unread' : 'idle' });
-    return { ...snapshot, sessionState, attention, unread: receipts.unread(key, attention) };
+    }, { state: 'idle', sessionState: unread ? 'unread' : 'idle' });
+    if (includeRead !== true) return { ...snapshot, sessionState, attention, unread };
+    const read = receipts.get(key);
+    const through = Math.max(read?.seq ?? -1, streamWasRead(attention, read?.stream) ? attention.seq : -1);
+    return { ...snapshot, sessionState, attention, unread,
+      messageRead: { through, manual: receipts.manual(key), kind: attention.kind } };
   };
   return {
     observe, attentionOf, warm, refresh, statusOf,
@@ -188,6 +206,9 @@ export function createSessionActivity({ receipts, projected, readProjection, lis
       await Promise.allSettled([...flights.values(), listing, hydration]);
       cache.clear();
       attempted.clear();
+      seen.clear();
+      listedAt = -Infinity;
+      listFailedAt = -Infinity;
     },
   };
 }

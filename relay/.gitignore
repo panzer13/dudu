@@ -1,0 +1,5 @@
+/data/
+/dudu-relay
+*.db
+*.db-wal
+*.db-shm

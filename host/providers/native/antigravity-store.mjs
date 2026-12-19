@@ -29,11 +29,19 @@ const DONE = 3;
 
 const idPattern = /^[A-Za-z0-9-]{8,64}$/;
 
-/** The folder of the conversation databases: `antigravity-cli/conversations` in the gemini folder, which is `GEMINI_HOME` or else `.gemini` in the home folder (`HOME`, `USERPROFILE` on Windows). */
-export function antigravityConversationsRoot(env = process.env, { platform = process.platform, home = homedir() } = {}) {
+export const isAntigravityConversationId = (id) => typeof id === 'string' && idPattern.test(id);
+
+/** Antigravity's data folder: `antigravity-cli` in the gemini folder, which is `GEMINI_HOME` or else `.gemini` in the home folder (`HOME`, `USERPROFILE` on Windows). */
+export function antigravityDataRoot(env = process.env, { platform = process.platform, home = homedir() } = {}) {
   const paths = platform === 'win32' ? path.win32 : path.posix;
   const gemini = environmentValue(env, 'GEMINI_HOME', platform) ?? paths.join(environmentValue(env, platform === 'win32' ? 'USERPROFILE' : 'HOME', platform) ?? home, '.gemini');
-  return paths.join(gemini, 'antigravity-cli', 'conversations');
+  return paths.join(gemini, 'antigravity-cli');
+}
+
+/** The folder of the conversation databases: `antigravity-cli/conversations` in the gemini folder. */
+export function antigravityConversationsRoot(env = process.env, { platform = process.platform, home = homedir() } = {}) {
+  const paths = platform === 'win32' ? path.win32 : path.posix;
+  return paths.join(antigravityDataRoot(env, { platform, home }), 'conversations');
 }
 
 /** What the plugin knows of a conversation without reading it: where it is and how big it is (a database that was written to lately is partly in its `-wal` file, which counts). */
@@ -74,7 +82,7 @@ function callBlock(call) {
 }
 
 /** The text of a tool's result, without the two lines that say when it ran. */
-const outputOf = (text) => clip(text.replace(/^(?:(?:Created|Completed) At: [^\n]*\n)+/, ''), TEXT_LIMIT);
+export const cleanAntigravityToolOutput = (text) => clip(text.replace(/^(?:(?:Created|Completed) At: [^\n]*\n)+/, ''), TEXT_LIMIT);
 
 /**
  * Read an Antigravity conversation (history.mjs). A turn begins with what the person typed; what they typed while the model worked (after the answers to its calls, before its
@@ -119,7 +127,7 @@ export function readAntigravityHistory({ file, id }) {
         if (!callId) continue;
         waiting.delete(callId);
         const output = stringOf(messageOf(messageOf(payload, 140), 2), 1);
-        kept.push({ type: 'user', uuid, at, blocks: [{ type: 'tool_result', id: callId, output: outputOf(output), isError: row.failed === 1 }] });
+        kept.push({ type: 'user', uuid, at, blocks: [{ type: 'tool_result', id: callId, output: cleanAntigravityToolOutput(output), isError: row.failed === 1 }] });
       }
     }
   } finally { database.close(); }

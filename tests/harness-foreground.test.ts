@@ -23,6 +23,7 @@ test('background waiting changes only the empty native composer, preserving deli
       session: props.useSession((state: any) => state),
       keyboard: props.keyboard, stop: props.stop, inputActions: props.inputActions,
       input: props.useInput((input: any) => input),
+      pressure: props.useProjection('contextPressure'),
       dock: props.renderSlot(dock, { occurrence: 'embedded' }),
     }),
   };
@@ -54,10 +55,11 @@ test('background waiting changes only the empty native composer, preserving deli
   const input = { phase: 'plain', draft: '', attachmentIds: [] as string[], queue: [] as string[] };
   const session = { running: true, pendingSubmissions: [] as string[], removed: false };
   let selection = { lastUsed: { provider: 'claude' }, next: { provider: 'deepseek' } };
+  let pressure = { contextWindow: Number.MAX_SAFE_INTEGER, pressureTokens: 106_000 };
   const props = {
     sessionId: 'one', blocked: undefined as string | undefined,
     useSession: (select: Function) => select(session),
-    useProjection: () => selection,
+    useProjection: (key: string, select = (value: any) => value) => select(key === 'contextPressure' ? pressure : selection),
     useInput: (select: Function) => select(input),
     keyboard: { submit: (...args: any[]) => { deliveries.push(args); } },
     stop: () => { throw new Error('Observation must never stop native work.'); },
@@ -99,7 +101,8 @@ test('background waiting changes only the empty native composer, preserving deli
     assert.equal(wrapper().options.priority, 9);
     const privateDock = Object.keys(wrapper().children)[0];
     assert.equal(snapshots.get(privateDock)![0].options.id, 'usage');
-    render();
+    assert.equal(render().native.pressure, undefined, 'the native composer cannot render the harness sentinel');
+    assert.equal(pressure.contextWindow, Number.MAX_SAFE_INTEGER, 'leave the host projection intact');
     assert.deepEqual(renderedSlots.at(-1), [privateDock, { occurrence: 'embedded' }]);
     assert.equal(calls[0].action, 'providers/foreground');
     assert.deepEqual(calls[0].body, { sessionId: 'one' });
@@ -156,7 +159,8 @@ test('background waiting changes only the empty native composer, preserving deli
     await flush();
     assert.equal(render().native.session, session, 'native continuation restores foreground presentation');
     selection = { lastUsed: { provider: 'deepseek' }, next: { provider: 'claude' } };
-    render();
+    pressure = { contextWindow: 128_000, pressureTokens: 32_000 };
+    assert.equal(render().native.pressure, pressure, 'native DSH context still reaches its own meter');
     assert.equal(calls[4].signal.aborted, true, 'next-turn selection cannot override the current provider');
     calls[4].resolve({ backgroundOnly: true });
     await flush();

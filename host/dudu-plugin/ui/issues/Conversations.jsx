@@ -8,7 +8,7 @@ import { useServices } from '../services.jsx';
 import { ConversationAvatar } from './ConversationAvatar.jsx';
 import { ConversationSplit } from './ConversationSplit.jsx';
 import { ConversationTitle, issueOf } from './conversation-row.jsx';
-import { AgentAvatar, ProgressRing } from './icons.jsx';
+import { AgentAvatar, PriorityIcon, ProjectChip } from './icons.jsx';
 import { AgentLogo } from './AgentLogo.jsx';
 import { IssueMenu } from './IssueMenu.jsx';
 import { IssueConversation } from './IssueConversation.jsx';
@@ -20,7 +20,7 @@ import { useSessionReturnState } from '../lib/session-return.jsx';
 import { SearchPage } from '../search/SearchPage.jsx';
 import { noteOpened } from '../search/search-model.js';
 
-function ConversationSidebar({ request, entries, pins, home, selected, listKey, open, openChild, menu, badge, header, controls, hidden }) {
+function ConversationSidebar({ request, entries, pins, home, selected, listKey, open, openChild, menu, badge, header, controls, hidden, properties }) {
   const scroller = useRef(null);
   const aboveRows = useRef(null);
   const [aboveRowsHeight, setAboveRowsHeight] = useState(0);
@@ -63,16 +63,21 @@ function ConversationSidebar({ request, entries, pins, home, selected, listKey, 
             onKeyDown={event => { if (event.key === 'Enter' && event.target === event.currentTarget) { event.preventDefault(); open(entry); } }}>
             {badge(entry, 40)}
             <div className="dudu-conversation-row-copy">
-              <div className="dudu-conversation-row-title"><ConversationTitle issue={issue} />
+              <div className="dudu-conversation-row-title">
+                {properties.priority && entry.issue && <span className="-mr-1 inline-flex size-4 shrink-0" title={T.priorityOf(T.priority[issue.priority] ?? T.priority.none)}>
+                  <PriorityIcon priority={issue.priority} />
+                </span>}
+                <ConversationTitle issue={issue} />
                 {entry.receivedAt > 0 && <time className="dudu-conversation-row-time" dateTime={new Date(entry.receivedAt).toISOString()}>{conversationTime(entry.receivedAt)}</time>}
               </div>
               <div className="dudu-conversation-row-preview">
                 <span className="dudu-conversation-summary" title={entry.preview}>{entry.preview}</span>
-                {progress?.total > 0 && <span className="invisible inline-flex shrink-0 items-center gap-1.5 text-xs tabular-nums" aria-hidden="true"><ProgressRing done={progress.done} total={progress.total} />{T.subIssues.progress(progress.done, progress.total)}</span>}
+                {progress?.total > 0 && <SubIssueChipMenu progress={progress} issueId={issue.id} request={request} onOpen={openChild} plain />}
+                {properties.project && issue.project?.name && <ProjectChip name={issue.project.name} title={issue.project.name} compact
+                  className="h-[18px] gap-1 px-1.5 text-[11px] [&_svg]:size-3" />}
                 {entry.issue && (issue.agent ? <AgentLogo agent={issue.agent} className="size-3" /> : <AgentAvatar compact className="!size-3" />)}
               </div>
             </div>
-            {progress?.total > 0 && <SubIssueChipMenu progress={progress} issueId={issue.id} request={request} onOpen={openChild} plain />}
           </div>)}
         </div>;
       })}
@@ -87,7 +92,7 @@ function CloseSearch({ onClose }) {
   return null;
 }
 
-export function Conversations({ request, home, scope, listKey, header, controls, deletedIssue, onOpen, onChange, onAssign, onDelete, onAddSub, onDuplicate, onRestart, onPin, pinning, search }) {
+export function Conversations({ request, home, scope, listKey, header, controls, deletedIssue, onOpen, onChange, onAssign, onDelete, onAddSub, onDuplicate, onRestart, onPin, pinning, search, properties = {} }) {
   const { conversation: services } = useServices();
   const toast = useToast();
   const [selection, setSelection] = useSessionReturnState('conversation.selection', () => ({ scope, id: null, entry: null, outsideIssue: null }));
@@ -121,13 +126,13 @@ export function Conversations({ request, home, scope, listKey, header, controls,
   const listed = selected != null && byId.has(selected);
   useEffect(() => { if (listed) rememberConversation(scope, selected); }, [scope, selected, listed]);
   useEffect(() => () => { childRequest.current++; }, [scope]);
+  const openWithoutSession = (issue) => {
+    if (issue.agent) onOpen(issue.id);
+    else toast({ message: T.toast.assignAgent });
+  };
   const open = (entry) => {
     childRequest.current++;
-    if (entry.issue && !entry.issue.session) {
-      // An issue nobody was given has no conversation to show; say so in the toast every other result uses, as the phones do (owner, 2026-11-22). One that has an agent but no session yet keeps its quiet return.
-      if (!entry.issue.agent) toast({ message: T.toast.assignAgent });
-      return;
-    }
+    if (entry.issue && !entry.issue.session) return openWithoutSession(entry.issue);
     noteOpened(entry.id); // 常用 of the search page: the conversation opened last first
     setSelection({ scope, id: entry.id, entry, outsideIssue: null });
   };
@@ -139,11 +144,10 @@ export function Conversations({ request, home, scope, listKey, header, controls,
     try {
       const answer = await request('issues/get', { id, logLimit: 1 });
       if (token !== childRequest.current) return;
-      if (answer.outcome !== 'success') throw new Error();
-      if (answer.issue?.session) {
-        noteOpened(`issue:${id}`);
-        setSelection(current => current.scope === scope ? { scope, id: `issue:${id}`, entry: null, outsideIssue: answer.issue } : current);
-      }
+      if (answer.outcome !== 'success' || !answer.issue) throw new Error();
+      if (!answer.issue.session) return openWithoutSession(answer.issue);
+      noteOpened(`issue:${id}`);
+      setSelection(current => current.scope === scope ? { scope, id: `issue:${id}`, entry: null, outsideIssue: answer.issue } : current);
     } catch { if (token === childRequest.current) toast({ message: T.toast.failed }); }
   };
   const menu = (entry, child) => {
@@ -164,10 +168,14 @@ export function Conversations({ request, home, scope, listKey, header, controls,
   // The search page takes the list column's place (the rail of a narrow panel has no room for it: it is closed then) and the list stays under it, mounted, so that it comes back where it was.
   return <ConversationSplit sidebar={compact => <>
     <ConversationSidebar request={request} entries={entries} pins={pins} home={home} selected={selected} listKey={listKey}
-      open={open} openChild={openChild} menu={menu} badge={badge} header={header(compact)} controls={!compact && controls} hidden={search?.open && !compact} />
-    {search?.open && !compact && <SearchPage request={request} selected={selected} onOpen={open} badge={badge} onOpenIssue={onOpen} onClose={search.onClose} />}
+      open={open} openChild={openChild} menu={menu} badge={badge} header={header(compact)} controls={!compact && controls} hidden={search?.open && !compact}
+      properties={properties} />
+    {search?.open && !compact && <SearchPage request={request} selected={selected} onOpen={open} badge={badge} menu={menu} onOpenIssue={onOpen} onClose={search.onClose} />}
     {search?.open && compact && <CloseSearch onClose={search.onClose} />}
   </>}>
-    {selectedIssue && services && <IssueConversation key={selectedIssue.id} issue={selectedIssue} request={request} services={services} />}
+    {selectedIssue && services ? <IssueConversation key={selectedIssue.id} issue={selectedIssue} request={request} services={services} />
+      : !home.value && <div role="status" className="flex flex-1 items-center justify-center gap-2 text-muted-foreground">
+        <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />{T.shell.loading}
+      </div>}
   </ConversationSplit>;
 }

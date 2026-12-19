@@ -10,7 +10,7 @@
 //
 // The URL `dsh web` prints carries a login token: it is read from the process in memory, never printed or written down.
 import { execFile, spawn } from 'node:child_process';
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -63,7 +63,7 @@ async function waitForUrl(child, output) {
   throw new Error('dsh web did not print its address in time.');
 }
 
-export async function startDudu({ colorScheme = 'light', viewport = { width: 1440, height: 900 }, patch = '', files = {}, env: moreEnv = {}, model, plugins = [], launchBrowser = true } = {}) {
+export async function startDudu({ colorScheme = 'light', viewport = { width: 1440, height: 900 }, locale = 'en-US', patch = '', files = {}, links = {}, env: moreEnv = {}, model, plugins = [], launchBrowser = true } = {}) {
   const tgz = await packagedPlugin();
   const folder = await mkdtemp(join(tmpdir(), 'dudu-e2e-'));
   const home = join(folder, 'dsh');
@@ -73,6 +73,11 @@ export async function startDudu({ colorScheme = 'light', viewport = { width: 144
   for (const [path, text] of Object.entries(files)) {
     await mkdir(dirname(join(user, path)), { recursive: true });
     await writeFile(join(user, path), text);
+  }
+  // Links into HOME, likewise: { 'Library/Keychains': '/real/path' } lets a real Claude Code or agy find the owner's sign-in (real-model checks only).
+  for (const [path, target] of Object.entries(links)) {
+    await mkdir(dirname(join(user, path)), { recursive: true });
+    await symlink(target, join(user, path));
   }
   const env = {
     PATH: process.env.PATH, HOME: user, TMPDIR: process.env.TMPDIR, LANG: process.env.LANG ?? 'en_US.UTF-8',
@@ -159,7 +164,7 @@ export async function startDudu({ colorScheme = 'light', viewport = { width: 144
     let cookie;
     if (launchBrowser) {
       state.browser = await chromium.launch({ channel: 'chrome', headless: true });
-      context = await state.browser.newContext({ viewport, colorScheme, locale: 'en-US' });
+      context = await state.browser.newContext({ viewport, colorScheme, locale });
       first = await context.newPage();
       await first.goto(login.href);
       await first.waitForLoadState('domcontentloaded');

@@ -168,7 +168,7 @@ struct LibraryEntriesView: View {
                             .lineLimit(2)
                     }
                     Spacer(minLength: 8)
-                    if session != nil, let onOpenSession {
+                    if !schedule.sessionId.isEmpty, let onOpenSession {
                         Button {
                             DuduLog.record("schedule.session.open")
                             onOpenSession(schedule.sessionId)

@@ -15,6 +15,7 @@ import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { HARNESS_IDS } from './catalog.mjs';
 import { createQuestionTool } from './question-tools.mjs';
+import { readThreadPage, THREAD_READ_DESCRIPTION, THREAD_READ_SCHEMA } from './handoff/thread-read.mjs';
 
 /** The name of the server: Claude sees `mcp__dudu__CronCreate`. */
 export const SERVER = 'dudu';
@@ -103,7 +104,7 @@ export function sessionToolTransport(server, route) {
  * `serveMcpTools`. Claude gets its cron replacements. Every supported harness
  * also gets DSH's question tool when `question` supplies its schema and service.
  */
-export function createSessionTools({ tasks, describe, question, serve = serveMcpTools, timeZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone, now = Date.now, routes = question ? HARNESS_IDS : ['claude'], log = console }) {
+export function createSessionTools({ tasks, describe, question, history, serve = serveMcpTools, timeZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone, now = Date.now, routes = question ? HARNESS_IDS : ['claude'], log = console }) {
   const served = new Map(); // DSH session id -> route, exact owner/run and served tools
   let closed = false;
 
@@ -171,7 +172,7 @@ export function createSessionTools({ tasks, describe, question, serve = serveMcp
     // before the first native call, rather than added during that stream.
     names(route) {
       if (!routes.includes(route)) return [];
-      return [...(route === 'claude' ? NATIVE : []), ...(question ? ['ask_user_question'] : [])]
+      return [...(route === 'claude' ? NATIVE : []), ...(question ? ['ask_user_question'] : []), ...(history ? ['thread_read'] : [])]
         .map((name) => `mcp__${SERVER}__${name}`);
     },
     /**
@@ -196,13 +197,24 @@ export function createSessionTools({ tasks, describe, question, serve = serveMcp
             owner: () => current.run, lifetime: current.lifetime.signal,
           });
           if (ask) tools.push(ask);
+          // T3 Code's t3_thread_read for this conversation: a handed-over agent reads back what the context handoff omitted.
+          if (history) tools.push({
+            name: 'thread_read', description: THREAD_READ_DESCRIPTION, inputSchema: THREAD_READ_SCHEMA,
+            // Without this, Codex asks for an approval nobody can give (approval policy "never") and refuses the call.
+            annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+            async handler(input) {
+              const events = await history(sessionId, current.lifetime.signal);
+              if (!events) return text('This conversation\'s history cannot be read on this DSH.', true);
+              return text(JSON.stringify(readThreadPage(events, `dsh:${sessionId}`, input ?? {})));
+            },
+          });
           if (!tools.length) return null;
           const set = await serve({ name: SERVER, tools });
           const options = sessionToolTransport(set.server, route);
           if (route === 'claude') {
             options.disallowedTools = [...NATIVE];
             options.launchArgs = ['--allowedTools', tools.map(({ name }) => `mcp__${SERVER}__${name}`).join(',')];
-          } else if (route === 'codex' && ask) {
+          } else if (route === 'codex' && tools.length) {
             // Codex's default MCP tool deadline is 60 seconds. Its native
             // per-server setting merges with OAR's thread-level MCP config;
             // app-server validates this table before opening a thread, so give

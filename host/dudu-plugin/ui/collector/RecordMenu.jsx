@@ -12,7 +12,8 @@ const pickerKeys = (event) => {
 
 /**
  * What a right click on a row of the Collector offers, as the issue menu does for an issue. To handle: forward to a conversation
- * (a list to search, with avatars), a new issue, the source, then handled, delete (red: the destructive colour, as the delete of the tasks window). Handled: its issue and the source; one handled on its own: restore, the source, delete.
+ * (a list to search, with avatars), a new issue, the source, then handled, delete (red: the destructive colour, as the delete of the tasks window). Handled: its issue, restore (a mistaken
+ * share or new-issue is undone the same way as a mistaken handled mark, owner 2026-12-03: "已经分享了，也应该有恢复按钮") and the source; one handled on its own: restore, the source, delete.
  * To handle begins with Select, which toggles this row for bulk actions.
  * The source is a group of its own: open it (when the record has a link) and fill in the context (every record, in every tab; not while `completing`: the plugin is at it already).
  * Picking a conversation opens the same confirmation used by the selection bar and record detail.
@@ -52,6 +53,7 @@ export function RecordMenu({ record, tab, request, actions, selected = false, co
       </>}
       {tab === 'done' && (record.issue ? <>
         <ContextMenuItem onSelect={() => actions.openIssue(record)}><MenuIcon icon={SquareArrowOutUpRight} />{T.widgets.sessions.openIssue}</ContextMenuItem>
+        <ContextMenuItem onSelect={() => actions.restore(record)}><MenuIcon icon={RotateCcw} />{T.collector.restore}</ContextMenuItem>
         {source}
       </> : <>
         <ContextMenuItem onSelect={() => actions.restore(record)}><MenuIcon icon={RotateCcw} />{T.collector.restore}</ContextMenuItem>

@@ -1,3 +1,4 @@
+import { useLayoutEffect, useRef, useState } from 'react';
 import { Box, Circle, LoaderCircle, User } from 'lucide-react';
 import { cn } from '../lib/cn.js';
 import { T } from '../strings.js';
@@ -63,7 +64,7 @@ export function SessionStateIcon({ state, className, active = false }) {
 const BARS = [[2, 9, 5], [6.5, 6, 8], [11, 3, 11]];
 const LEVEL = { high: 3, medium: 2, low: 1 };
 
-/** Urgent is an orange square with a bang; High, Medium, Low are three bars lit 3, 2, 1; No priority is three dashes. */
+/** Urgent is an orange square with a bang; High, Medium, Low light 3, 2, 1 bars; No priority has three light-grey bars. */
 export function PriorityIcon({ priority, className }) {
   if (priority === 'urgent') {
     return (
@@ -74,16 +75,10 @@ export function PriorityIcon({ priority, className }) {
       </Svg>
     );
   }
-  if (!LEVEL[priority]) {
-    return (
-      <Svg className={cn('size-4 shrink-0 text-muted-foreground', className)}>
-        <path d="M2 8h2.6M6.7 8h2.6M11.4 8h2.6" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
-      </Svg>
-    );
-  }
+  const level = LEVEL[priority] ?? 0;
   return (
-    <Svg className={cn('size-4 shrink-0 text-muted-foreground', className)}>
-      {BARS.map(([x, y, height], index) => <rect key={x} x={x} y={y} width="3" height={height} rx="1" fill="currentColor" opacity={index < LEVEL[priority] ? 1 : 0.28} />)}
+    <Svg className={cn('size-4 shrink-0 text-muted-foreground', className)} style={level === 0 ? { color: '#dcdee2' } : undefined}>
+      {BARS.map(([x, y, height], index) => <rect key={x} x={x} y={y} width="3" height={height} rx="1" fill="currentColor" opacity={level === 0 || index < level ? 1 : 0.28} />)}
     </Svg>
   );
 }
@@ -96,12 +91,36 @@ export function projectColor(name) {
   return PROJECT_COLORS[hash % PROJECT_COLORS.length];
 }
 
-export function ProjectChip({ name, shrink = false }) {
+function ConversationProjectName({ name }) {
+  const element = useRef(null);
+  const [label, setLabel] = useState(name);
+  useLayoutEffect(() => {
+    const observer = new ResizeObserver(() => {
+      const context = document.createElement('canvas').getContext('2d');
+      if (!context) return;
+      context.font = getComputedStyle(element.current).font;
+      const maximum = context.measureText('housesigma').width;
+      const characters = [...new Intl.Segmenter('und', { granularity: 'grapheme' }).segment(name)].map(part => part.segment);
+      if (characters.length <= 10 && context.measureText(name).width <= maximum) {
+        setLabel(name);
+        return;
+      }
+      const prefix = characters.slice(0, 9);
+      while (prefix.length && context.measureText(prefix.join('') + '…').width > maximum) prefix.pop();
+      setLabel(prefix.join('') + '…');
+    });
+    observer.observe(element.current);
+    return () => observer.disconnect();
+  }, [name]);
+  return <span ref={element} className="truncate">{label}</span>;
+}
+
+export function ProjectChip({ name, shrink = false, compact = false, className, title }) {
   // `shrink`: in a row that must stay one line (a card) a long name gives way, with an ellipsis, rather than pushing the chip to a second line.
   return (
-    <span className={cn('inline-flex h-6 items-center gap-1.5 rounded-full border px-2 text-xs text-foreground/80', shrink ? 'min-w-0' : 'shrink-0')}>
+    <span title={title} className={cn('inline-flex h-6 items-center gap-1.5 rounded-full border px-2 text-xs text-foreground/80', shrink && !compact ? 'min-w-0' : 'shrink-0', className)}>
       <Box className="size-3.5 shrink-0" style={{ color: projectColor(name) }} aria-hidden="true" />
-      {shrink ? <span className="truncate">{name}</span> : name}
+      {compact ? <ConversationProjectName name={name} /> : shrink ? <span className="truncate">{name}</span> : name}
     </span>
   );
 }
