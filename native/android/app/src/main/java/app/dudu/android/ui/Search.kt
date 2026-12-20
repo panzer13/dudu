@@ -322,8 +322,8 @@ private fun SearchIdle(memory: SearchMemory, rows: List<Conversation>, again: (S
                     .testTag("search-frequent-${row.id}"),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     TitleAvatar(row, 48)
-                    Text(if (row.id == "assistant") stringResource(R.string.dudu) else row.title, Modifier.weight(1f), fontSize = 17.sp, lineHeight = 22.sp,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    BoardConversationTitle(if (row.id == "assistant") stringResource(R.string.dudu) else row.title, row.issue?.parent,
+                        17.sp, 22.sp, Modifier.weight(1f))
                 }
             }
         }

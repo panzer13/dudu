@@ -11,6 +11,13 @@ struct BoardIssueParent: Codable, Equatable, Sendable {
     var title: String
     var status: String
     var statusType: String
+
+    func label(for child: String) -> String { "\(title)#\(child)" }
+
+    func matches(_ query: String, child: String) -> Bool {
+        label(for: child).localizedCaseInsensitiveContains(query)
+            || (ref ?? "#\(id)").localizedCaseInsensitiveContains(query)
+    }
 }
 
 struct BoardSubIssueProgress: Codable, Equatable, Sendable {
@@ -87,6 +94,7 @@ struct BoardConversation: Codable, Identifiable, Equatable, Sendable {
     var messageEntries: [TranscriptEntry]? = nil
 
     var isAssistant: Bool { id == "assistant" }
+    var displayTitle: String { isAssistant ? L10n.text("嘟嘟") : issue?.parent?.label(for: title) ?? title }
     var messagePosition: BoardMessagePosition? {
         guard let sessionId else { return nil }
         let entries = messageEntries ?? []

@@ -407,7 +407,7 @@ internal fun ConversationRow(row: Conversation, busy: Boolean, onClick: () -> Un
                 } else Row(Modifier.height(20.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     val imageLabel = stringResource(R.string.image)
                     Text(highlighted(row.preview.replace("［图片］", "［$imageLabel］"), highlight), Modifier.weight(1f),
-                        fontSize = 14.sp, lineHeight = 20.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        fontSize = 14.sp, lineHeight = 20.sp, maxLines = 1, overflow = TextOverflow.Clip,
                         color = muted)
                     // Room for the progress button above, which draws the same label.
                     if (progress != null) Box(Modifier.alpha(0f)) { SubIssueProgressLabel(progress.subDone, progress.subTotal) }
@@ -441,9 +441,8 @@ private fun PinnedCell(row: Conversation, busy: Boolean, open: () -> Unit, menu:
             if (busy) Box(Modifier.matchParentSize().background(Color.White.copy(alpha = .9f), pinnedSpinnerShape(row)),
                 contentAlignment = Alignment.Center) { RowSpinner(18) }
         }
-        Text(if (row.id == "assistant") stringResource(R.string.dudu) else row.title,
-            fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        BoardConversationTitle(if (row.id == "assistant") stringResource(R.string.dudu) else row.title, row.issue?.parent,
+            11.5.sp, 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 

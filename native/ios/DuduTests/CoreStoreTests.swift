@@ -1361,6 +1361,26 @@ final class CoreStoreTests: XCTestCase {
         XCTAssertNil(store.earlierHistoryBoundary)
     }
 
+    func testChangingConversationWhileWaitingForScrollIdleDiscardsThePreparedPage() async throws {
+        let transport = StoreTransportFixture()
+        let tail = Transcript(entries: [TranscriptEntry(type: "user", id: "recent", seq: 100, text: "recent")],
+                              turns: [], beforeSeq: 100, throughSeq: 110, hasMore: true)
+        let page = ConversationPage(transcript: Transcript(entries: [
+            TranscriptEntry(type: "user", id: "earlier", seq: 1, text: "earlier")
+        ], turns: [], beforeSeq: 0, throughSeq: 110, hasMore: false))
+        try await transport.setHistory("a", transcript: tail, page: page)
+        let store = DuduStore(repository: StoreComputerFixture(), client: transport)
+        await store.start()
+        let target = DraftTarget(computerID: "local-fixture", sessionID: "a")
+        try await store.loadEarlierHistory(target: target, beforeApply: {
+            XCTAssertEqual(store.transcript?.entries.map(\.id), ["recent"])
+            await store.selectSession(self.session("b"))
+        }, willApply: { XCTFail("An outdated page must not capture the new conversation's anchor") })
+        XCTAssertEqual(store.selectedSession?.id, "b")
+        XCTAssertNil(store.historyLoadTarget)
+        XCTAssertFalse(store.transcript?.entries.contains { $0.id == "earlier" } == true)
+    }
+
     func testRecentConversationsKeepPagedHistoryAcrossSwitchesAndColdLaunch() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

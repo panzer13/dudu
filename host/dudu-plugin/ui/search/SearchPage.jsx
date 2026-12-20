@@ -6,6 +6,7 @@ import { RecordDialog } from '../collector/RecordDialog.jsx';
 import { useCompletion } from '../collector/use-completion.js';
 import { useRecordActions } from '../collector/use-record-actions.js';
 import { NewIssueDialog } from '../issues/NewIssueDialog.jsx';
+import { ConversationTitle, issueOf } from '../issues/conversation-row.jsx';
 import { toggleFilter } from '../issues/filter-state.js';
 import { AGENT_NAMES } from '../issues/model.js';
 import { cn } from '../lib/cn.js';
@@ -193,7 +194,7 @@ export function SearchPage({ request, selected, onOpen, badge, menu, onOpenIssue
                 <div key={entry.id} role="listitem">
                   {menu(entry, <button type="button" onClick={() => onOpen(entry)} aria-current={selected === entry.id ? 'true' : undefined}
                     className="flex h-[52px] w-full items-center gap-3 rounded-md text-left outline-none hover:bg-accent/60 focus-visible:bg-accent/60">
-                    {badge(entry, 36)}<span className="min-w-0 flex-1 truncate text-[14px] leading-5">{entry.issue ? entry.title : T.brand}</span>
+                    {badge(entry, 36)}<ConversationTitle issue={issueOf(entry)} />
                   </button>)}
                 </div>
               ))}

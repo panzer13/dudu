@@ -155,14 +155,85 @@ struct ChatReadingPositionTests {
             nil)
     }
 
+    @Test func `a delayed resize during pagination follows only the original message and keeps the drag`() {
+        var policy = ChatReadingPolicy()
+        policy.setMode(nil)
+        var message = Self.row(Self.key(), y: 0, height: 2772)
+        message.paddingTop = 7
+        policy.olderPageWillPrepend(Self.geometry(offset: 1044, content: 2875), topRow: message)
+        message.paddingTop = 0
+        message.frame.origin.y = 827
+        #expect(Self.layout(&policy, Self.geometry(offset: 1044, content: 3695), interacting: true, rows: [message]) ==
+            ChatReadingWrite(y: 1864, reason: .prepend))
+        for _ in 0..<6 { policy.prependFrameEnded() }
+        #expect(Self.layout(&policy, Self.geometry(offset: 1954, content: 3695), interacting: true, rows: [message]) == nil)
+        #expect(Self.layout(&policy, Self.geometry(offset: 1954, content: 4335), interacting: true, rows: [message]) == nil)
+        message.frame.origin.y += 640
+        #expect(Self.layout(&policy, Self.geometry(offset: 1954, content: 4335), interacting: true, rows: [message]) ==
+            ChatReadingWrite(y: 2594, reason: .prepend))
+        message.frame.origin.y += 120
+        #expect(Self.layout(&policy, Self.geometry(offset: 2714, content: 4455), interacting: true, rows: [message]) == nil)
+        #expect(policy.jumpToLatest(Self.geometry(offset: 2714, content: 4455))?.y == 3855)
+        #expect(!policy.needsNextPass)
+    }
+
+    @Test func `a self sizing correction below the reading point does not move the text even after settling`() {
+        var policy = ChatReadingPolicy()
+        policy.setMode(nil)
+        var message = Self.row(Self.key(), y: 0, height: 1819)
+        message.paddingTop = 7
+        policy.olderPageWillPrepend(Self.geometry(offset: 1073, content: 2532), topRow: message)
+        message.frame.origin.y = 2059
+        message.paddingTop = 0
+        #expect(Self.layout(&policy, Self.geometry(offset: -112, content: 4584), rows: [message])?.y == 3125)
+        message.frame.size.height -= 299
+        #expect(Self.layout(&policy, Self.geometry(offset: 2826, content: 4285), rows: [message])?.y == 3125)
+        for _ in 0..<ChatReadingPolicy.prependSettleFrames { policy.prependFrameEnded() }
+        #expect(!policy.needsNextPass)
+        message.frame.size.height += 299
+        #expect(Self.layout(&policy, Self.geometry(offset: 3424, content: 4584), rows: [message]) ==
+            ChatReadingWrite(y: 3125, reason: .anchor))
+    }
+
+    @Test func `a visible neighbor survives a missing page anchor and releases on the next drag`() {
+        var policy = ChatReadingPolicy()
+        policy.setMode(nil)
+        let first = Self.row(Self.key(), y: 950)
+        var next = Self.row(Self.key(), y: 1050)
+        policy.olderPageWillPrepend(Self.geometry(offset: 1000, content: 3000), topRow: first, neighbors: [next])
+        next.frame.origin.y += 800
+        #expect(Self.layout(&policy, Self.geometry(offset: 0, content: 4100), rows: [next])?.y == 1800)
+        policy.prependFrameEnded()
+        policy.readerBeganScrolling()
+        #expect(!policy.needsNextPass)
+        #expect(Self.layout(&policy, Self.geometry(offset: 1730, content: 4400), interacting: true, rows: [next]) == nil)
+    }
+
+    @Test func `a temporary height limit does not replace the reading position`() {
+        var policy = ChatReadingPolicy()
+        policy.setMode(nil)
+        var message = Self.row(Self.key(), y: 827, height: 2868)
+        policy.olderPageWillPrepend(Self.geometry(offset: 716, content: 3695), topRow: message)
+        message.frame.origin.y += 1922
+        message.frame.size.height = 946
+        let limited = ChatReadingGeometry(offsetY: 716, contentHeight: 2801, viewportHeight: 912, insetTop: 112, insetBottom: 0)
+        #expect(Self.layout(&policy, limited, interacting: true, rows: [message])?.y == 1889)
+        var frame = limited
+        frame.offsetY = 1889
+        #expect(Self.layout(&policy, frame, interacting: true, rows: [message]) == nil)
+        frame.contentHeight = 3695
+        #expect(Self.layout(&policy, frame, interacting: true, rows: [message])?.y == 2638)
+    }
+
     @Test func `a settled prepend leaves later content changes alone`() {
         var policy = ChatReadingPolicy()
         policy.setMode(nil)
         policy.olderPageWillPrepend(Self.geometry(offset: 1000, content: 5000))
         #expect(Self.layout(&policy, Self.geometry(offset: 1000, content: 7000)) ==
             ChatReadingWrite(y: 3000, reason: .prepend))
-        for _ in 0..<ChatReadingPolicy.prependSettlePasses {
+        for _ in 0..<ChatReadingPolicy.prependSettleFrames {
             #expect(Self.layout(&policy, Self.geometry(offset: 3000, content: 7000)) == nil)
+            policy.prependFrameEnded()
         }
         #expect(policy.prepend == nil)
         #expect(!policy.needsNextPass)
@@ -176,8 +247,9 @@ struct ChatReadingPositionTests {
         var policy = ChatReadingPolicy()
         policy.setMode(nil)
         policy.olderPageWillPrepend(Self.geometry(offset: 1000, content: 5000))
-        for _ in 0..<ChatReadingPolicy.prependPassLimit {
+        for _ in 0..<ChatReadingPolicy.prependFrameLimit {
             _ = Self.layout(&policy, Self.geometry(offset: 1000, content: 5000))
+            policy.prependFrameEnded()
         }
         #expect(policy.prepend == nil)
     }

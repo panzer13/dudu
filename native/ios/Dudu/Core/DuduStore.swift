@@ -2113,9 +2113,7 @@ final class DuduStore: ObservableObject {
         return try await conversationImages.store(payload, for: imageKey, fullSize: false)
     }
 
-    /// `beforeApply` runs once the page is in hand and before it is worked into the conversation: the history view uses it to wait until it is at rest.
-    /// `willApply` runs in the same turn as `apply`, with nothing in between: the history view raises its flag there, so that no layout between the wait and the page can lower it.
-    func loadEarlierHistory(target: DraftTarget, beforeApply: (() async -> Void)? = nil, willApply: (() -> Void)? = nil) async throws {
+    func loadEarlierHistory(target: DraftTarget, beforeApply: (@MainActor () async throws -> Void)? = nil, willApply: (() -> Void)? = nil) async throws {
         guard target == selectedDraftTarget, historyLoadTarget != target, let before = earlierHistoryBoundary else { return }
         let identifier = UUID()
         historyLoadID = identifier
@@ -2139,7 +2137,6 @@ final class DuduStore: ObservableObject {
               selection == sessionSelectionGeneration, transcript != nil,
               activeComputer?.id == target.computerID, selectedSession?.id == target.sessionID else { return }
         guard let previous = page.transcript.beforeSeq, previous < before else { throw DuduFailure.protocolError }
-        await beforeApply?()
         while true {
             guard transcript?.beforeSeq == before, (transcript?.throughSeq ?? -1) >= (through ?? -1) else { return }
             let revision = transcriptRevision
@@ -2150,8 +2147,9 @@ final class DuduStore: ObservableObject {
                     approvals.compactMap(\.detail),
                 hidden: shownHidden
             )
+            try await beforeApply?()
             guard !Task.isCancelled, connection == generation, watchID == currentWatchID,
-                  selection == sessionSelectionGeneration,
+                  selection == sessionSelectionGeneration, historyLoadID == identifier, transcript?.beforeSeq == before,
                   activeComputer?.id == target.computerID, selectedSession?.id == target.sessionID else { return }
             guard revision == transcriptRevision else { continue }
             willApply?()

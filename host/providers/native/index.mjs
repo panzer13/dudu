@@ -437,7 +437,7 @@ export function createNativeSessions({ sources, persistence, workspaces, attachm
     return undefined;
   }
 
-  async function list({ query = '', provider, refresh = false, limit = 200 } = {}) {
+  async function list({ query = '', provider, refresh = false, limit = 200, issueKeywords } = {}) {
     const snapshot = await scan({ refresh });
     const terms = termsOf(query);
     const inside = new Map(await Promise.all(terms.map(async (term) => [term, await content.find(term)])));
@@ -445,10 +445,12 @@ export function createNativeSessions({ sources, persistence, workspaces, attachm
     for (const session of snapshot.sessions) {
       if (provider && session.provider !== provider) continue;
       const key = keyOf(session);
+      const linked = terms.length && issueKeywords ? links.get(session.provider, session.id) : null;
+      const issue = terms.length && issueKeywords ? (linked && issueKeywords(`dsh:${linked}`)) || issueKeywords(key) : '';
       let score = terms.length ? 0 : 1;
       let needsEvidence = false;
       for (const term of terms) {
-        const weight = metadataWeight(session, term);
+        const weight = issue.includes(term) ? 8 : metadataWeight(session, term);
         const hit = inside.get(term).get(key);
         if (!weight && !hit) { score = 0; break; }
         score += weight || 1;

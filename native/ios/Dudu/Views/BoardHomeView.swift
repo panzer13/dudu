@@ -149,7 +149,7 @@ struct BoardView: View {
                         subIssues = issue
                     }) { open(entry, trace: $0) }
                         .disabled(busy(entry))
-                        .contextMenu { menu(for: entry) } preview: { SidebarSessionCard(title: title(entry)) }
+                        .contextMenu { menu(for: entry) } preview: { SidebarSessionCard(title: entry.displayTitle) }
                 }
             }
         }
@@ -178,13 +178,14 @@ struct BoardView: View {
                                 ))
                         }
                     }
-                Text(title(entry)).font(.system(size: 11.5)).foregroundStyle(DuduStyle.muted)
+                BoardConversationTitle(title: title(entry), parent: entry.issue?.parent)
+                    .font(.system(size: 11.5)).foregroundStyle(DuduStyle.muted)
                     .lineLimit(1).frame(width: 54)
             }
             .frame(width: 54, height: BoardHomeLayout.pinnedRowHeight, alignment: .top).contentShape(Rectangle())
         }
         .buttonStyle(.plain).disabled(busy(entry))
-        .contextMenu { menu(for: entry) } preview: { SidebarSessionCard(title: title(entry)) }
+        .contextMenu { menu(for: entry) } preview: { SidebarSessionCard(title: entry.displayTitle) }
     }
 
     private func menu(for entry: BoardConversation) -> some View {

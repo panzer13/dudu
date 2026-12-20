@@ -216,10 +216,11 @@ const FILTER_PARSERS = {
   receivedFrom: timestamp, receivedTo: timestamp,
   completedFrom: timestamp,
   q: (value) => {
-    if (referenceId(value)) return String(value).trim().toUpperCase();
+    const ref = referenceId(value);
+    if (ref) return { ref };
     const query = matchQuery(typeof value === 'string' ? value : '');
     if (!query) throw new Invalid('needs at least one word');
-    return query;
+    return { query, text: value.trim().toLowerCase() };
   },
 };
 const RANGES = [
@@ -325,9 +326,15 @@ function filterSql(filter, skip = null) {
     params.push(filter[key]);
   }
   if (filter.q) {
-    const ref = referenceId(filter.q);
-    sql.push(ref ? ref.sql : 'id IN (SELECT rowid FROM issues_fts WHERE issues_fts MATCH ?)');
-    params.push(...(ref ? ref.params : [filter.q]));
+    const { ref, query, text } = filter.q;
+    if (ref) {
+      sql.push(`((${ref.sql}) OR parent_id IN (SELECT id FROM issues WHERE ${ref.sql}))`);
+      params.push(...ref.params, ...ref.params);
+    } else {
+      sql.push(`(id IN (SELECT rowid FROM issues_fts WHERE issues_fts MATCH ?) OR
+        EXISTS (SELECT 1 FROM issues p WHERE p.id = issues.parent_id AND instr(lower(p.title || '#' || issues.title), ?) > 0))`);
+      params.push(query, text);
+    }
   }
   return { sql: sql.join(' AND '), params };
 }
@@ -1021,14 +1028,36 @@ export function createIssues({ file, now = Date.now, lifecycleState = () => null
     const query = check('q', text(300), q).toLowerCase().trim();
     const max = check('limit', integer(1, 200), limit);
     const terms = query.split(/\s+/).filter(Boolean);
-    const label = "lower(coalesce(project_key || '-' || project_number, '') || ' #' || id || ' ' || title || ' ' || agent || CASE WHEN agent='codex' THEN ' chatgpt' ELSE '' END || ' ' || coalesce(project_name, ''))";
+    const label = `lower(coalesce(project_key || '-' || project_number, '') || ' #' || id || ' ' ||
+      coalesce((SELECT coalesce(p.project_key || '-' || p.project_number, '#' || p.id) || ' ' || p.title || '#' FROM issues p WHERE p.id = issues.parent_id), '') ||
+      title || ' ' || agent || CASE WHEN agent='codex' THEN ' chatgpt' ELSE '' END || ' ' || coalesce(project_name, ''))`;
     const where = ['agent IS NOT NULL', "session IS NOT NULL AND session <> ''", ...terms.map(() => `instr(${label}, ?) > 0`)].join(' AND ');
     const rows = stmt(`SELECT * FROM issues WHERE ${where}
       ORDER BY CASE WHEN status IN ('todo', 'in_progress', 'in_review') THEN 0 ELSE 1 END, updated_at DESC, id DESC LIMIT ?`).all(...terms, max);
     return success({ items: rows.map((row) => {
       const issue = toIssue(row);
-      return { id: issue.id, ref: issue.ref, title: issue.title, agent: issue.agent, project: issue.project, session: issue.session };
+      return { id: issue.id, ref: issue.ref, title: issue.title, ...(issue.parent ? { parent: issue.parent } : {}), agent: issue.agent, project: issue.project, session: issue.session };
     }) });
+  }
+
+  function sessionIssues() {
+    const rows = stmt(`SELECT child.session, child.id, child.project_key || '-' || child.project_number AS ref, child.title,
+      parent.id AS parent_id, parent.project_key || '-' || parent.project_number AS parent_ref, parent.title AS parent_title,
+      parent.status AS parent_type, coalesce(parent.workflow_status, parent.status) AS parent_status
+      FROM issues child LEFT JOIN issues parent ON parent.id = child.parent_id
+      WHERE child.session IS NOT NULL
+      ORDER BY child.status IN ('done','canceled'), child.updated_at DESC, child.id DESC`).all();
+    const bySession = new Map();
+    for (const row of rows) {
+      if (bySession.has(row.session)) continue;
+      const issue = { id: row.id, ref: row.ref };
+      if (row.parent_id) {
+        issue.title = row.title;
+        issue.parent = { id: row.parent_id, ref: row.parent_ref, title: row.parent_title, status: row.parent_status, statusType: row.parent_type };
+      }
+      bySession.set(row.session, issue);
+    }
+    return bySession;
   }
 
   function counts() {
@@ -1133,6 +1162,7 @@ export function createIssues({ file, now = Date.now, lifecycleState = () => null
       return success({ statuses: workflow.rows(), moved: used.length });
     })),
     office: guarded(office),
+    sessionIssues,
     findBySession: guarded((session) => {
       const row = stmt("SELECT * FROM issues WHERE session = ? ORDER BY status IN ('done','canceled'), updated_at DESC, id DESC LIMIT 1").get(check('session', text(300, true), session));
       return success({ issue: row ? toIssue(row) : null });

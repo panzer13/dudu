@@ -33,16 +33,16 @@ Dudu 支持手机端管理，iOS 在 [App Store](https://apps.apple.com/cn/app/d
 - 基于 DSH 底座开发插件，可以利用 DSH 提供的所有功能和便捷性，并将 DSH 扩展至多 Agent 支持且深度集成在 GUI 中。
 - 支持 Claude、Codex、Antigravity、Pi、Grok、Kimi、OpenCode、CodeBuddy、Devin、Factory、Qwen、Qoder TUI Agent，可以随时在 TUI resume 会话。
 - 可以方便地导入已有的 DSH、Claude、Codex 会话。
+- 支持在同一会话中切换智能体并自动交接上下文。
 - 通过个人助理嘟嘟，用对话的方式管理所有功能。
 - 不活跃的智能体会自动**进入深度休眠，避免占用内存**。
 - 以 Issue 看板为核心，进行协作和会话管理。
 - 像聊天软件一样管理会话状态，简单高效且直观。
-- 手机 APP 虽然是为嘟嘟开发的，但本质就是 DSH 的手机客户端。
+- 手机和电脑即使不在同一网络，也可以通过 Relay 服务连接。
 - 收集器把你所有的信息收集到收件箱中，统一管理和分发。
 - 通过定时任务，可以派任意 Agent(Pi、DSH、CC、嘟嘟等)去做任何事情，比如邮件管理、日常巡检。
 - 可以在仪表盘右上角快速查看 Claude、Codex、DeepSeek 的额度。
 - 仪表盘上的每个小组件都可以拖动、调整大小，也可以让嘟嘟写自己的小组件。
-- 还有一个可爱的办公室，无聊的时候可以看看你的 Agent 都在干什么。
 
 ## 设计理念
 

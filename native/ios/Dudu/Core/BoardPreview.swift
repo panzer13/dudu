@@ -17,7 +17,7 @@ enum BoardMessagePreview {
                 withTemplate: NSRegularExpression.escapedTemplate(for: placeholder)
             )
         }
-        return GroupChat.plain(MarkdownContent(value).renderPlainText())
+        return GroupChat.plain(ChatMarkdown.content(value).renderPlainText())
             .split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 }

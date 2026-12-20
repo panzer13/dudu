@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createDshLlm } from '../host/assistant/dispatch/dsh-llm.mjs';
 import { createSessionTakeover } from '../host/assistant/home/session-takeover.mjs';
 import { createIssues } from '../host/assistant/issues/index.mjs';
 
@@ -164,4 +165,35 @@ test('a conversation only the harness has is put into DSH as part of the takeove
   assert.equal(kept.outcome, 'success');
   assert.equal(kept.issue.session, 'claude:another');
   assert.equal('session' in kept, false);
+});
+
+test('createDshLlm prefers Dudu\'s configured model over DSH\'s first fallback provider when DSH defaults to a harness, and takeover reports failure reasons', async (t) => {
+  const streamed: any[] = [];
+  const ctx = {
+    agentDefaultModel: { currentSelection: () => ({ provider: 'claude', model: 'opus' }) },
+    llm: {
+      listProviders: () => [
+        { id: 'deepseek-account', name: 'DeepSeek Account' },
+        { id: 'deepseek-official', name: 'DeepSeek API' },
+      ],
+      listModels: async (id: string) => id === 'deepseek-account'
+        ? [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }]
+        : [{ id: 'deepseek-flash', name: 'DeepSeek Flash' }],
+      resolveModelInfo: async () => ({}),
+      async *stream(request: any) {
+        streamed.push(request);
+        yield { type: 'text-delta', text: '{"brief":"ok"}' };
+      },
+    },
+  };
+  const llm = createDshLlm(ctx, { preferred: () => ({ provider: 'deepseek-official', model: 'deepseek-flash' }) });
+  assert.equal(await llm([{ role: 'user', content: 'hi' }]), '{"brief":"ok"}');
+  assert.equal(streamed[0].provider, 'deepseek-official');
+  assert.equal(streamed[0].model, 'deepseek-flash');
+
+  const failing = world(t, { decide: () => { throw new Error('Insufficient Balance'); } });
+  const result = await failing.take();
+  assert.equal(result.outcome, 'error');
+  assert.equal(result.code, 'takeover_failed');
+  assert.equal(result.message, 'Insufficient Balance');
 });

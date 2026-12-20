@@ -29,12 +29,12 @@ actor StreamingReplyFormatting {
             if let lastSettled, lastSettled.text == parts.settled {
                 settled = lastSettled.content
             } else {
-                let content = MarkdownContent(parts.settled)
+                let content = ChatMarkdown.content(parts.settled)
                 lastSettled = (parts.settled, content)
                 settled = content
             }
         }
-        return StreamingReplyPrepared(text: text, parts: parts, settled: settled, tail: parts.tail.isEmpty ? nil : MarkdownContent(parts.tail))
+        return StreamingReplyPrepared(text: text, parts: parts, settled: settled, tail: parts.tail.isEmpty ? nil : ChatMarkdown.content(parts.tail))
     }
 
     nonisolated static func parts(for text: String) -> StreamingReplyParts {

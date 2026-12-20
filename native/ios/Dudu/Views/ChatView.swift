@@ -17,15 +17,18 @@ struct ChatView: View {
     @State private var voicePress = VoicePressState()
     @State private var draft = ""
     @State private var previousDraftTarget: DraftTarget?
-    @State private var preparedPhotos: [PreparedPhotoAttachment] = []
-    @State private var compressedPhotoBytes = 0
+    @State private var photos = ComposerPhotos()
     @State private var selectedPhotos: [PhotosPickerItem] = []
+    @State private var photoPickerTarget: DraftTarget?
     @State private var isPhotoPickerPresented = false
-    @State private var selectedVideo: PhotosPickerItem?
-    @State private var isVideoPickerPresented = false
-    @State private var photoNotice: String?
+    /// What the album picker offers: pictures, videos or both, by what the draft may still take.
+    @State private var albumFilter: PHPickerFilter = .images
+    @State private var albumLimit = 1
+    /// Videos picked in the album wait here and are sent one after another through the file upload.
+    @State private var videoQueue: [PhotosPickerItem] = []
+    @State private var isCameraPresented = false
+    @State private var cameraMedia: CameraCapture.Media = [.photo]
     @State private var commandResult: DuduToastMessage?
-    @State private var photoLoadGeneration = 0
     @State private var followsLatestMessage = true
     @State private var latestContentVisible = false
     @State private var readFrame = PagePresentationFrame()
@@ -131,23 +134,23 @@ struct ChatView: View {
                 handleFileImport(result)
             }
         .photosPicker(
-            isPresented: $isVideoPickerPresented,
-            selection: $selectedVideo,
-            matching: .videos,
-            preferredItemEncoding: .current
-        )
-        .photosPicker(
             isPresented: $isPhotoPickerPresented,
             selection: $selectedPhotos,
-            maxSelectionCount: max(1, PhotoAttachments.maximumPhotoCount - preparedPhotos.count),
-            matching: .images
+            maxSelectionCount: albumLimit,
+            selectionBehavior: .ordered,
+            matching: albumFilter,
+            preferredItemEncoding: .current
         )
+        .fullScreenCover(isPresented: $isCameraPresented) {
+            CameraCapture(media: cameraMedia, onCapture: handleCameraCapture)
+                .ignoresSafeArea()
+        }
         .overlay(alignment: .bottom) {
             VoiceCaptureLayer(capture: speechCapture, press: voicePress, isVoiceMode: isVoiceMode)
         }
         .overlay(alignment: .top) {
             ChatFeedbackOverlay(
-                store: store, capture: speechCapture, commandResult: $commandResult, photoNotice: $photoNotice,
+                store: store, capture: speechCapture, commandResult: $commandResult, photoNotice: $photos.notice,
                 onDismissVoiceNotice: cancelVoiceCapture
             )
             .padding(.horizontal, 24)
@@ -227,35 +230,15 @@ struct ChatView: View {
         }
         .onChange(of: selectedPhotos) { _, items in
             guard !items.isEmpty else { return }
-            DuduLog.record("photos.select")
-            photoLoadGeneration += 1
-            let loadGeneration = photoLoadGeneration
-            let sessionID = store.selectedSession?.id
-            let computerID = store.activeComputer?.id
-            let existingCount = preparedPhotos.count
-            let existingBytes = compressedPhotoBytes
-            Task {
-                let result = await PhotoAttachments.load(
-                    items,
-                    existingCount: existingCount,
-                    existingBytes: existingBytes
-                )
-                guard loadGeneration == photoLoadGeneration,
-                      sessionID == store.selectedSession?.id,
-                      computerID == store.activeComputer?.id else { return }
-                preparedPhotos.append(contentsOf: result.photos)
-                compressedPhotoBytes = preparedPhotos.reduce(0) { $0 + $1.compressedBytes }
-                if result.rejectedCount > 0 {
-                    photoNotice = L10n.text("部分照片未添加")
-                }
-                selectedPhotos = []
+            selectedPhotos = []
+            guard let photoPickerTarget, photoPickerTarget == draftTarget else { return }
+            let videos = items.filter { $0.supportedContentTypes.contains { $0.conforms(to: .movie) } }
+            let pictures = items.filter { item in !videos.contains(item) }
+            if !pictures.isEmpty { photos.append(pictures) }
+            if !videos.isEmpty {
+                videoQueue.append(contentsOf: videos)
+                startQueuedVideo()
             }
-        }
-        .onChange(of: selectedVideo) { _, item in
-            guard let item else { return }
-            selectedVideo = nil
-            DuduLog.record("videos.select")
-            prepareFile(name: L10n.text("发送视频")) { try await VideoAttachments.load(item) }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { resumeEarlierHistoryRead() }
@@ -367,7 +350,7 @@ struct ChatView: View {
     private var questionsMayOpen: Bool {
         scenePhase == .active && !isOverlayOpen && !isPageTransitioning && questionSheetID == nil
             && attachmentSheetRequest == nil && goalEditor == nil && queueEditor == nil && planPreview == nil && contextPicker == nil
-            && !isFileImporterPresented && !isPhotoPickerPresented && !isVideoPickerPresented
+            && !isFileImporterPresented && !isPhotoPickerPresented && !isCameraPresented
     }
 
     private var draftBinding: Binding<String> {
@@ -400,19 +383,18 @@ struct ChatView: View {
     private func resetComposerAttachments() {
         goalEditor = nil
         queueEditor = nil
-        photoLoadGeneration += 1
+        photoPickerTarget = nil
+        isPhotoPickerPresented = false
         fileLoadTask?.cancel()
         fileLoadTask = nil
         fileLoadID = nil
-        preparedPhotos = []
+        photos.reset()
         preparedFiles = []
         uploadingFileName = nil
         composerIntent = .message
-        compressedPhotoBytes = 0
-        photoNotice = nil
         selectedPhotos = []
-        selectedVideo = nil
-        isVideoPickerPresented = false
+        videoQueue = []
+        isCameraPresented = false
         composerFocused = false
         cancelVoiceCapture()
     }
@@ -672,7 +654,9 @@ struct ChatView: View {
                         && transitionHistory == nil && draftTarget == target
                 }) {
                     // Keep the reader's visible rows still when an earlier page is prepended.
-                    try await store.loadEarlierHistory(target: target, willApply: {
+                    try await store.loadEarlierHistory(target: target, beforeApply: {
+                        try await scrollGate.waitToPublishOlderHistory()
+                    }, willApply: {
                         scrollGate.olderPageWillPrepend()
                     })
                 }
@@ -1001,7 +985,7 @@ struct ChatView: View {
         if !store.displayedQueuedMessages.isEmpty || store.goal != nil { return true }
         if store.selectedSession != nil, !store.isChoosingWorkspace, !store.todos.isEmpty { return true }
         if store.transcript == nil, let sessionID = store.selectedSession?.id, store.approvals.contains(where: { $0.sessionId == sessionID }) { return true }
-        return !preparedPhotos.isEmpty || !preparedFiles.isEmpty || uploadingFileName != nil
+        return hasAttachmentTiles
     }
 
     @ViewBuilder
@@ -1172,12 +1156,12 @@ struct ChatView: View {
 
 
     private var hasAttachmentTiles: Bool {
-        !preparedPhotos.isEmpty || !preparedFiles.isEmpty || uploadingFileName != nil
+        !photos.items.isEmpty || !preparedFiles.isEmpty || uploadingFileName != nil
     }
 
     private var hasSendableContent: Bool {
         !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || !preparedPhotos.isEmpty
+            || !photos.items.isEmpty
             || !preparedFiles.isEmpty
     }
 
@@ -1225,14 +1209,10 @@ struct ChatView: View {
         VStack(spacing: 0) {
             if hasAttachmentTiles {
                 ComposerAttachmentTiles(
-                    photos: preparedPhotos,
+                    photos: photos.items,
                     files: preparedFiles,
                     uploadingFileName: uploadingFileName,
-                    onRemovePhoto: { photo in
-                        DuduLog.record("photos.remove")
-                        preparedPhotos.removeAll { $0.id == photo.id }
-                        compressedPhotoBytes = max(0, compressedPhotoBytes - photo.compressedBytes)
-                    },
+                    onRemovePhoto: photos.remove(id:),
                     onRemoveFile: { file in
                         DuduLog.record("files.remove")
                         preparedFiles.removeAll { $0.id == file.id }
@@ -1459,7 +1439,8 @@ struct ChatView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(store.isSending || store.isChoosingProvider || isGoalWorking || store.selectedSession == nil || uploadingFileName != nil)
+            .disabled(store.isSending || store.isChoosingProvider || isGoalWorking || store.selectedSession == nil || uploadingFileName != nil || photos.isPreparing)
+            .opacity(photos.isPreparing ? 0.42 : 1)
             .accessibilityLabel(L10n.text("发送"))
             .accessibilityIdentifier("composer.send")
         }
@@ -1487,23 +1468,21 @@ struct ChatView: View {
     private func attachmentSheet(for page: ComposerAttachmentSheet.Page) -> some View {
         let requestID = attachmentSheetRequest?.id
         let rows = ComposerAttachmentSheet.commandRowCount(
-            isTaskRunning: store.selectedSession?.status == "running",
             hasReasoningLevels: !store.currentEfforts.isEmpty || store.currentCodexSpeed != nil
         )
         return ComposerAttachmentSheet(
             store: store,
             initialPage: page,
             // Through Relay no picture, video or file is sent (the same grey as a full box): the computer carries text only.
-            canAddPhotos: preparedPhotos.count < PhotoAttachments.maximumPhotoCount && store.allowsImages,
-            canAddVideos: preparedFiles.count < FileAttachments.maximumCount && uploadingFileName == nil && !store.isTextOnly,
-            canAddFiles: preparedFiles.count < FileAttachments.maximumCount && uploadingFileName == nil && !store.isTextOnly,
-            onAddPhotos: { dismissAttachmentSheet(then: .photos) },
-            onAddVideos: { dismissAttachmentSheet(then: .videos) },
+            canAddAlbum: canAddPictures || canAddVideos,
+            canAddCamera: CameraCapture.isAvailable && !cameraMediaNow.isEmpty,
+            canAddFiles: canAddVideos && uploadingFileName == nil,
+            onAddAlbum: { dismissAttachmentSheet(then: .album) },
+            onAddCamera: { dismissAttachmentSheet(then: .camera) },
             onAddFiles: { dismissAttachmentSheet(then: .files) },
             onGoal: { dismissAttachmentSheet(then: .goal) },
             onPlan: { dismissAttachmentSheet(then: .plan) },
             onCompact: { dismissAttachmentSheet(then: .compact) },
-            onStopTask: { Task { await store.stopSession() } },
             onClose: {
                 if attachmentSheetRequest?.id == requestID { attachmentSheetRequest = nil }
             }
@@ -1535,14 +1514,23 @@ struct ChatView: View {
         guard let action = pendingSheetAction else { return }
         pendingSheetAction = nil
         switch action {
-        case .photos:
-            guard preparedPhotos.count < PhotoAttachments.maximumPhotoCount, store.allowsImages else { return }
+        case .album:
+            guard let target = draftTarget, canAddPictures || canAddVideos else { return }
             DuduLog.record("photos.open")
+            photoPickerTarget = target
+            albumFilter = mediaFilter(photos: canAddPictures, videos: canAddVideos)
+            albumLimit = max(1, (canAddPictures ? photos.remainingCount : 0) + (canAddVideos ? FileAttachments.maximumCount - preparedFiles.count : 0))
             isPhotoPickerPresented = true
-        case .videos:
-            guard preparedFiles.count < FileAttachments.maximumCount, uploadingFileName == nil, !store.isTextOnly else { return }
-            DuduLog.record("videos.open")
-            isVideoPickerPresented = true
+        case .camera:
+            guard let target = draftTarget, !cameraMediaNow.isEmpty else { return }
+            guard CameraCapture.isAllowed else {
+                store.error = L10n.text("请在系统设置中允许相机访问。")
+                return
+            }
+            DuduLog.record("camera.open")
+            photoPickerTarget = target
+            cameraMedia = cameraMediaNow
+            isCameraPresented = true
         case .files:
             guard !store.isTextOnly else { return }
             DuduLog.record("files.open")
@@ -1665,6 +1653,47 @@ struct ChatView: View {
         }
     }
 
+    /// Through Relay no picture, video or file is sent: the computer carries text only.
+    private var canAddPictures: Bool { photos.remainingCount > 0 && store.allowsImages }
+    private var canAddVideos: Bool {
+        preparedFiles.count + videoQueue.count < FileAttachments.maximumCount && !store.isTextOnly
+    }
+
+    /// A video taken with the camera goes straight into the file upload, which takes one file at a time.
+    private var cameraMediaNow: CameraCapture.Media {
+        CameraCapture.Media(photos: canAddPictures, videos: canAddVideos && uploadingFileName == nil)
+    }
+
+    private func mediaFilter(photos: Bool, videos: Bool) -> PHPickerFilter {
+        if photos && videos { return .any(of: [.images, .videos]) }
+        return photos ? .images : .videos
+    }
+
+    private func startQueuedVideo() {
+        guard uploadingFileName == nil, !videoQueue.isEmpty, preparedFiles.count < FileAttachments.maximumCount else { return }
+        let item = videoQueue.removeFirst()
+        DuduLog.record("videos.select")
+        prepareFile(name: L10n.text("发送视频")) { try await VideoAttachments.load(item) }
+    }
+
+    private func handleCameraCapture(_ result: CameraCapture.Result) {
+        isCameraPresented = false
+        guard let photoPickerTarget, photoPickerTarget == draftTarget else { return }
+        switch result {
+        case .cancelled:
+            break
+        case .photo(let data):
+            DuduLog.record("camera.photo")
+            photos.enqueue { data }
+        case .video(let url):
+            DuduLog.record("camera.video")
+            prepareFile(name: L10n.text("发送视频")) {
+                defer { try? FileManager.default.removeItem(at: url) }
+                return try await FileAttachments.load(url)
+            }
+        }
+    }
+
     private func handleFileImport(_ result: Result<[URL], Error>) {
         guard case let .success(urls) = result, let url = urls.first else { return }
         prepareFile(name: url.lastPathComponent) { try await FileAttachments.load(url) }
@@ -1683,6 +1712,7 @@ struct ChatView: View {
                     uploadingFileName = nil
                     fileLoadID = nil
                     fileLoadTask = nil
+                    startQueuedVideo()
                 }
             }
             do {
@@ -1770,12 +1800,12 @@ struct ChatView: View {
     }
 
     private func send() {
+        guard let attachments = photos.attachments else { return }
         if case .goal = composerIntent {
             sendGoal()
             return
         }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let attachments = preparedPhotos.map(\.attachment)
         guard let sessionID = store.selectedSession?.id,
               let computerID = store.activeComputer?.id,
               !text.isEmpty || !attachments.isEmpty || !preparedFiles.isEmpty else { return }
@@ -1795,9 +1825,8 @@ struct ChatView: View {
                 assistantRecipient: recipient
             ) {
                 updateDraft("")
-                preparedPhotos = []
+                photos.didSend(attachments)
                 preparedFiles = []
-                compressedPhotoBytes = 0
                 composerFocused = false
             }
         }
@@ -1905,7 +1934,7 @@ struct ChatView: View {
                 }
                 return PreparedPhotoImage(image: image)
             }
-            preparedPhotos = [
+            photos = ComposerPhotos(prepared: [
                 PreparedPhotoAttachment(
                     attachment: UploadAttachment(id: "review-photo-1", name: "photo-3EADA264.jpg", mimeType: "image/jpeg", dataBase64: ""),
                     compressedBytes: 1_000, thumbnailImage: swatch(.systemTeal, .systemIndigo)
@@ -1914,7 +1943,7 @@ struct ChatView: View {
                     attachment: UploadAttachment(id: "review-photo-2", name: "photo-7B1F.jpg", mimeType: "image/jpeg", dataBase64: ""),
                     compressedBytes: 1_000, thumbnailImage: swatch(.systemOrange, .systemPink)
                 )
-            ]
+            ])
         }
         if arguments.contains("-dudu-review-file-chips") {
             preparedFiles = [
@@ -1933,7 +1962,7 @@ struct ChatView: View {
 }
 
 private enum PendingSheetAction {
-    case photos, videos, files, goal, plan, compact
+    case album, camera, files, goal, plan, compact
 }
 
 

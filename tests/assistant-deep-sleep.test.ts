@@ -80,17 +80,27 @@ test('a session that falls asleep is let go of once, and again after it was awak
   } finally { await sleep.close(); }
 });
 
-test('a release that fails does not stop the others, and is not tried again for the same sleep', async () => {
+test('a sleeping issue retries errors and refusals with backoff without sleeping twice or delaying other issues', async () => {
+  let now = 0;
   const warnings: string[] = [];
   const attempts: string[] = [];
   const sleep = createDeepSleep({
-    sessions: { keys: () => ['dsh:a', 'dsh:b'] }, asleep: () => true, intervalMs: 0, log: { warn: (message: string) => warnings.push(message) },
-    release: async (key: string) => { attempts.push(key); if (key === 'dsh:a') throw new Error('refused'); return true; },
+    sessions: { keys: () => ['dsh:a', 'dsh:b'] }, asleep: () => true, now: () => now, intervalMs: 0, log: { warn: (message: string) => warnings.push(message) },
+    release: async (key: string) => {
+      attempts.push(key);
+      if (key === 'dsh:b') return true;
+      if (now === 0) throw new Error('refused');
+      return now >= 30_000;
+    },
   });
   try {
     assert.deepEqual(await sleep.tick(), ['dsh:a', 'dsh:b']);
-    assert.deepEqual(await sleep.tick(), []);
-    assert.deepEqual(attempts, ['dsh:a', 'dsh:b']);
+    for (const [time, count] of [[9999, 2], [10_000, 3], [29_999, 3], [30_000, 4], [90_000, 4]]) {
+      now = time;
+      assert.deepEqual(await sleep.tick(), []);
+      assert.equal(attempts.length, count);
+    }
+    assert.deepEqual(attempts, ['dsh:a', 'dsh:b', 'dsh:a', 'dsh:a']);
     assert.equal(warnings.length, 1);
     assert.match(warnings[0], /refused/);
   } finally { await sleep.close(); }
@@ -149,22 +159,23 @@ test('reading the answer or a new turn starts the wait again, and the owner\'s s
   } finally { await sleep.close(); }
 });
 
-test('a release that is refused is asked again at the next look; one that fails is not asked again for the same turn', async () => {
-  let answer: boolean | Error = false;
-  const attempts: string[] = [];
-  const warnings: string[] = [];
-  const { sleep, clock } = otherConversations({
-    log: { warn: (message: string) => warnings.push(message) },
-    release: async (key: string) => { attempts.push(key); if (answer instanceof Error) throw answer; return answer; },
-  });
+test('release retries expire five minutes after the first attempt even after a delayed tick, and reset for a new turn', async () => {
+  const attempts: number[] = [];
+  const { sleep, clock, state } = otherConversations({ release: async () => { attempts.push(clock.now); return false; } });
   try {
-    clock.now = 31 * MINUTE;
-    await sleep.tick(); await sleep.tick();
-    assert.equal(attempts.length, 2, 'it still has background work: tried at each look');
-    answer = new Error('refused');
-    await sleep.tick(); await sleep.tick(); await sleep.tick();
-    assert.equal(attempts.length, 3, 'a failure is not tried again');
-    assert.equal(warnings.length, 1);
+    const start = 31 * MINUTE;
+    for (const seconds of [0, 10, 30, 70, 150, 269, 270, 300, 390, 500]) {
+      clock.now = start + seconds * 1000;
+      await sleep.tick();
+    }
+    assert.deepEqual(attempts.map(time => (time - start) / 1000), [0, 10, 30, 70, 150, 270]);
+    state.held = [{ key: 'dsh:c', endedAt: clock.now }];
+    clock.now += 30 * MINUTE;
+    await sleep.tick();
+    assert.equal(attempts.at(-1), clock.now);
+    clock.now += 5 * MINUTE + 1;
+    await sleep.tick();
+    assert.equal(attempts.length, 7);
   } finally { await sleep.close(); }
 });
 

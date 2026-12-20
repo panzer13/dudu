@@ -258,8 +258,8 @@ const en = {
       indexing: (done, total) => `Building the search index (${done}/${total})`,
       listPartial: 'Some sessions could not be read, so the list may be incomplete',
       history: 'Conversation history', importLabel: 'Import', takeOverLabel: 'Take over', noMessages: 'No messages', // NEW; Chinese action labels supplied by the owner
-      clear: 'Clear search', more: 'More sessions', openFailed: 'Could not open this session.', takeoverLabel: 'Let Dudu manage this task', // NEW
-      takeoverFailed: 'Could not take over this session.', openIssue: 'Open issue', // NEW
+      clear: 'Clear search', more: 'More sessions', openFailed: 'Could not open this session', takeoverLabel: 'Let Dudu manage this task', // NEW
+      takeoverFailed: 'Could not take over this session', openIssue: 'Open issue', // NEW
       takeoverSuccess: 'Session taken over', // NEW: Chinese supplied by the owner, English awaits review (2026-11-05).
       agents: { claude: 'Claude', codex: 'ChatGPT', pi: 'Pi', dsh: 'DeepSeek Harness' },
     },
@@ -635,8 +635,8 @@ const zh = {
       indexing: (done, total) => `正在建立搜索索引（${done}/${total}）`,
       listPartial: '部分会话没能读取，列表可能不全',
       history: '会话记录', importLabel: '导入', takeOverLabel: '接管', noMessages: '暂无消息', // NEW; action labels supplied by the owner
-      clear: '清空搜索', more: '更多会话', openFailed: '会话没能打开。', takeoverLabel: '交给嘟嘟管理',
-      takeoverFailed: '会话没能接管。', openIssue: '打开事项', // NEW
+      clear: '清空搜索', more: '更多会话', openFailed: '会话没能打开', takeoverLabel: '交给嘟嘟管理',
+      takeoverFailed: '会话没能接管', openIssue: '打开事项', // NEW
       takeoverSuccess: '接管成功', // Owner wording (2026-11-05).
       agents: { claude: 'Claude', codex: 'ChatGPT', pi: 'Pi', dsh: 'DeepSeek Harness' },
     },

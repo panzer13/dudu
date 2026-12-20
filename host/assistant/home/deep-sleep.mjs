@@ -1,4 +1,4 @@
-// Deep sleep releases stopped issue sessions once, after thirty minutes idle or an hour unread.
+// Deep sleep releases stopped issue sessions after thirty minutes idle or an hour unread.
 // Actual work, live questions/approvals and background jobs remain protected by lifecycle checks.
 // Starting or speaking to the session resets its sleep timer. Opening it preserves the timer.
 // Deep sleep releases retained memory while preserving the issue's status and the agent's state.
@@ -24,6 +24,10 @@
 //                (both clients retain unread's red dot and show the crescent for idle only).
 import { DEEP_SLEEP_MS, SLEEPING_MARKS, hasEndedTurn, waitFor } from '../sessions/deep-sleep.mjs';
 
+const RETRY_WINDOW_MS = 5 * 60_000;
+const FIRST_RETRY_MS = 10_000;
+const MAX_DELAY_MS = 120_000;
+
 /**
  * What the DSH sidebar and the phone are told of a session: its snapshot, and `deepSleep: true` when `asleep(key)` says so (it is the crescent of an agent in deep sleep).
  * Only a session whose turn has ended can sleep, so only those are looked up: most of the sessions in a list are not an issue's, and cost nothing.
@@ -34,18 +38,37 @@ export function withDeepSleep(snapshot, key, asleep) {
 }
 
 export function createDeepSleep({ sessions, asleep, release, held = () => [], markOf = () => 'idle', enabled = () => true, afterMs = DEEP_SLEEP_MS, now = Date.now, intervalMs = 60_000, log = console } = {}) {
-  const sleeping = new Set();
-  const waiting = new Map(); // key of a session that is no issue's -> { mark, endedAt, since, failed }: what it was when last looked at, and since when it has been left alone
+  const sleeping = new Map();
+  const waiting = new Map();
   let running = null;
   let closed = false;
+  let timer;
+  let nextRetry = Infinity;
+
+  async function tryRelease(key, entry) {
+    const start = now();
+    entry.deadline ??= start + RETRY_WINDOW_MS;
+    if (entry.done || start > entry.deadline) return;
+    if (entry.retryAt == null || start >= entry.retryAt) {
+      try {
+        if (await release(key)) {
+          entry.done = true;
+          return;
+        }
+      } catch (error) {
+        log.warn?.(`[dudu] Could not release a sleeping session: ${error?.message ?? error}`);
+      }
+      entry.delay = Math.min(MAX_DELAY_MS, entry.delay ? entry.delay * 2 : FIRST_RETRY_MS);
+      entry.retryAt = now() + entry.delay;
+    }
+    if (entry.retryAt <= entry.deadline) nextRetry = Math.min(nextRetry, entry.retryAt);
+  }
 
   /**
    * The conversations that are no issue's but keep a run whose turn has ended. The wait counts from the end of the turn; a change of the session's mark is the owner handling it
-   * (reading the answer makes unread idle), and the wait begins again then. A release that is refused (it still works, or owns background work) is asked again at the next look; one that
-   * fails is not asked again for the same turn.
+   * (reading the answer makes unread idle), and the wait begins again then.
    */
   async function lookAtOthers(issueKeys) {
-    if (!enabled()) { waiting.clear(); return; }
     const ended = new Map();
     for (const { key, endedAt } of held() ?? []) {
       if (typeof key !== 'string' || issueKeys.has(key)) continue;
@@ -56,38 +79,49 @@ export function createDeepSleep({ sessions, asleep, release, held = () => [], ma
       if (closed) return;
       const mark = markOf(key);
       let entry = waiting.get(key);
-      if (!entry || entry.endedAt !== endedAt) entry = { mark, endedAt, since: Number.isFinite(endedAt) ? endedAt : now(), failed: false };
-      else if (entry.mark !== mark) entry = { mark, endedAt, since: now(), failed: false };
+      if (!entry || entry.endedAt !== endedAt) entry = { mark, endedAt, since: Number.isFinite(endedAt) ? endedAt : now() };
+      else if (entry.mark !== mark) entry = { mark, endedAt, since: now() };
       waiting.set(key, entry);
-      if (entry.failed || !SLEEPING_MARKS.includes(mark) || now() - entry.since < waitFor(mark, afterMs)) continue;
-      try { await release?.(key); } catch (error) {
-        entry.failed = true;
-        log.warn?.(`[dudu] The process of a conversation could not be let go of: ${error.message}`);
-      }
+      if (!SLEEPING_MARKS.includes(mark) || now() - entry.since < waitFor(mark, afterMs)) continue;
+      await tryRelease(key, entry);
     }
   }
 
   async function look() {
+    nextRetry = Infinity;
+    if (closed || !enabled()) {
+      sleeping.clear();
+      waiting.clear();
+      return [];
+    }
     const fell = [];
     const issueKeys = new Set(sessions.keys());
+    for (const key of sleeping.keys()) if (!issueKeys.has(key)) sleeping.delete(key);
     for (const key of issueKeys) {
       if (closed) break;
       if (!asleep(key)) { sleeping.delete(key); continue; }
-      if (sleeping.has(key)) continue;
-      sleeping.add(key);
-      fell.push(key);
-      try { await release?.(key); } catch (error) { log.warn?.(`[dudu] An agent in deep sleep could not be let go of: ${error.message}`); }
+      if (!sleeping.has(key)) {
+        sleeping.set(key, {});
+        fell.push(key);
+      }
+      await tryRelease(key, sleeping.get(key));
     }
     await lookAtOthers(issueKeys);
     return fell;
   }
-  const tick = () => (running ??= look().finally(() => { running = null; }));
-  const timer = intervalMs > 0 ? setInterval(() => { void tick().catch(() => {}); }, intervalMs) : null;
-  timer?.unref?.();
+  function schedule() {
+    clearTimeout(timer);
+    if (closed || intervalMs <= 0) return;
+    const delay = Math.min(intervalMs, Math.max(0, nextRetry - now()));
+    timer = setTimeout(() => { void tick().catch(() => {}); }, delay);
+    timer.unref?.();
+  }
+  const tick = () => (running ??= look().finally(() => { running = null; schedule(); }));
+  schedule();
 
   return {
     tick,
     isAsleep: (key) => sleeping.has(key),
-    async close() { closed = true; clearInterval(timer); waiting.clear(); await running?.catch(() => {}); },
+    async close() { closed = true; clearTimeout(timer); await running?.catch(() => {}); sleeping.clear(); waiting.clear(); },
   };
 }

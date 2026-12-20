@@ -413,13 +413,9 @@ export async function startOarRun({ runtime, installation, sessionOptions, promp
   });
   const hasWork = () => resident.hasChildren || resident.backgroundActive;
   let finished = false;
-  // OAR answers a second `dispose()` at once, without waiting for the process: one disposal is kept, so that whoever
-  // asks to close the run waits for the process that the end of the turn already started to stop.
-  let disposal;
-  const dispose = () => (disposal ??= resident.close());
   if (signal?.aborted) {
     if (reused && resident.alive) resident.finishTurn();
-    else await dispose();
+    else await resident.close();
     throw abortReason(signal);
   }
   let unsubscribe = () => {};
@@ -436,7 +432,7 @@ export async function startOarRun({ runtime, installation, sessionOptions, promp
   const yieldForInput = () => {
     if (!finished && held && !foreground) publishHeldStep();
   };
-  async function close({ preserveBackground = false } = {}) {
+  async function close({ preserveBackground = false, retryable = false } = {}) {
     if (!finished) events.push({ type: 'turn-end', ok: false, error: harnessError('The turn was interrupted.', 'ABORTED') });
     held?.continuation?.resolve(true);
     held = undefined;
@@ -446,7 +442,7 @@ export async function startOarRun({ runtime, installation, sessionOptions, promp
     unsubscribe();
     events.close();
     if (preserveBackground && resident.alive) resident.finishTurn();
-    else await dispose();
+    else await resident.close({ retryable });
   }
   // A stop keeps the process for its background work, but only for a run somebody holds: the one that was kept for the next turn, or the one this call has handed out. A process made by
   // this very call that is stopped before the call returns has no holder at all (the bridge gets nothing from a call that throws), and was left running until DSH exited.

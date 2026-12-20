@@ -152,6 +152,29 @@ test('a cold tool-ended session starts the new turn on its native ID without res
   assert.equal(missing.driver.started.length, 0, 'a missing mid-turn process cannot be restarted by repeating work');
 });
 
+test('a cache-affinity digest sessionId keys every store by the real session id carried as dshSessionId', async () => {
+  const driver = fakeDriver();
+  const seen: string[] = [];
+  const bridge = new HarnessBridge({
+    driver,
+    agentOf: (id: string) => { seen.push(id); return { session: { header: { cwd: '/work/project' }, seq: 1 } }; },
+    permissionOf: () => 'workspace-write',
+  });
+  const adapter = createHarnessAdapter(bridge);
+  // ds-bot rewrites sessionId to the h:session: cache-affinity digest and carries the real id
+  // alongside as dshSessionId; every store and run key inside the bridge must be the real one.
+  const pending = collect(adapter.stream({
+    sessionId: 'h:session:' + 'ab'.repeat(27), dshSessionId: 'real-session', messages: [user('u1', 'go')],
+  }));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(seen.length > 0, 'the agent is resolved');
+  assert.ok(seen.every((id) => id === 'real-session'), `store keys use the real session id, got ${JSON.stringify(seen)}`);
+  assert.equal(driver.started[0].cwd, '/work/project');
+  driver.handles[0].push({ type: 'text-delta', text: 'Done.' });
+  driver.handles[0].push({ type: 'turn-end', ok: true });
+  await pending;
+});
+
 test('a turn is replayed step by step: the tool call waits for the harness result and the session id is recorded', async () => {
   const { driver, bridge, adapter } = setup();
   const first = adapter.stream({ sessionId: 's1', messages: [context('c'), user('u1', 'list files')] });
@@ -408,6 +431,28 @@ test('the runs deep sleep may look at are those whose turn has ended, with when 
   assert.ok(Number.isFinite(held.finishedAt) && held.finishedAt >= bridge.runOf('s1')!.startedAt);
   assert.equal(await bridge.release('s1'), true);
   assert.deepEqual(bridge.heldRuns(), [], 'what was let go of is no longer kept');
+});
+
+test('a message arriving during a failed sleep release still starts its own protected turn', async () => {
+  const { driver, bridge } = setup();
+  const previous = await bridge.begin('s1', { prompts: [user('u1', 'work')] });
+  const first = driver.handles[0];
+  first.push({ type: 'turn-end', ok: true });
+  first.end();
+  await previous.pump;
+  const closing = Promise.withResolvers<void>();
+  const close = first.close.bind(first);
+  first.close = () => { first.close = close; return closing.promise; };
+  const release = assert.rejects(bridge.release('s1'), /busy/);
+  const opening = bridge.begin('s1', { prompts: [user('u2', 'continue')], link: { nativeSessionId: 'native-1' } });
+  assert.equal(await bridge.release('s1'), false);
+  closing.reject(new Error('busy'));
+  await release;
+  const next = await opening;
+  assert.equal(bridge.runOf('s1'), next);
+  assert.equal(driver.started[1].resume, 'native-1');
+  assert.equal(await bridge.release('s1'), false);
+  await bridge.dispose();
 });
 
 test('deep sleep lets go of a run whose turn has ended and never of one that works; the next turn starts a harness again on the same native session', async () => {

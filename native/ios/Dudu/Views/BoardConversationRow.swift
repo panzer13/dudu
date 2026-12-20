@@ -88,11 +88,8 @@ struct BoardConversationRow: View {
                     }
                     .frame(height: BoardHomeLayout.titleLineHeight)
                     HStack(spacing: 8) {
-                        Text(entry.preview)
-                            .font(.system(size: 14))
-                            .foregroundStyle(DuduStyle.muted)
-                            .lineLimit(1)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        BoardPreviewLine(text: entry.preview)
+                            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                         if let progress {
                             // Reserve only the visible content; the independent button above retains
                             // the old capsule padding without squeezing the preview further.
@@ -127,6 +124,28 @@ struct BoardConversationRow: View {
     }
 
     private var receivedTime: String { entry.receivedLabel }
+}
+
+struct BoardPreviewLine: UIViewRepresentable {
+    let text: String
+
+    func makeUIView(context: Context) -> UILabel {
+        let label = UILabel()
+        label.font = .systemFont(ofSize: 14)
+        label.textColor = UIColor(DuduStyle.muted)
+        label.numberOfLines = 1
+        label.lineBreakMode = .byCharWrapping
+        return label
+    }
+
+    func updateUIView(_ label: UILabel, context: Context) {
+        label.text = text
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UILabel, context: Context) -> CGSize? {
+        guard let width = proposal.width, width.isFinite else { return nil }
+        return CGSize(width: width, height: ceil(uiView.font.lineHeight))
+    }
 }
 
 private struct BoardProjectChip: View {

@@ -1,5 +1,5 @@
 // What a search found, marked where it was found: in the list's titles and snippets and in the conversation on the right.
-import { textMatch } from '../../../conversation-search.mjs';
+import { conversationKeywords, textMatch } from '../../../conversation-search.mjs';
 
 /** The words of a search, the way the lists match them: lower case, split on spaces. */
 export const queryTerms = (query) => String(query ?? '').toLocaleLowerCase().split(/\s+/).filter(Boolean);
@@ -33,7 +33,7 @@ export function matchSessions(sessions, query) {
   const terms = queryTerms(query);
   if (!terms.length) return list;
   return list.filter((session) => {
-    const text = `${session.title ?? ''} ${session.cwd ?? ''} ${session.id ?? ''} ${session.project?.name ?? ''} ${session.project?.path ?? ''}`.toLocaleLowerCase();
+    const text = `${session.title ?? ''} ${session.cwd ?? ''} ${session.id ?? ''} ${session.project?.name ?? ''} ${session.project?.path ?? ''} ${conversationKeywords(session.issue)}`.toLocaleLowerCase();
     return terms.every((term) => text.includes(term));
   });
 }

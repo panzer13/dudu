@@ -8,6 +8,7 @@ import { cn } from '../lib/cn.js';
 import { T } from '../strings.js';
 import { actorName, describe, isComment, storedSystemText, when } from './activity.js';
 import { AgentMenu } from './AgentMenu.jsx';
+import { IssueHeading } from './conversation-row.jsx';
 import { dueInfo, DUE_ICON_TONE } from './due.js';
 import { DueMenu } from './DueMenu.jsx';
 import { AgentAvatar, DueIcon, PriorityIcon, projectColor, StatusIcon, SubIssueChip } from './icons.jsx';
@@ -131,7 +132,7 @@ export function IssueDetail({ request, id, ids, logo, onBack, onOpen, openSessio
     if (opening) return;
     setOpening(true);
     try { await openSession?.(issue); }
-    catch { toast({ message: T.widgets.sessions.openFailed }); }
+    catch { toast({ tone: 'error', message: T.widgets.sessions.openFailed }); }
     finally { setOpening(false); }
   };
   const [addingLink, setAddingLink] = useState(null); // the kind of link being added (link, pull_request, document), or null
@@ -171,7 +172,7 @@ export function IssueDetail({ request, id, ids, logo, onBack, onOpen, openSessio
         {issue && (
           <>
             <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-            <span className="min-w-0 truncate font-medium">{issue.ref} {issue.title}</span>
+            <span className="flex min-w-0 font-medium"><IssueHeading issue={issue} /></span>
           </>
         )}
         <span className="flex-1" />

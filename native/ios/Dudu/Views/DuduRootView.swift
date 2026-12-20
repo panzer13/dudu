@@ -49,6 +49,7 @@ struct DuduRootView: View {
     /// 嘟嘟's own settings, drawn by the app: the pages of the one that is open.
     @StateObject private var settingsNav = SettingsNavigator()
     @State private var isMakingIssue = false
+    @State private var isAddingCollector = false
     @State private var issueDetail: BoardIssue?
     /// The result of an action on a page of the app's own (a mark on records), under the toolbar.
     @State private var pageToast: DuduToastMessage?
@@ -116,6 +117,9 @@ struct DuduRootView: View {
                 .accessibilityHidden(presentedSheet != nil)
                 .sheet(isPresented: $isMakingIssue) {
                     NewIssueSheet(board: board, store: store)
+                }
+                .sheet(isPresented: $isAddingCollector) {
+                    CollectorAddSheet(store: store) { pageToast = $0 }
                 }
                 .sheet(isPresented: $showsQuota) {
                     QuotaSheet(model: quota, store: store)
@@ -1152,6 +1156,8 @@ struct DuduRootView: View {
                     .buttonStyle(DuduGlassCapsuleButtonStyle())
                     .accessibilityIdentifier("collector.selectAll")
                 }
+            } else {
+                addCollectorButton
             }
         case .tasks:
             newTaskButton
@@ -1269,6 +1275,22 @@ struct DuduRootView: View {
             return
         }
         Task { await openIssue(issue, position: entry.messagePosition, trace: BoardOpenTrace()) }
+    }
+
+    /// The inbox's "+": 添加收集器 as a popup (`CollectorAddSheet`), whose form and saving are the settings' own.
+    private var addCollectorButton: some View {
+        Button {
+            dismissKeyboard()
+            isAddingCollector = true
+        } label: {
+            DuduIcon(.plus, size: 22)
+                .foregroundStyle(DuduStyle.ink)
+                .frame(width: DuduLayout.toolbarButtonSize, height: DuduLayout.toolbarButtonSize)
+                .contentShape(Circle())
+        }
+        .buttonStyle(DuduGlassButtonStyle())
+        .accessibilityLabel(L10n.text("添加收集器"))
+        .accessibilityIdentifier("collector.add")
     }
 
     /// The tasks page's "+": the editor of a new task, which the page presents.

@@ -81,7 +81,7 @@ struct AssistantSuggestions: View {
                     .foregroundStyle(DuduStyle.muted)
                     .fixedSize()
                     .frame(minWidth: columns.address, alignment: .leading)
-                Text(issue.title)
+                BoardConversationTitle(title: issue.title, parent: issue.parent, terms: SearchText.terms(completion.query?.text ?? ""))
                     .font(.system(size: 14))
                     .foregroundStyle(DuduStyle.ink)
                     .lineLimit(1)

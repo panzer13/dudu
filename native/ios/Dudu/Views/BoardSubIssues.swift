@@ -48,17 +48,20 @@ struct BoardSubIssueProgressButton: View {
 struct BoardConversationTitle: View {
     let title: String
     let parent: BoardIssueParent?
+    var terms: [String] = []
 
     var body: some View {
         if let parent {
+            let words = terms.flatMap { $0.split(separator: "#").map(String.init) }
             BoardParentTitleLayout {
-                Text(parent.title).foregroundStyle(DuduStyle.muted).lineLimit(1)
+                SearchText.marked(parent.title, terms: words).foregroundStyle(DuduStyle.muted).lineLimit(1)
                 Text("#").foregroundStyle(DuduStyle.muted).lineLimit(1)
-                Text(title).foregroundStyle(DuduStyle.ink).lineLimit(1)
+                SearchText.marked(title, terms: words).foregroundStyle(DuduStyle.ink).lineLimit(1)
             }
             .accessibilityElement(children: .combine)
+            .accessibilityLabel(parent.label(for: title))
         } else {
-            Text(title).lineLimit(1)
+            SearchText.marked(title, terms: terms).lineLimit(1)
         }
     }
 }
@@ -70,7 +73,7 @@ private struct BoardParentTitleLayout: Layout {
         let separator = views[1].sizeThatFits(.unspecified).width
         let child = views[2].sizeThatFits(.unspecified).width
         let width = available ?? (min(parent, 128) + separator + child)
-        let childWidth = min(child, max(0, width - min(parent, 48) - separator))
+        let childWidth = min(child, max(0, width - min(parent, 48, (width - separator) / 2) - separator))
         let parentWidth = min(parent, 128, max(0, width - childWidth - separator))
         return [parentWidth, separator, childWidth]
     }

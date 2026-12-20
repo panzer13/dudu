@@ -33,16 +33,16 @@ The workspace's home page is a dashboard: you can arrange its layout freely and 
 - Built as a plugin on the DSH foundation, it makes use of everything DSH offers and extends DSH to multiple agents, deeply integrated into the GUI.
 - Supports the Claude, Codex, Antigravity, Pi, Grok, Kimi, OpenCode, CodeBuddy, Devin, Factory, Qwen and Qoder TUI agents, and you can resume a session in its TUI at any time.
 - Easily import the DSH, Claude and Codex sessions you already have.
+- Switch agents within a conversation with automatic context handoff.
 - Manage every feature by talking to Dudu, the personal assistant.
 - Inactive agents automatically **go into deep sleep, so they do not take up memory**.
 - Collaboration and session management are built around the Issue board.
 - Manage session status like a chat app: simple, efficient and intuitive.
-- The phone app was built for Dudu, but at heart it is simply the mobile client of DSH.
+- Your phone and computer can connect through Relay even when they’re on different networks.
 - Collectors gather all your information into the inbox, where you manage and distribute it in one place.
 - With scheduled tasks you can send any agent (Pi, DSH, Claude Code, Dudu and so on) to do anything, such as managing email or daily inspections.
 - Check your Claude, Codex and DeepSeek quota at a glance, at the top right of the dashboard.
 - Every widget on the dashboard can be dragged and resized, and you can ask Dudu to write widgets of your own.
-- There is also a cute office: when you are bored, see what your agents are up to.
 
 ## Design philosophy
 

@@ -283,6 +283,8 @@ internal val english = mapOf(
     "待处理" to "To handle",
     "{0}，{1}" to "{0}, {1}",
     "照片" to "Photos",
+    "相册" to "Album",
+    "相机" to "Camera",
     "发送视频" to "Send video",
     "退出计划模式" to "Leave plan mode",
     "计划" to "Plan",

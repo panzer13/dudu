@@ -70,7 +70,13 @@ export function createSessionTakeover({ issues, catalog, read, llm, adopt, state
       if (lifetime.signal.aborted) return { outcome: 'error', code: 'takeover_closed' };
       if (!session) return { outcome: 'error', code: 'session_unreadable' };
       const key = session.dshSessionId || session.key;
-      if (!pending.has(key)) pending.set(key, take(session).catch(() => ({ outcome: 'error', code: 'takeover_failed' })).finally(() => pending.delete(key)));
+      if (!pending.has(key)) {
+        pending.set(key, take(session).catch((error) => {
+          const message = error instanceof Error ? error.message : String(error ?? '');
+          console.warn(`[dudu] Session takeover failed (${session.key}): ${message || 'unknown error'}`);
+          return { outcome: 'error', code: 'takeover_failed', ...(message ? { message } : {}) };
+        }).finally(() => pending.delete(key)));
+      }
       return pending.get(key);
     },
     async close() {
