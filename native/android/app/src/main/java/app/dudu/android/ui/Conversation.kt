@@ -157,7 +157,8 @@ fun ConversationPage(state: UiState, model: DuduViewModel) {
     val clipboard = LocalClipboard.current
     val context = LocalContext.current
     val locale = appLocale()
-    val picker = rememberAttachmentPicker(state, model, actions)
+    val pendingPhotos = remember { PendingPhotos() }
+    val picker = rememberAttachmentPicker(state, model, actions, pendingPhotos)
     val voiceTarget = session?.let { VoiceTarget(state.computerId, it.id) }
     val capture = remember(voiceTarget) { AndroidSpeechCapture(context.applicationContext) }
     var isVoiceMode by remember(voiceTarget) { mutableStateOf(false) }
@@ -202,7 +203,9 @@ fun ConversationPage(state: UiState, model: DuduViewModel) {
             }
         }
     }
-    val canSend = state.message.isNotBlank() || state.attachments.isNotEmpty()
+    // A picture still being prepared holds the send back (the iPhone's `photos.isPreparing`).
+    val photosPending = !pendingPhotos.isEmpty
+    val canSend = state.message.isNotBlank() || state.attachments.isNotEmpty() || photosPending
     // The iPhone's `isProcessingMessage` / `showsInputModeToggle`: while the agent runs, a message is on its way or the history is being compacted, the box has voice beside stop or send.
     val processing = session?.answering == true || state.sending || compacting
     val showsModeToggle = processing || isVoiceMode || !canSend
@@ -505,6 +508,7 @@ fun ConversationPage(state: UiState, model: DuduViewModel) {
         }
     }
     fun submit() {
+        if (photosPending) return
         if (goalIntent) { sendGoal(); return }
         val match = Regex("^/(compact|plan|goal)(?:\\s+([\\s\\S]+))?$").matchEntire(state.message.trim())
         if (match != null && state.attachments.isEmpty()) typedCommand(match.groupValues[1], match.groupValues[2], state.message)
@@ -620,7 +624,7 @@ fun ConversationPage(state: UiState, model: DuduViewModel) {
                     // They stay while something is typed and give way to whatever else stands in their place: a queued message, the goal bar, the task list, a picture or file waiting in
                     // the box, the list of candidates, voice, a goal being written (the iPhone's `showsQuickChips` / `bottomChromeIsOccupied`).
                     val occupied = queueRows.isNotEmpty() || session?.raw?.optJSONObject("goal") != null ||
-                        session?.raw?.rows("todos")?.isNotEmpty() == true || state.attachments.isNotEmpty()
+                        session?.raw?.rows("todos")?.isNotEmpty() == true || state.attachments.isNotEmpty() || photosPending
                     AnimatedVisibility(state.isAssistant && completionQuery == null && !isVoiceMode && !goalIntent && !occupied,
                         enter = fadeIn(), exit = fadeOut()) {
                         Row(Modifier.fillMaxWidth().padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -635,9 +639,9 @@ fun ConversationPage(state: UiState, model: DuduViewModel) {
                         shape = RoundedCornerShape(28.dp), color = MaterialTheme.colorScheme.surface,
                         border = BorderStroke(.75.dp, MaterialTheme.colorScheme.outlineVariant)) {
                         Column {
-                            if (state.attachments.isNotEmpty()) Box(Modifier.padding(12.dp)) { StagedAttachments(state, model) }
+                            if (state.attachments.isNotEmpty() || photosPending) Box(Modifier.padding(12.dp)) { StagedAttachments(state, model, pendingPhotos) }
                             // The iPhone's 44 dp box: +, the words and voice / send in a row; words past one line, or something attached, take the whole width over a row of the buttons.
-                            ComposerRow(hasAttachments = state.attachments.isNotEmpty(), voice = isVoiceMode, wraps = wraps, plus = {
+                            ComposerRow(hasAttachments = state.attachments.isNotEmpty() || photosPending, voice = isVoiceMode, wraps = wraps, plus = {
                                 IconButton(onClick = { focus.clearFocus(); DuduLog.record("composer.plus"); attachmentMenu = true },
                                     modifier = Modifier.size(44.dp).testTag("composer-plus"),
                                     enabled = session != null && !state.sending && !actions.busy) {
@@ -726,8 +730,8 @@ fun ConversationPage(state: UiState, model: DuduViewModel) {
                                             else Box(Modifier.size(14.dp).background(Color(0xFF17181B), RoundedCornerShape(3.dp)))
                                         }
                                     } else if (canSend) IconButton(onClick = ::submit, modifier = Modifier.size(44.dp).testTag("send"),
-                                        enabled = session != null && !state.sending && !goalWorking && !actions.busy) {
-                                        Box(Modifier.size(34.dp).background(Color(0xFFB8DBFD), CircleShape), contentAlignment = Alignment.Center) {
+                                        enabled = session != null && !state.sending && !goalWorking && !actions.busy && !photosPending) {
+                                        Box(Modifier.size(34.dp).alpha(if (photosPending) .42f else 1f).background(Color(0xFFB8DBFD), CircleShape), contentAlignment = Alignment.Center) {
                                             if (state.sending || goalWorking) DeliveryLoadingMark(modifier = Modifier.size(17.dp), color = Color(0xFF17181B))
                                             else Glyph(DuduGlyphs.send, stringResource(R.string.send), size = 20, tint = Color(0xFF17181B))
                                         }
@@ -842,8 +846,7 @@ fun ConversationPage(state: UiState, model: DuduViewModel) {
         goal = { attachmentMenu = false; enterGoal() },
         plan = { attachmentMenu = false; togglePlan() },
         compact = { attachmentMenu = false; compact() },
-        stop = { attachmentMenu = false; stop() },
-        canAddPhotos = state.attachments.count { it.has("dataBase64") } < PHOTO_LIMIT,
+        canAddPhotos = state.attachments.count { it.has("dataBase64") } + pendingPhotos.items.size < PHOTO_LIMIT,
         canAddFiles = state.attachments.count { it.has("receiptId") } < FILE_LIMIT && !actions.busy,
         showsPlan = supportsPlanMode, planEnabled = !planChanging)
     quickSheet?.let { AssistantQuickSheet(it, state, model) { quickSheet = null } }

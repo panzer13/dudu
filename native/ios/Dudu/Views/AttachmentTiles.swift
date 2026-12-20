@@ -2,10 +2,10 @@ import SwiftUI
 
 /// Photos and files waiting to be sent, as square tiles at the top of the composer's glass.
 struct ComposerAttachmentTiles: View {
-    let photos: [PreparedPhotoAttachment]
+    let photos: [ComposerPhoto]
     let files: [UploadedFile]
     let uploadingFileName: String?
-    let onRemovePhoto: (PreparedPhotoAttachment) -> Void
+    let onRemovePhoto: (String) -> Void
     let onRemoveFile: (UploadedFile) -> Void
 
     var isEmpty: Bool { photos.isEmpty && files.isEmpty && uploadingFileName == nil }
@@ -14,7 +14,11 @@ struct ComposerAttachmentTiles: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 10) {
                 ForEach(photos) { photo in
-                    PhotoAttachmentPreview(photo: photo) { onRemovePhoto(photo) }
+                    if let prepared = photo.prepared {
+                        PhotoAttachmentPreview(photo: prepared) { onRemovePhoto(photo.id) }
+                    } else {
+                        PreparingPhotoTile(photo: photo) { onRemovePhoto(photo.id) }
+                    }
                 }
                 ForEach(files) { file in
                     FileAttachmentTile(file: file) { onRemoveFile(file) }
@@ -28,6 +32,29 @@ struct ComposerAttachmentTiles: View {
             .padding(.bottom, 4)
         }
         .accessibilityIdentifier("composer.attachments")
+    }
+}
+
+private struct PreparingPhotoTile: View {
+    let photo: ComposerPhoto
+    let onRemove: () -> Void
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Color(white: 0.94)
+                .frame(width: AttachmentTile.size, height: AttachmentTile.size)
+                .overlay {
+                    if let thumbnail = photo.thumbnail {
+                        Image(uiImage: thumbnail.image).resizable().scaledToFill()
+                        Color.black.opacity(0.24)
+                    }
+                }
+                .clipShape(AttachmentTile.shape)
+                .overlay {
+                    DuduLoadingRing(size: 16, color: photo.thumbnail == nil ? DuduStyle.muted : .white)
+                }
+            AttachmentRemoveBadge(label: L10n.text("移除照片"), identifier: "photo.remove.\(photo.id)", action: onRemove)
+        }
     }
 }
 

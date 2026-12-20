@@ -544,14 +544,17 @@ struct SearchConversationRow: View {
                     }
                     .frame(height: BoardHomeLayout.titleLineHeight)
                     HStack(alignment: .bottom, spacing: 8) {
-                        Group {
-                            if let snippet { SearchText.marked(snippet, terms: terms) } else { Text(entry.preview) }
+                        if let snippet {
+                            SearchText.marked(snippet, terms: terms)
+                                .font(.system(size: 14))
+                                .foregroundStyle(DuduStyle.muted)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        } else {
+                            BoardPreviewLine(text: entry.preview)
+                                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                         }
-                        .font(.system(size: 14))
-                        .foregroundStyle(DuduStyle.muted)
-                        .lineLimit(snippet == nil ? 1 : 2)
-                        .multilineTextAlignment(.leading)
-                        .frame(maxWidth: .infinity, alignment: .leading)
                         BoardAgentMark(entry: entry)
                     }
                     .frame(minHeight: BoardHomeLayout.previewLineHeight)

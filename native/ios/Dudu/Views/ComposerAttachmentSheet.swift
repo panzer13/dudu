@@ -56,16 +56,15 @@ struct ComposerAttachmentSheet: View {
     }
 
     @ObservedObject var store: DuduStore
-    let canAddPhotos: Bool
-    let canAddVideos: Bool
+    let canAddAlbum: Bool
+    let canAddCamera: Bool
     let canAddFiles: Bool
-    let onAddPhotos: () -> Void
-    let onAddVideos: () -> Void
+    let onAddAlbum: () -> Void
+    let onAddCamera: () -> Void
     let onAddFiles: () -> Void
     let onGoal: () -> Void
     let onPlan: () -> Void
     let onCompact: () -> Void
-    let onStopTask: () -> Void
     let onClose: () -> Void
 
     @State private var page: Page
@@ -75,29 +74,27 @@ struct ComposerAttachmentSheet: View {
     init(
         store: DuduStore,
         initialPage: Page = .root,
-        canAddPhotos: Bool,
-        canAddVideos: Bool,
+        canAddAlbum: Bool,
+        canAddCamera: Bool,
         canAddFiles: Bool,
-        onAddPhotos: @escaping () -> Void,
-        onAddVideos: @escaping () -> Void,
+        onAddAlbum: @escaping () -> Void,
+        onAddCamera: @escaping () -> Void,
         onAddFiles: @escaping () -> Void,
         onGoal: @escaping () -> Void,
         onPlan: @escaping () -> Void,
         onCompact: @escaping () -> Void,
-        onStopTask: @escaping () -> Void,
         onClose: @escaping () -> Void
     ) {
         self.store = store
-        self.canAddPhotos = canAddPhotos
-        self.canAddVideos = canAddVideos
+        self.canAddAlbum = canAddAlbum
+        self.canAddCamera = canAddCamera
         self.canAddFiles = canAddFiles
-        self.onAddPhotos = onAddPhotos
-        self.onAddVideos = onAddVideos
+        self.onAddAlbum = onAddAlbum
+        self.onAddCamera = onAddCamera
         self.onAddFiles = onAddFiles
         self.onGoal = onGoal
         self.onPlan = onPlan
         self.onCompact = onCompact
-        self.onStopTask = onStopTask
         self.onClose = onClose
         _page = State(initialValue: initialPage)
     }
@@ -105,8 +102,8 @@ struct ComposerAttachmentSheet: View {
     var isTaskRunning: Bool { store.selectedSession?.status == "running" }
 
     /// Rows in the second card of the root page; the presenter sizes the sheet from it.
-    static func commandRowCount(isTaskRunning: Bool, hasReasoningLevels: Bool = false) -> Int {
-        3 + (isTaskRunning ? 1 : 0) + (hasReasoningLevels ? 1 : 0)
+    static func commandRowCount(hasReasoningLevels: Bool = false) -> Int {
+        3 + (hasReasoningLevels ? 1 : 0)
     }
 
     var body: some View {
@@ -277,8 +274,8 @@ struct ComposerAttachmentSheet: View {
 
     private var tileRow: some View {
         HStack(spacing: Layout.tileSpacing) {
-            tile(.image, label: L10n.text("照片"), identifier: "composer.photos", isEnabled: canAddPhotos, action: onAddPhotos)
-            tile(.video, label: L10n.text("发送视频"), identifier: "composer.videos", isEnabled: canAddVideos, action: onAddVideos)
+            tile(.image, label: L10n.text("相册"), identifier: "composer.album", isEnabled: canAddAlbum, action: onAddAlbum)
+            tile(.camera, label: L10n.text("相机"), identifier: "composer.camera", isEnabled: canAddCamera, action: onAddCamera)
             tile(.attach, label: L10n.text("文件"), identifier: "composer.files", isEnabled: canAddFiles, action: onAddFiles)
         }
     }
@@ -346,17 +343,6 @@ struct ComposerAttachmentSheet: View {
                     value: store.effortName, speedTier: store.currentCodexSpeed?.tier,
                     identifier: "composer.menu.effort", isEnabled: true
                 ) { page = .efforts }
-            }
-            if isTaskRunning {
-                separator
-                commandRow(
-                    icon: .stop, title: L10n.text("停止任务"), showsChevron: false,
-                    identifier: "composer.stop", isEnabled: true
-                ) {
-                    DuduLog.record("session.stop")
-                    onClose()
-                    onStopTask()
-                }
             }
         }
         .background(Self.card, in: RoundedRectangle(cornerRadius: Layout.cardRadius, style: .continuous))

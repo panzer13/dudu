@@ -157,6 +157,14 @@ struct ConversationHistoryView<Content: View>: View {
         .chatBehaviorProbe(.row(item.id))
     }
 
+    private var pageRow: ChatReadingPosition.PageRow? {
+        for case let .cell(id) in scroll.readingPosition.pageAnchorKeys {
+            guard let index = items.firstIndex(where: { $0.id == id }) else { continue }
+            return .init(key: .cell(id), index: index, count: items.count, paddingTop: index == 0 ? topInset : 0)
+        }
+        return nil
+    }
+
     private var history: some View {
         List {
             // With no visible messages iOS 17 has no row marker to attach the scroll observer to.
@@ -225,6 +233,7 @@ struct ConversationHistoryView<Content: View>: View {
             handleScrollPhase(phase, geometry: metrics)
         }
         .chatBehaviorProbeScroll()
+        .onChange(of: pageRow) { _, row in scroll.readingPosition.pageRow = row }
         .onChange(of: jumpToken) { _, _ in jumpToLatest() }
         // OpenClaw `ChatView`: keyboard avoidance moves only the safe area; the reading position measures after it.
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { _ in
@@ -279,6 +288,7 @@ struct ConversationHistoryView<Content: View>: View {
             record("chat.scroll.begin")
         }
         if chatReaderScrollReleasesFollow(phase, keyboardTransition: scroll.isKeyboardTransitioning) {
+            scroll.readingPosition.readerBeganScrolling()
             scroll.isUserScrolling = true
             scroll.followTarget = nil
             if followsLatest { followsLatest = false }
@@ -434,11 +444,15 @@ private struct HistoryGeometry: Equatable {
     }
 }
 
-/// Hands the history's reading position to the chat, which calls `olderPageWillPrepend` synchronously just before it puts a page of older history in (OpenClaw
-/// `ChatOlderHistoryReader.load` hands the same call to its view model): the rows on screen then stay still, also while the reader's fling goes on.
 @MainActor
 final class ScrollIdleGate {
     weak var readingPosition: ChatReadingPosition?
+
+    func waitToPublishOlderHistory() async throws {
+        while readingPosition?.canPublishOlderHistory == false {
+            try await Task.sleep(for: .milliseconds(16))
+        }
+    }
 
     func olderPageWillPrepend() {
         readingPosition?.olderPageWillPrepend()

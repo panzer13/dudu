@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Only the in-app player's videos and the delivered files being previewed can be shared (`VideoPreviewStorage`, `FilePreview.kt`). -->
+<!-- Only the in-app player's videos, the delivered files being previewed and the picture the camera is taking can be shared (`VideoPreviewStorage`, `FilePreview.kt`, `Attachments.kt`). -->
 <paths>
     <cache-path name="videos" path="conversation-videos/" />
     <cache-path name="previews" path="conversation-previews/" />
+    <cache-path name="camera" path="camera-captures/" />
 </paths>
