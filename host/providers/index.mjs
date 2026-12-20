@@ -158,7 +158,9 @@ export async function createProviders({ host, providers, folder, log = console }
     // A list read after DSH was given the first one: DSH keeps what it got until it is told, as it is by its own DeepSeek listing.
     const driver = provider.create({ installation: detection.installation, env: () => envOf(provider), modelsChanged: () => host.emit?.('llm/models-updated', provider.route), listingFolder: join(folder, 'model-listing'), modelCache });
     const bridge = new HarnessBridge({
-      driver, agentOf: (id) => host.agents.get(id), permissionOf: (agent) => host.permissionOf?.(agent), onLink: host.onLink,
+      // A cache-affinity rewriter (ds-bot) may hand a digest key instead of a session id; during a
+      // turn the running agent is recoverable from the initiator scope.
+      driver, agentOf: (id) => host.agents.get(id) ?? host.agents.currentInitiator?.(), permissionOf: (agent) => host.permissionOf?.(agent), onLink: host.onLink,
       serviceTierOf: provider.id === 'codex' ? host.serviceTierOf : undefined,
       eventsOf: host.eventsOf, flushSession: host.flushSession, inputJournal,
       onForeground: (id) => {

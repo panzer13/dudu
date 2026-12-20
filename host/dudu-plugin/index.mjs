@@ -167,10 +167,17 @@ async function startProviders(ctx, folder, assignment) {
   const sessionDiagnostics = createSessionDiagnostics(folder);
   assignment.sessionDiagnostics = sessionDiagnostics;
   const links = await step('providers.links', () => createLinkStore(folder));
-  // A session's stored events (undefined on a DSH that cannot read them).
+  // A session's stored events (undefined on a DSH that cannot read them, or when the id names no
+  // stored session: a cache-affinity digest key such as ds-bot's h:session:… is a valid "no history").
   const historyOf = async (sessionId, signal) => {
     const services = { controller: ctx.get('sessionController'), query: ctx.get('sessionQuery') };
-    return canReadSessionHistory(services) ? (await readSessionHistory(services, sessionId, signal)).events : undefined;
+    if (!canReadSessionHistory(services)) return undefined;
+    try {
+      return (await readSessionHistory(services, sessionId, signal)).events;
+    } catch (error) {
+      if (error?.code === 'SESSION_QUERY_SESSION_NOT_FOUND') return undefined;
+      throw error;
+    }
   };
   // The cron tools Claude is given in place of its own (providers/cron-tools.mjs): jobs are tasks of Dudu that send their prompt into the conversation that made them. The tasks start after the providers, so they are asked for per call.
   const sessionTools = createSessionTools({
