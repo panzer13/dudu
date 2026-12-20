@@ -29,7 +29,8 @@
 .dudu-conversation-row-title-text { flex: 1; font-size: 14px; line-height: 20px; font-weight: 400; }
 .dudu-conversation-row-time { flex: none; font-size: 12px; line-height: 20px; white-space: nowrap; color: #96989d; }
 .dudu-conversation-row-preview { height: 18px; font-size: 12px; line-height: 18px; color: #96989d; }
-.dudu-conversation-row-preview > .dudu-conversation-summary { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dudu-conversation-row-preview > .dudu-conversation-summary { flex: 1; min-width: 0; overflow: hidden; }
+.dudu-conversation-row:not([data-snippet]) .dudu-conversation-summary { max-height: 1lh; white-space: normal; line-break: anywhere; }
 .dudu-conversation-row-preview [data-agent-logo] { width: 12px; height: 12px; }
 .dudu-conversation-subissues { height: 40px; border: 0; border-radius: 0; background: transparent; padding: 0; color: #96989d; }
 .dudu-conversation-pins { display: grid; grid-template-columns: repeat(auto-fill,32px); column-gap: 22px; justify-content: space-between; padding: 4px 16px 0; }

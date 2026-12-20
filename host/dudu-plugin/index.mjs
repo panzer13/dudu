@@ -260,7 +260,10 @@ async function startProviders(ctx, folder, assignment) {
   };
   assignment.nativeSessions = native;
   assignment.sources = providers.sources;
-  assignment.release = (sessionId) => providers.release(sessionId); // deep sleep lets go of what the harnesses hold for a session whose turn has ended
+  assignment.release = async (sessionId) => {
+    await providers.release(sessionId);
+    return !providers.heldRuns().some((run) => run.sessionId === sessionId);
+  };
   assignment.hasActiveWork = providers.hasActiveWork;
   assignment.heldRuns = providers.heldRuns; // the runs that are kept after a turn: deep sleep lets go of the conversations that are no issue's too
   // 重启会话 (owner, 2026-11-23, pick A of .local/designs/session-restart-2026-11-23): the conversation's agent process is closed now, and the next
@@ -714,7 +717,7 @@ async function startAssignment(ctx, folder, assignment) {
     intervalMs: deepSleepAfter ? Math.min(60_000, Math.max(250, deepSleepAfter / 2)) : undefined,
     release: (key) => assignment.release?.(key.slice('dsh:'.length)),
     held: () => (assignment.heldRuns?.() ?? []).map(({ sessionId, finishedAt }) => ({ key: `dsh:${sessionId}`, endedAt: finishedAt })),
-    markOf: (key) => assignment.sessionStatus?.(key)?.sessionState ?? 'idle',
+    markOf: (key) => assignment.hasActiveWork?.(key.slice(4)) ? 'processing' : assignment.sessionStatus?.(key)?.sessionState ?? 'idle',
     enabled: () => assignment.assistant?.settings?.value('deepSleep') !== false,
     afterMs: deepSleepAfter,
   });

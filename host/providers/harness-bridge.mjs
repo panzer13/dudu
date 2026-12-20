@@ -202,7 +202,7 @@ export class HarnessBridge {
   #runs = new Map();
   #compactions = new Map();
   #lifetime = new AbortController();
-  #opening = new Set();
+  #opening = new Map();
   #disposal;
 
   constructor({ driver, agentOf = () => undefined, permissionOf = () => undefined, serviceTierOf, onLink, inputOf, eventsOf, flushSession, inputJournal, onForeground }) {
@@ -232,7 +232,8 @@ export class HarnessBridge {
   /** Live native work, including retained background tasks and compaction, keeps an idle issue awake. */
   hasActiveWork(sessionId) {
     const run = this.#runs.get(sessionId);
-    return this.#compactions.has(sessionId) || Boolean(run && (!run.finished || run.handle.backgroundActive));
+    return this.#compactions.has(sessionId) || [...this.#opening.values()].includes(sessionId)
+      || Boolean(run && (!run.finished || run.handle.backgroundActive));
   }
 
   yieldForInput(sessionId) {
@@ -323,7 +324,7 @@ export class HarnessBridge {
 
   begin(sessionId, options) {
     const opening = this.#begin(sessionId, options);
-    this.#opening.add(opening);
+    this.#opening.set(opening, sessionId);
     opening.then(() => this.#opening.delete(opening), () => this.#opening.delete(opening));
     return opening;
   }
@@ -331,6 +332,11 @@ export class HarnessBridge {
   async #begin(sessionId, { prompts, link, events, model, effort, signal }) {
     signal = AbortSignal.any([this.#lifetime.signal, ...(signal ? [signal] : [])]);
     signal.throwIfAborted();
+    const releasing = this.#runs.get(sessionId)?.releasing;
+    if (releasing) {
+      await releasing.catch(() => {});
+      signal.throwIfAborted();
+    }
     const previous = this.#runs.get(sessionId);
     // The conversation's process is kept from turn to turn; only deep sleep (`release`) or a close lets it go.
     let retained = previous?.finished && previous.handle.alive ? previous.handle : undefined;
@@ -470,8 +476,11 @@ export class HarnessBridge {
       compacting.controller.abort();
       await compacting.promise.catch(() => {});
     }
-    await this.#runs.get(sessionId)?.close();
-    this.#runs.delete(sessionId);
+    const run = this.#runs.get(sessionId);
+    if (!run) return;
+    if (run.releasing) await run.releasing.catch(() => run.close());
+    else await run.close();
+    if (this.#runs.get(sessionId) === run) this.#runs.delete(sessionId);
   }
 
   /**
@@ -480,10 +489,13 @@ export class HarnessBridge {
    */
   async release(sessionId) {
     const run = this.#runs.get(sessionId);
-    if (!run?.finished || run.handle.backgroundActive || this.#compactions.has(sessionId)) return false;
-    this.#runs.delete(sessionId);
-    await run.close();
-    return true;
+    if (!run || this.hasActiveWork(sessionId)) return false;
+    if (run.releasing) return run.releasing;
+    run.releasing = run.close({ retryable: true }).then(() => {
+      if (this.#runs.get(sessionId) === run) this.#runs.delete(sessionId);
+      return true;
+    }).finally(() => { run.releasing = undefined; });
+    return run.releasing;
   }
 
   async compact(sessionId, { signal } = {}) {
@@ -512,7 +524,7 @@ export class HarnessBridge {
     return this.#disposal ??= (async () => {
       this.#lifetime.abort();
       await Promise.all([
-        ...[...this.#opening].map((opening) => opening.catch(() => {})),
+        ...[...this.#opening.keys()].map((opening) => opening.catch(() => {})),
         ...[...new Set([...this.#runs.keys(), ...this.#compactions.keys()])].map((sessionId) => this.close(sessionId)),
       ]);
     })();
