@@ -151,7 +151,8 @@ internal fun InlineField(title: String, value: String, placeholder: String, mult
     Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 18.dp, vertical = 16.dp), verticalAlignment = Alignment.Top) {
         Text(title, Modifier.width(74.dp), fontSize = 15.sp, lineHeight = 21.sp)
         Box(Modifier.weight(1f)) {
-            if (value.isEmpty()) Text(placeholder, fontSize = 15.sp, lineHeight = 21.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            // The title stands beside the field, so a placeholder that says the same is left out.
+            if (value.isEmpty() && placeholder != title) Text(placeholder, fontSize = 15.sp, lineHeight = 21.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             BasicTextField(value, changed, enabled = enabled, modifier = Modifier.fillMaxWidth().testTag(tag),
                 textStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp, lineHeight = 21.sp, color = MaterialTheme.colorScheme.onSurface),
                 cursorBrush = SolidColor(DuduStyle.blue), minLines = 1, maxLines = if (multiline) 4 else 1, singleLine = !multiline)
@@ -316,7 +317,10 @@ internal fun StackedField(row: JSONObject, value: String, enabled: Boolean, tag:
     val style = MaterialTheme.typography.bodyMedium.copy(fontSize = if (mono) 14.sp else 15.sp, lineHeight = 21.sp,
         fontFamily = if (mono) FontFamily.Monospace else FontFamily.Default)
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        row.optString("title").takeIf { it.isNotBlank() }?.let { Text(it, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        // A field whose placeholder is its title shows the words once: in the field while it is empty, small above the value once something is typed.
+        val title = row.optString("title")
+        if (title.isNotBlank() && (row.optString("placeholder") != title || value.isNotEmpty()))
+            Text(title, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Box {
             if (value.isEmpty()) row.nullableString("placeholder")?.let { Text(it, style = style, color = MaterialTheme.colorScheme.onSurfaceVariant) }
             BasicTextField(value, changed, enabled = enabled, modifier = Modifier.fillMaxWidth().testTag(tag),
