@@ -160,7 +160,7 @@ test('the board row and the owner-messages switch are the caller\'s: the phone g
   const { search: find, asked } = search({ row: (issue: any) => ({ ref: issue.ref }) });
   assert.deepEqual((await find.query({ q: 'CI' })).sessions.items[0].issue, { ref: 'DUDU-1' });
   assert.equal((await find.query({ q: 'CI' }, { row: (issue: any) => issue, ownMessages: false })).sessions.items[0].issue.project.name, 'dudu');
-  assert.deepEqual(asked.conversations, [{ ownMessages: true }, { ownMessages: false }]);
+  assert.deepEqual(asked.conversations, [{ ownMessages: true, messagePositions: false }, { ownMessages: false, messagePositions: false }]);
 });
 
 function inboxWorld(t: any) {
