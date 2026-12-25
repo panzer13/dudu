@@ -6,6 +6,7 @@ import { useToast } from '../components/toast.jsx';
 import { useServices } from '../services.jsx';
 import { T } from '../strings.js';
 import { AgentLogo } from './AgentLogo.jsx';
+import { IssueHeading } from './conversation-row.jsx';
 import { useIssueSession } from './use-issue-session.js';
 import { useRetainedSession } from './use-retained-session.js';
 import { useConversationFind } from './use-conversation-find.jsx';
@@ -81,7 +82,7 @@ export function IssueSessionDialog({ issue, resolveSession, actions, renderConve
       <header className="flex h-11 shrink-0 items-center gap-2 border-b pr-2 pl-4">
         <AgentLogo agent={issue.agent} className="size-4" />
         <div className="flex min-w-0 flex-1 items-center gap-2">
-          <DialogTitle className="min-w-0 truncate text-sm font-medium">{issue.ref ? `${issue.ref} ` : ''}{issue.title}</DialogTitle>
+          <DialogTitle className="flex min-w-0 text-sm font-medium"><IssueHeading issue={issue} /></DialogTitle>
           {reference && renderSessionHeader?.(reference, { onNavigate: onClose, sessionId: reference.sessionId })}
         </div>
         {reference && renderSessionUtilities?.(reference, { onNavigate: onClose, sessionId: reference.sessionId })}

@@ -586,10 +586,11 @@ fun TaskScreen(route: Route, state: UiState, model: DuduViewModel,
             IssueChip(taskTargetName(mode), ready,
                 icon = { Glyph(DuduGlyphs.message, size = 16) }) { choose(TaskPicker.Target) }
             if (mode == "existing") {
-                val sessions = options.rows("sessions")
-                IssueChip(sessions.find { it.optString("id") == sessionId }?.optString("title")
+                val session = options.rows("sessions").find { it.optString("id") == sessionId }
+                val issue = session?.optJSONObject("issue")
+                IssueChip(issue?.nullableString("title") ?: session?.optString("title")
                     ?: linkedSession?.takeIf { it.optString("id") == sessionId }?.optString("title") ?: w("关联会话"),
-                    ready, icon = { Glyph(DuduGlyphs.queue, size = 16) }) { choose(TaskPicker.Session) }
+                    ready, icon = { Glyph(DuduGlyphs.queue, size = 16) }, parent = issue?.optJSONObject("parent")?.nullableString("title")) { choose(TaskPicker.Session) }
             }
             }
             Text(w("运行时间"), fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -875,7 +876,7 @@ private fun TaskSessionPage(sessions: List<JSONObject>, projects: List<JSONObjec
     var query by remember { mutableStateOf("") }
     val sorted = sessions.sortedByDescending { it.optLong("updatedAt") }
     val words = query.trim()
-    val shown = sorted.filter { it.getString("title").contains(words, true) }
+    val shown = sorted.filter { it.getString("title").contains(words, true) || it.optJSONObject("issue")?.matchesIssue(words) == true }
     Page(w("关联会话"), back, nested = true, background = MaterialTheme.colorScheme.background) {
         Box(Modifier.padding(horizontal = 18.dp, vertical = 8.dp)) { SearchField(query, w("关联会话")) { query = it } }
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(top = 12.dp, bottom = 24.dp)) {
@@ -883,7 +884,7 @@ private fun TaskSessionPage(sessions: List<JSONObject>, projects: List<JSONObjec
                 val projectName = projects.find { it.nullableString("workspaceId") == session.nullableString("workspaceId") }
                     ?.optString("name")?.takeIf(String::isNotBlank)
                 GroupRow(index == 0, index == shown.lastIndex, inset = 16, dividerStart = 74, dividerEnd = 14) {
-                    TaskSessionRow(session, projectName, session.getString("id") == selected) { choose(session) }
+                    TaskSessionRow(session, projectName, session.getString("id") == selected, words) { choose(session) }
                 }
             }
             if (shown.isEmpty() && emptyText != null) item {
@@ -897,7 +898,8 @@ private fun TaskSessionPage(sessions: List<JSONObject>, projects: List<JSONObjec
 
 /** A conversation as 转发's row draws it (`ForwardRow`): its tile, title, the agent's logo; here also when it was last touched, and a checkmark on the one chosen. */
 @Composable
-private fun TaskSessionRow(session: JSONObject, projectName: String?, selected: Boolean, choose: () -> Unit) {
+private fun TaskSessionRow(session: JSONObject, projectName: String?, selected: Boolean, words: String, choose: () -> Unit) {
+    val issue = session.optJSONObject("issue")
     val updatedAt = session.optLong("updatedAt").takeIf { it > 0 }
     val subtitle = listOfNotNull(projectName, updatedAt?.let { relativeTime(it) }).takeIf { it.isNotEmpty() }?.joinToString(" · ")
     Row(Modifier.fillMaxWidth().height(66.dp).testTag("task-session-option-${session.getString("id")}")
@@ -905,7 +907,8 @@ private fun TaskSessionRow(session: JSONObject, projectName: String?, selected: 
         TitleTile(session.getString("title"), 48)
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(session.getString("title"), fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            BoardConversationTitle(issue?.nullableString("title") ?: session.getString("title"), issue?.optJSONObject("parent")?.nullableString("title"),
+                16.sp, 22.sp, highlight = words)
             subtitle?.let { Text(it, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis) }
         }
         Spacer(Modifier.width(12.dp))

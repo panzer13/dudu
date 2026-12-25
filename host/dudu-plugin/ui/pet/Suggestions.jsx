@@ -2,6 +2,8 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useSta
 import { BookOpen, Box } from 'lucide-react';
 import { Popover, PopoverAnchor, PopoverContent } from '../components/popover.jsx';
 import { AgentLogo } from '../issues/AgentLogo.jsx';
+import { ConversationTitle, conversationTitle } from '../issues/conversation-row.jsx';
+import { searchWords } from '../search/search-model.js';
 import { AGENT_NAMES } from '../issues/model.js';
 import { cn } from '../lib/cn.js';
 import { T } from '../strings.js';
@@ -105,6 +107,7 @@ export function Suggestions({ suggestions: menu, anchor, input }) {
   const selected = useRef(null);
   useEffect(() => { selected.current?.scrollIntoView({ block: 'nearest' }); }, [menu.selected, menu.items]);
   const issue = menu.query?.kind === 'issue';
+  const words = searchWords(menu.query?.query);
   const label = issue ? T.detail.mention : T.settings.nav.skills;
   return <Popover open={Boolean(menu.query)} onOpenChange={(open) => { if (!open) menu.close(); }}>
     <PopoverAnchor virtualRef={anchor} />
@@ -115,8 +118,8 @@ export function Suggestions({ suggestions: menu, anchor, input }) {
       <div id={menu.id} role="listbox" aria-label={label} aria-busy={menu.status === 'loading'} className="max-h-[240px] overflow-y-auto overscroll-contain">
         {menu.items.map((item, index) => <button type="button" key={issue ? item.id : item.name}
           ref={index === menu.selected ? selected : undefined} id={`${menu.id}-${index}`} role="option" aria-selected={index === menu.selected}
-          aria-label={issue ? `${issueAddress(item)} ${item.title} ${AGENT_NAMES[item.agent] ?? item.agent} ${item.project?.name ?? T.noProject}` : `/${item.name}`}
-          title={issue ? item.title : item.description}
+          aria-label={issue ? `${issueAddress(item)} ${conversationTitle(item)} ${AGENT_NAMES[item.agent] ?? item.agent} ${item.project?.name ?? T.noProject}` : `/${item.name}`}
+          title={issue ? conversationTitle(item) : item.description}
           className={cn('flex w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-sm outline-none hover:bg-accent/60 focus-visible:bg-accent', issue ? 'h-10' : 'min-h-12 py-2', index === menu.selected && 'bg-accent')}
           onMouseDown={(event) => event.preventDefault()} onMouseEnter={() => menu.setSelected(index)} onClick={() => menu.choose(item)}>
           {issue
@@ -124,7 +127,7 @@ export function Suggestions({ suggestions: menu, anchor, input }) {
             ? <>
               <AgentLogo agent={item.agent} className="size-4 shrink-0" />
               <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{issueAddress(item)}</span>
-              <span className="min-w-0 flex-1 truncate">{item.title}</span>
+              <ConversationTitle issue={item} words={words} className="flex-1" />
               <span className="flex max-w-[40%] shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
                 <Box className="size-3.5 shrink-0" aria-hidden="true" /><span className="truncate">{item.project?.name ?? T.noProject}</span>
               </span>

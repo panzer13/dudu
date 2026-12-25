@@ -150,30 +150,33 @@ internal fun RowSpinner(size: Int) {
  * to 48 dp before the sub-issue's title is cut.
  */
 @Composable
-internal fun BoardConversationTitle(title: String, parent: String?, fontSize: TextUnit, lineHeight: TextUnit, modifier: Modifier = Modifier, highlight: String = "") {
+internal fun BoardConversationTitle(title: String, parent: String?, fontSize: TextUnit, lineHeight: TextUnit, modifier: Modifier = Modifier,
+    highlight: String = "", weight: FontWeight? = null, color: Color = Color.Unspecified) {
     if (parent == null) {
-        Text(highlighted(title, highlight), modifier, fontSize = fontSize, lineHeight = lineHeight, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(highlighted(title, highlight), modifier, fontSize = fontSize, lineHeight = lineHeight, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            fontWeight = weight, color = color)
         return
     }
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     val label = "$parent#$title"
+    val words = highlight.replace('#', ' ')
     Layout({
-        Text(parent, fontSize = fontSize, lineHeight = lineHeight, maxLines = 1, overflow = TextOverflow.Ellipsis, color = muted)
+        Text(highlighted(parent, words), fontSize = fontSize, lineHeight = lineHeight, maxLines = 1, overflow = TextOverflow.Ellipsis, color = muted)
         Text("#", fontSize = fontSize, lineHeight = lineHeight, maxLines = 1, color = muted)
-        Text(highlighted(title, highlight), fontSize = fontSize, lineHeight = lineHeight, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(highlighted(title, words), fontSize = fontSize, lineHeight = lineHeight, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = weight)
     }, modifier.semantics(mergeDescendants = true) { contentDescription = label }) { measurables, constraints ->
         val parentWidth = measurables[0].maxIntrinsicWidth(Constraints.Infinity)
         val separator = measurables[1].maxIntrinsicWidth(Constraints.Infinity)
         val child = measurables[2].maxIntrinsicWidth(Constraints.Infinity)
         val wide = 128.dp.roundToPx()
         val width = if (constraints.hasBoundedWidth) constraints.maxWidth else minOf(parentWidth, wide) + separator + child
-        val childWidth = minOf(child, maxOf(0, width - minOf(parentWidth, 48.dp.roundToPx()) - separator))
+        val childWidth = minOf(child, maxOf(0, width - minOf(parentWidth, 48.dp.roundToPx(), (width - separator) / 2) - separator))
         val parentShown = minOf(parentWidth, wide, maxOf(0, width - childWidth - separator))
         val placeables = listOf(parentShown, separator, childWidth).zip(measurables) { shown, measurable ->
             measurable.measure(Constraints.fixedWidth(shown).copy(minHeight = 0, maxHeight = constraints.maxHeight))
         }
         val height = placeables.maxOf { it.height }
-        layout(if (constraints.hasBoundedWidth) constraints.maxWidth else width, height) {
+        layout((parentShown + separator + childWidth).coerceIn(constraints.minWidth, constraints.maxWidth), height) {
             var x = 0
             placeables.forEach { it.placeRelative(x, (height - it.height) / 2); x += it.width }
         }

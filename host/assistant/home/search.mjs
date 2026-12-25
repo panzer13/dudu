@@ -14,6 +14,7 @@
 // `state` ('todo' | 'done') and `connector` (ids) narrow the inbox. In a sessions or tasks scope, `filters` narrows the matches before `limit` and asks for `facets` with the available
 // agent and project choices. `total` counts the matches after filtering. A place that could not be asked has `failed: true` and no rows: the others are still answered.
 import { agentOfEntry, facetCounts, filterSessions, filterTasks, projectOfEntry, validSearchFilters } from './search-filters.mjs';
+import { conversationKeywords } from '../../conversation-search.mjs';
 
 export const SEARCH_SCOPES = Object.freeze(['sessions', 'inbox', 'tasks']);
 export const MAX_QUERY = 200;
@@ -60,7 +61,7 @@ export function createSearch({ conversations, sessions, inbox, tasks, row: shown
     if (!Array.isArray(entries)) throw new Error('The conversation list is not available.');
     if (!query) return sessionPage(entries, limit, filters, includeAssistant);
     const needle = lower(query);
-    const titled = entries.filter((entry) => lower([entry.title, entry.issue?.ref, projectOfEntry(entry)].join('\n')).includes(needle));
+    const titled = entries.filter((entry) => lower([entry.title, conversationKeywords(entry.issue), projectOfEntry(entry)].join('\n')).includes(needle));
     let hits = [];
     let indexing;
     let partial = false;

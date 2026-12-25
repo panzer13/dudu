@@ -126,17 +126,21 @@ export class OarResident {
     this.idle = false;
   }
 
-  close() {
+  close({ retryable = false } = {}) {
     return this.closing ??= (async () => {
       clearInterval(this.timer);
       this.timer = undefined;
       this.endFollowUp();
       this.available = false;
       // Keep the observer until the actual exit; OAR settles unfinished native tasks as stopped/failed there.
-      await this.session.dispose().catch(() => {});
+      try { await this.session.dispose(); }
+      catch (error) { if (retryable) throw error; }
       await this.reporting;
       this.unsubscribe?.();
       await this.team?.end();
-    })();
+    })().catch((error) => {
+      this.closing = undefined;
+      throw error;
+    });
   }
 }

@@ -492,6 +492,36 @@ test('a request registers the executing harness tools when the cached host optio
   assert.deepEqual([...restored.tools.keys()], ['Bash', 'Read']);
 });
 
+test('a cache-affinity digest sessionId resolves the running agent through the initiator scope', async (t) => {
+  const { host, provider } = await setup(t);
+  const agent = host.addAgent('s1', 'fake');
+  agent.session.header.cwd = '/work/initiator';
+  host.emit('agent/created', { agent });
+  host.agents.currentInitiator = () => agent;
+  const driver = provider.created[0];
+  const started = Promise.withResolvers<void>();
+  const released = Promise.withResolvers<void>();
+  driver.start = async (options: any) => {
+    started.resolve();
+    assert.equal(options.cwd, '/work/initiator', 'the initiator agent supplies the working directory');
+    return {
+      nativeSessionId: 'native-digest',
+      events: { async *[Symbol.asyncIterator]() { await released.promise; } },
+      async close() { released.resolve(); },
+    };
+  };
+  // ds-bot rewrites sessionId to the h:session: cache-affinity digest; the store has no such
+  // session, so the bridge must fall back to the agent the initiator scope is running.
+  const stream = host.adapters.get('fake').stream({
+    sessionId: 'h:session:' + 'ab'.repeat(27),
+    messages: [{ id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'work' }] }],
+  });
+  const reading = stream.next();
+  await started.promise;
+  released.resolve();
+  await reading;
+});
+
 test('refresh and provider replacement remove stale mirror closures and bind the current bridge', async (t) => {
   const { host, provider, providers } = await setup(t);
   const agent = host.addAgent('s1', 'fake');

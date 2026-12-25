@@ -8,6 +8,7 @@ import {
 } from '@dudu/oar-adapter/testing';
 import { ClaudeNormalizer, ENTRYPOINT, WRITING_TOOLS, createClaudeProvider } from '../host/providers/drivers/claude.mjs';
 import { CodexNormalizer, sandboxOf } from '../host/providers/drivers/codex.mjs';
+import { HarnessBridge } from '../host/providers/harness-bridge.mjs';
 import { compactOarSession, startOarRun } from '../host/providers/oar.mjs';
 
 // ---- OAR's records, as the normalizers read them ----------------------------------------------------------------
@@ -322,6 +323,21 @@ const startRun = (session: unknown, options: Record<string, unknown> = {}) => st
 });
 const activity = frame([{ kind: 'turn_active' }]);
 const acknowledged = (inputId: string) => frame([{ kind: 'user_message', input: 'more', inputId, evidence: 'acknowledged' }]);
+
+test('deep sleep retains the same run after a failed process disposal and shares a concurrent retry', async () => {
+  const { session, emit } = queueingSession();
+  let attempts = 0;
+  session.dispose = async () => { if (++attempts === 1) throw new Error('busy'); };
+  const bridge = new HarnessBridge({ driver: { route: 'claude', start: () => startRun(session) } });
+  const current = await bridge.begin('issue', { prompts: [] });
+  emit(turnEnded({ kind: 'completed' }));
+  await current.pump;
+  await assert.rejects(bridge.release('issue'), /busy/);
+  assert.equal(bridge.runOf('issue'), current);
+  await Promise.all([bridge.release('issue'), bridge.release('issue')]);
+  assert.equal(attempts, 2);
+  assert.equal(bridge.runOf('issue'), undefined);
+});
 
 test('input admission records the durable write boundary before OAR prompt and its acknowledgement after it', async () => {
   const states: string[] = [];

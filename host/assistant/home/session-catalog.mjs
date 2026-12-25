@@ -1,5 +1,5 @@
 // DSH sessions and native harness sessions share one list. A harness conversation already loaded into DSH is one row.
-import { betterMatch, messageMatch } from '../../conversation-search.mjs';
+import { betterMatch, conversationKeywords, messageMatch } from '../../conversation-search.mjs';
 import { withAbort } from '../../providers/async.mjs';
 const attached = (native, local) => ({
   ...native, title: local.title || native.title, workspaceId: local.workspaceId,
@@ -12,14 +12,6 @@ const attached = (native, local) => ({
  * `issue: { id, ref }`, so the page can show the reference and open that issue instead of taking the session over again.
  */
 export function createSessionCatalog({ native, dsh, issues }) {
-  const issueOf = (session) => {
-    for (const key of [session.dshSessionId ? `dsh:${session.dshSessionId}` : null, session.key]) {
-      const issue = key ? issues?.findBySession(key)?.issue : null;
-      if (issue) return { id: issue.id, ref: issue.ref };
-    }
-    return null;
-  };
-  const withIssue = (session) => { const issue = issueOf(session); return issue ? { ...session, issue } : session; };
   return {
     async get({ provider, id }) {
       if (['claude', 'codex'].includes(provider)) {
@@ -69,10 +61,19 @@ export function createSessionCatalog({ native, dsh, issues }) {
     },
     async list({ query = '', provider, limit = 200, inDsh = false, ...options } = {}, { signal } = {}) {
       signal?.throwIfAborted();
+      const bySession = issues?.sessionIssues?.();
+      const issueKeywords = bySession?.size ? (key) => conversationKeywords(bySession.get(key)).toLowerCase() : undefined;
+      const withIssue = (session) => {
+        const lookup = key => bySession ? bySession.get(key) : issues?.findBySession?.(key)?.issue;
+        const issue = (session.dshSessionId ? lookup(`dsh:${session.dshSessionId}`) : null) ?? lookup(session.key);
+        if (!issue) return session;
+        return { ...session, issue: { id: issue.id, ref: issue.ref, ...(issue.parent ? { title: issue.title, parent: issue.parent } : {}) } };
+      };
+      const listDsh = () => dsh.catalog({ query, signal, refresh: options.refresh, issueKeywords });
       // The task window's picker (owner, 2026-11-17: a task can only be sent into a conversation DSH has, from any workspace): DSH's own rows, every one of them, each once. The harnesses' own stores are not read, and
       // a harness conversation that was loaded into DSH is the DSH row (with its agent, model and workspace), not the harness row `provider` would keep.
       if (inDsh === true) {
-        const read = Promise.resolve().then(() => dsh.catalog({ query, signal, refresh: options.refresh }));
+        const read = Promise.resolve().then(listDsh);
         const rows = (await (signal ? withAbort(read, signal) : read)).filter((session) => session.dshSessionId);
         const sorted = rows.sort((a, b) => b.updatedAt - a.updatedAt);
         const dshIndex = dsh.searchState?.();
@@ -81,8 +82,8 @@ export function createSessionCatalog({ native, dsh, issues }) {
           indexing: { running: Boolean(dshIndex?.running), done: dshIndex?.done ?? 0, total: dshIndex?.total ?? 0, unsearchable: dshIndex?.unsearchable ?? 0 },
         };
       }
-      const nativeRead = Promise.resolve().then(() => native.list({ ...options, query, provider, limit: 500 }));
-      const dshRead = Promise.resolve().then(() => dsh.catalog({ query, signal, refresh: options.refresh }));
+      const nativeRead = Promise.resolve().then(() => native.list({ ...options, query, provider, limit: 500, issueKeywords }));
+      const dshRead = Promise.resolve().then(listDsh);
       const results = await Promise.allSettled([
         signal ? withAbort(nativeRead, signal) : nativeRead,
         signal ? withAbort(dshRead, signal) : dshRead,

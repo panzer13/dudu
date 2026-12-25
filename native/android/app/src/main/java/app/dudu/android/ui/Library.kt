@@ -185,6 +185,8 @@ fun CollectorScreen(model: DuduViewModel, back: () -> Unit = model::backRoute,
     var changing by remember(computer) { mutableStateOf<Set<Long>>(emptySet()) }
     val completing by model.inboxCompletions.completing.collectAsState()
     var selecting by remember { mutableStateOf(false) }
+    // The inbox's + opens 添加收集器 as a popup: the settings' own page for it, with 取消 and 保存 in its bar.
+    var addingCollector by remember { mutableStateOf(false) }
     var selected by remember { mutableStateOf<Set<Long>>(emptySet()) }
     var forwarding by remember { mutableStateOf<List<JSONObject>?>(null) }
     // A delete asks first, for one record and for the chosen ones (owner, 2026-11-21).
@@ -326,6 +328,12 @@ fun CollectorScreen(model: DuduViewModel, back: () -> Unit = model::backRoute,
         }
     }
     val choosableCount = items.count(::canChoose)
+    if (addingCollector) {
+        val addTitle = w("添加收集器")
+        DuduSheet({ addingCollector = false }, containerColor = settingsCanvas()) {
+            SettingsScreen(Route("settings", addTitle, "collectors", json("target" to "add")), model, popup = { addingCollector = false })
+        }
+    }
     Page(if (selecting) w("已选 {0} 条").replace("{0}", selected.size.toString()) else w("收件箱"),
         { if (selecting) stopChoosing() else back() }, cancels = selecting,
         count = totals[tab].takeIf { sheet && !selecting && load == ListLoad.Loaded }, top = {
@@ -335,6 +343,11 @@ fun CollectorScreen(model: DuduViewModel, back: () -> Unit = model::backRoute,
             // No filter by connector: the iPhone's inbox has none (owner, 2026-11-22: 「顶部有一个奇怪的筛选菜单」); 选择 stands before the ✕.
             if (sheet && load == ListLoad.Loaded && choosableCount > 0) TextButton(onClick = { selecting = true },
                 modifier = Modifier.testTag("collector-select")) { Text(w("选择")) }
+            // The inbox's "+": the settings' own 添加收集器 page (the collectors section, then its add page), as the iPhone's.
+            if (!sheet) {
+                val addTitle = w("添加收集器")
+                IconButton(onClick = { addingCollector = true }, modifier = Modifier.testTag("collector-add")) { Glyph(DuduGlyphs.plus, addTitle) }
+            }
         }
     }) {
         Box(Modifier.onSizeChanged { tabsHeight = (it.height / density.density).roundToInt() }) {

@@ -167,10 +167,17 @@ async function startProviders(ctx, folder, assignment) {
   const sessionDiagnostics = createSessionDiagnostics(folder);
   assignment.sessionDiagnostics = sessionDiagnostics;
   const links = await step('providers.links', () => createLinkStore(folder));
-  // A session's stored events (undefined on a DSH that cannot read them).
+  // A session's stored events (undefined on a DSH that cannot read them, or when the id names no
+  // stored session: a cache-affinity digest key such as ds-bot's h:session:… is a valid "no history").
   const historyOf = async (sessionId, signal) => {
     const services = { controller: ctx.get('sessionController'), query: ctx.get('sessionQuery') };
-    return canReadSessionHistory(services) ? (await readSessionHistory(services, sessionId, signal)).events : undefined;
+    if (!canReadSessionHistory(services)) return undefined;
+    try {
+      return (await readSessionHistory(services, sessionId, signal)).events;
+    } catch (error) {
+      if (error?.code === 'SESSION_QUERY_SESSION_NOT_FOUND') return undefined;
+      throw error;
+    }
   };
   // The cron tools Claude is given in place of its own (providers/cron-tools.mjs): jobs are tasks of Dudu that send their prompt into the conversation that made them. The tasks start after the providers, so they are asked for per call.
   const sessionTools = createSessionTools({
@@ -232,7 +239,7 @@ async function startProviders(ctx, folder, assignment) {
   // The issues store opens in startIssues, so it is asked for when a list is read, not now.
   const searchDsh = createDshSessions(ctx, { hidden: links.removed, cacheFile: join(folder, 'session-search-dsh.sqlite'), diagnostics: sessionDiagnostics });
   assignment.historyFacts = searchDsh.historyFacts;
-  const catalog = createSessionCatalog({ native, dsh: searchDsh, issues: { findBySession: (key) => assignment.issues?.findBySession(key) } });
+  const catalog = createSessionCatalog({ native, dsh: searchDsh, issues: { sessionIssues: () => assignment.issues?.sessionIssues() } });
   assignment.sessionCatalog = catalog;
   assignment.searchSessions = async (query) => {
     const rows = await searchDsh.catalog({ query, contentIndexOnly: true });
@@ -260,7 +267,10 @@ async function startProviders(ctx, folder, assignment) {
   };
   assignment.nativeSessions = native;
   assignment.sources = providers.sources;
-  assignment.release = (sessionId) => providers.release(sessionId); // deep sleep lets go of what the harnesses hold for a session whose turn has ended
+  assignment.release = async (sessionId) => {
+    await providers.release(sessionId);
+    return !providers.heldRuns().some((run) => run.sessionId === sessionId);
+  };
   assignment.hasActiveWork = providers.hasActiveWork;
   assignment.heldRuns = providers.heldRuns; // the runs that are kept after a turn: deep sleep lets go of the conversations that are no issue's too
   // 重启会话 (owner, 2026-11-23, pick A of .local/designs/session-restart-2026-11-23): the conversation's agent process is closed now, and the next
@@ -571,7 +581,10 @@ async function startAssignment(ctx, folder, assignment) {
       const body = await request.json().catch(() => null);
       if (!body || typeof body !== 'object' || Array.isArray(body)) return Response.json({ outcome: 'error', code: 'invalid_session' }, { status: 400 });
       try { return Response.json(await takeover.takeOver(body), { headers: { 'cache-control': 'no-store' } }); }
-      catch { return Response.json({ outcome: 'error', code: 'takeover_failed' }, { headers: { 'cache-control': 'no-store' } }); }
+      catch (error) {
+        console.warn('[dudu] Session takeover failed:', error instanceof Error ? error.message : String(error));
+        return Response.json({ outcome: 'error', code: 'takeover_failed' }, { headers: { 'cache-control': 'no-store' } });
+      }
     },
   });
   // Puts the harness session of an issue into DSH and makes the issue name that DSH session: -> { issue, target } (target is what the page
@@ -711,7 +724,7 @@ async function startAssignment(ctx, folder, assignment) {
     intervalMs: deepSleepAfter ? Math.min(60_000, Math.max(250, deepSleepAfter / 2)) : undefined,
     release: (key) => assignment.release?.(key.slice('dsh:'.length)),
     held: () => (assignment.heldRuns?.() ?? []).map(({ sessionId, finishedAt }) => ({ key: `dsh:${sessionId}`, endedAt: finishedAt })),
-    markOf: (key) => assignment.sessionStatus?.(key)?.sessionState ?? 'idle',
+    markOf: (key) => assignment.hasActiveWork?.(key.slice(4)) ? 'processing' : assignment.sessionStatus?.(key)?.sessionState ?? 'idle',
     enabled: () => assignment.assistant?.settings?.value('deepSleep') !== false,
     afterMs: deepSleepAfter,
   });
@@ -847,7 +860,7 @@ const PRUNE_EVERY_MS = 24 * 60 * 60_000;
 async function startDispatch(ctx, folder, assignment) {
   if (!assignment.issues) throw new Error('there are no issues');
   const dsh = createDshSessions(ctx, { historyFacts: assignment.historyFacts });
-  const llm = createDshLlm(ctx);
+  const llm = createDshLlm(ctx, { preferred: () => assignment.assistant?.settings?.value('conversation')?.model });
   const notifications = createCollectorNotifications();
   assignment.collectorNotifications = notifications;
   assignment.llm = llm;
@@ -1009,6 +1022,7 @@ async function startTasks(ctx, folder, assignment) {
   if (!assignment.assistant) throw new Error('The assistant services are unavailable.');
   const dsh = createDshSessions(ctx, { historyFacts: assignment.historyFacts });
   const host = createTaskHost({ dsh, registry: ctx.workspaceRegistry, controller: ctx.sessionController, agents: ctx.agents,
+    sessionIssues: () => assignment.issues?.sessionIssues(),
     access: () => assignment.assistant.settings.value('conversation').permission,
     // The model the session itself recorded (what its owner or a task selected), as the sessions list reads it; a resumed agent's options are only DSH's default.
     modelOf: (agent) => {

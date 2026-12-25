@@ -814,7 +814,8 @@ private struct SettingsPageView: View {
                 .font(.system(size: 15))
                 .foregroundStyle(DuduStyle.ink)
                 .frame(width: 74, alignment: .leading)
-            TextField(row.placeholder ?? "", text: fieldBinding(key), axis: row.multiline == true ? .vertical : .horizontal)
+            // The title stands beside the field, so a placeholder that says the same is left out.
+            TextField(row.placeholder == row.title ? "" : row.placeholder ?? "", text: fieldBinding(key), axis: row.multiline == true ? .vertical : .horizontal)
                 .lineLimit(row.multiline == true ? 1...4 : 1...1)
                 .font(.system(size: 15))
                 .foregroundStyle(DuduStyle.ink)
@@ -829,10 +830,15 @@ private struct SettingsPageView: View {
 
     private func stackedFieldRow(_ row: SettingsItem) -> some View {
         let key = row.key ?? row.id
+        // A field whose placeholder is its title shows the words once: in the field while it is empty, small above the value once something is typed.
+        let saysTitleTwice = (row.placeholder ?? "") == row.title
+        let showsTitle = !saysTitleTwice || !(model.values[key] ?? "").isEmpty
         return VStack(alignment: .leading, spacing: 6) {
-            Text(row.title)
-                .font(.system(size: 13))
-                .foregroundStyle(DuduStyle.muted)
+            if showsTitle {
+                Text(row.title)
+                    .font(.system(size: 13))
+                    .foregroundStyle(DuduStyle.muted)
+            }
             Group {
                 if row.secret == true {
                     SecureField(row.placeholder ?? "", text: fieldBinding(key))

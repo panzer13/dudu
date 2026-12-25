@@ -34,16 +34,17 @@ import app.dudu.android.*
 import app.dudu.android.R
 import app.dudu.android.data.*
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.gestures.detectTapGestures
 import org.json.JSONObject
 
-/** The + sheet. `canAddPhotos` / `canAddFiles` and `planEnabled` are the iPhone's `canAddPhotos`, `canAddVideos`/`canAddFiles` and `!isChangingPlanMode`. */
+/** The + sheet. `canAddPhotos` / `canAddFiles` and `planEnabled` are the iPhone's `canAddPictures`, `canAddVideos` and `!isChangingPlanMode`; the album takes either, the camera a picture. */
 @Composable
 fun ComposerMenu(session: Session, state: UiState, model: DuduViewModel, dismiss: () -> Unit, pick: (AttachmentKind) -> Unit,
-    goal: () -> Unit, plan: () -> Unit, compact: () -> Unit, stop: () -> Unit,
+    goal: () -> Unit, plan: () -> Unit, compact: () -> Unit,
     showsPlan: Boolean, canAddPhotos: Boolean = true, canAddFiles: Boolean = true, planEnabled: Boolean = true) {
     var page by remember { mutableStateOf("root") }
     var configuring by remember { mutableStateOf(false) }
@@ -62,11 +63,18 @@ fun ComposerMenu(session: Session, state: UiState, model: DuduViewModel, dismiss
         ComposerSheetHeader(w("添加"))
         Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 8.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(Triple(DuduGlyphs.image, w("照片"), AttachmentKind.Photos),
-                    Triple(DuduGlyphs.video, w("发送视频"), AttachmentKind.Video),
+                val hasCamera = LocalContext.current.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_CAMERA_ANY)
+                listOf(Triple(DuduGlyphs.image, w("相册"), AttachmentKind.Album),
+                    Triple(DuduGlyphs.camera, w("相机"), AttachmentKind.Camera),
                     Triple(DuduGlyphs.attach, w("文件"), AttachmentKind.File)).forEach { (icon, label, kind) ->
                     // Text mode (Relay) takes no picture, video or file to the computer: the three are greyed and cannot be pressed, as when the limit is reached or a file is on its way.
-                    val enabled = !state.sending && if (kind == AttachmentKind.Photos) state.allowsImages && canAddPhotos else !state.textOnly && canAddFiles
+                    val pictures = state.allowsImages && canAddPhotos
+                    val files = !state.textOnly && canAddFiles
+                    val enabled = !state.sending && when (kind) {
+                        AttachmentKind.Album -> pictures || files
+                        AttachmentKind.Camera -> pictures && hasCamera
+                        AttachmentKind.File -> files
+                    }
                     Surface(onClick = { pick(kind) }, enabled = enabled,
                         shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surface) {
                         Box(Modifier.size(80.dp), contentAlignment = Alignment.Center) {
@@ -110,10 +118,6 @@ fun ComposerMenu(session: Session, state: UiState, model: DuduViewModel, dismiss
                     ComposerCommand(w("推理等级"), DuduGlyphs.think, efforts.find {
                         it.optString("id") == session.raw.optString("reasoningEffort", current?.optString("defaultEffort").orEmpty())
                     }?.optString("name"), speedTier = speed?.optString("tier")) { page = "efforts" }
-                }
-                if (session.processing) {
-                    ComposerDivider()
-                    ComposerCommand(w("停止任务"), DuduGlyphs.stop, chevron = false, action = stop)
                 }
             }
         }

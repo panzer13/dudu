@@ -308,7 +308,7 @@ struct SearchView: View {
                     Button { onOpenConversation(entry) } label: {
                         HStack(spacing: 12) {
                             BoardConversationAvatar(entry: entry, size: BoardHomeLayout.avatarSize)
-                            Text(entry.isAssistant ? L10n.text("嘟嘟") : entry.title)
+                            BoardConversationTitle(title: entry.isAssistant ? L10n.text("嘟嘟") : entry.title, parent: entry.issue?.parent)
                                 .font(.system(size: 17))
                                 .foregroundStyle(DuduStyle.ink)
                                 .lineLimit(1)
@@ -320,7 +320,7 @@ struct SearchView: View {
                     .buttonStyle(.plain)
                     .disabled(busy(entry))
                     .contextMenu { conversationMenu(entry) } preview: {
-                        SidebarSessionCard(title: entry.isAssistant ? L10n.text("嘟嘟") : entry.title)
+                        SidebarSessionCard(title: entry.displayTitle)
                     }
                     .accessibilityIdentifier("search.frequent.\(entry.id)")
                 }
@@ -468,7 +468,7 @@ struct SearchView: View {
         }
         .disabled(busy(hit.conversation))
         .contextMenu { conversationMenu(hit.conversation) } preview: {
-            SidebarSessionCard(title: hit.conversation.isAssistant ? L10n.text("嘟嘟") : hit.conversation.title)
+            SidebarSessionCard(title: hit.conversation.displayTitle)
         }
         .accessibilityIdentifier("search.result.\(hit.id)")
     }
@@ -530,7 +530,7 @@ struct SearchConversationRow: View {
                 BoardConversationAvatar(entry: entry, size: BoardHomeLayout.avatarSize)
                 VStack(alignment: .leading, spacing: snippet == nil ? BoardHomeLayout.lineSpacing : 3) {
                     HStack(spacing: 8) {
-                        SearchText.marked(entry.isAssistant ? L10n.text("嘟嘟") : entry.title, terms: terms)
+                        BoardConversationTitle(title: entry.isAssistant ? L10n.text("嘟嘟") : entry.title, parent: entry.issue?.parent, terms: terms)
                             .font(.system(size: 17))
                             .foregroundStyle(DuduStyle.ink)
                             .lineLimit(1)
@@ -544,14 +544,17 @@ struct SearchConversationRow: View {
                     }
                     .frame(height: BoardHomeLayout.titleLineHeight)
                     HStack(alignment: .bottom, spacing: 8) {
-                        Group {
-                            if let snippet { SearchText.marked(snippet, terms: terms) } else { Text(entry.preview) }
+                        if let snippet {
+                            SearchText.marked(snippet, terms: terms)
+                                .font(.system(size: 14))
+                                .foregroundStyle(DuduStyle.muted)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        } else {
+                            BoardPreviewLine(text: entry.preview)
+                                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                         }
-                        .font(.system(size: 14))
-                        .foregroundStyle(DuduStyle.muted)
-                        .lineLimit(snippet == nil ? 1 : 2)
-                        .multilineTextAlignment(.leading)
-                        .frame(maxWidth: .infinity, alignment: .leading)
                         BoardAgentMark(entry: entry)
                     }
                     .frame(minHeight: BoardHomeLayout.previewLineHeight)

@@ -76,7 +76,7 @@ fun ForwardPicker(model: DuduViewModel, records: List<JSONObject>, dismiss: () -
     }
     val all = issues
     val words = query.trim()
-    val shown = all.orEmpty().filter { it.optString("title").contains(words, true) || it.nullableString("ref").orEmpty().contains(words, true) }
+    val shown = all.orEmpty().filter { it.matchesIssue(words) }
     DuduSheet(dismiss, canDismiss = chosen == null) {
         val focus = LocalFocusManager.current
         fun cancel() {
@@ -135,7 +135,7 @@ fun ForwardPicker(model: DuduViewModel, records: List<JSONObject>, dismiss: () -
                     if (shown.isNotEmpty()) item { Section(w("最近会话")) }
                     itemsIndexed(shown, key = { _, issue -> issue.getLong("id") }) { index, issue ->
                         GroupRow(index == 0, index == shown.lastIndex, inset = 16, dividerStart = 74, dividerEnd = 14) {
-                            ForwardRow(issue) {
+                            ForwardRow(issue, words) {
                                 focus.clearFocus()
                                 note = ""
                                 sendFailed = false
@@ -181,7 +181,7 @@ private fun ForwardConfirmation(
             Text(w("转发给"), fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 TitleTile(issue.optString("title"), 40)
-                Text(conversationName(issue), fontSize = 16.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                ForwardTitle(issue, Modifier.weight(1f), weight = FontWeight.Medium)
             }
             ForwardPreview(records, Modifier.padding(top = 18.dp))
             if (note != null) ForwardNoteField(note, enabled = !sending, changed = onNoteChange)
@@ -225,18 +225,25 @@ private fun ForwardNoteField(note: String, enabled: Boolean, changed: (String) -
 
 /** A conversation as the home list draws it: its tile, "REF title" in one line, the Agent's logo at the right. */
 @Composable
-private fun ForwardRow(issue: JSONObject, choose: () -> Unit) {
+private fun ForwardRow(issue: JSONObject, words: String, choose: () -> Unit) {
     Row(Modifier.fillMaxWidth().height(66.dp).testTag("forward-${issue.getLong("id")}").clickable(onClick = choose)
         .padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
         TitleTile(issue.optString("title"), 48)
         Spacer(Modifier.width(12.dp))
-        Text(conversationName(issue), Modifier.weight(1f), fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        ForwardTitle(issue, Modifier.weight(1f), words)
         Spacer(Modifier.width(12.dp))
         AgentLogo(issue.nullableString("agent"), 16)
     }
 }
 
-private fun conversationName(issue: JSONObject) = listOfNotNull(issue.nullableString("ref"), issue.optString("title")).joinToString(" ")
+@Composable
+private fun ForwardTitle(issue: JSONObject, modifier: Modifier, words: String = "", weight: FontWeight? = null) {
+    Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        issue.nullableString("ref")?.let { Text(highlighted(it, words), fontSize = 16.sp, fontWeight = weight, maxLines = 1) }
+        BoardConversationTitle(issue.optString("title"), issue.optJSONObject("parent")?.nullableString("title"),
+            16.sp, 22.sp, Modifier.weight(1f), words, weight)
+    }
+}
 
 /** "r221 · who · where": the number of a record, who it is from and which collector brought it (what the forward card's preview says under the title). */
 private fun recordByLine(record: JSONObject) = listOfNotNull(record.nullableString("ref"), record.nullableString("from"),

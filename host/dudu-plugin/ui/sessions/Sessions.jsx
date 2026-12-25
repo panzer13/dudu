@@ -23,7 +23,6 @@ export function Sessions({ useSessions, readSession, openSession, openIssue, tak
   const [pages, setPages] = useState({ asked: '', count: 1 }); // a new search starts from the first page again
   const [chosen, setChosen] = useState('');
   const [busy, setBusy] = useState('');
-  const [failure, setFailure] = useState(null);
   const [managed, setManaged] = useState({});
   const toast = useToast();
   useEffect(() => { const timer = setTimeout(() => setAsked(query.trim()), 250); return () => clearTimeout(timer); }, [query]);
@@ -49,15 +48,16 @@ export function Sessions({ useSessions, readSession, openSession, openIssue, tak
   // read that one's conversation, and blink).
   if (session && session.key !== chosen) setChosen(session.key);
   const terms = queryTerms(typed);
-  const choose = (key) => { setChosen(key); setFailure(null); };
+  const choose = (key) => setChosen(key);
   const search = () => {
     if (typed !== asked) setAsked(typed);
     else void found.refresh?.({ refresh: true });
   };
   const run = async (action, work, failed) => {
     setBusy(action);
-    setFailure(null);
-    try { await work(); } catch { setFailure({ key: session.key, text: failed }); } finally { setBusy(''); }
+    try { await work(); }
+    catch { toast({ key: `session-${action}-failed`, tone: 'error', message: failed }); }
+    finally { setBusy(''); }
   };
   return <TooltipProvider disableHoverableContent>
     <div className="flex min-h-0 flex-1 flex-col sm:flex-row">
@@ -66,7 +66,6 @@ export function Sessions({ useSessions, readSession, openSession, openIssue, tak
         searching={searching} unavailable={meta?.unavailable} sessions={sessions} total={rows.length}
         selectedKey={session?.key} onSelect={choose} canMore onMore={() => setPages({ asked, count: (pages.asked === asked ? pages.count : 1) + 1 })} />
       {session && <SessionDetail key={session.key} session={session} terms={terms} now={now} readSession={readSession} busy={busy}
-        failure={failure?.key === session.key ? failure.text : ''}
         onOpen={() => run('open', () => openSession(session), W.openFailed)}
         onOpenIssue={() => openIssue?.(session.issue.id)}
         onTakeOver={() => run('takeover', async () => {

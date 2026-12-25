@@ -5,6 +5,7 @@ struct AssistantRecipient: Decodable, Equatable, Sendable, Identifiable {
     var id: Int
     var ref: String?
     var title: String
+    var parent: BoardIssueParent?
     var agent: SessionAgent?
     var project: Project?
     var session: String

@@ -6,6 +6,7 @@ import { cn } from '../lib/cn.js';
 import { when } from '../issues/activity.js';
 import { AgentLogo } from '../issues/AgentLogo.jsx';
 import { ConversationAvatar } from '../issues/ConversationAvatar.jsx';
+import { ConversationTitle } from '../issues/conversation-row.jsx';
 import { T } from '../strings.js';
 import { Highlighted } from './Markdown.jsx';
 import { agentOf, projectOf } from './model.js';
@@ -16,6 +17,11 @@ const W = T.widgets.sessions;
 // so there is always something to scroll while there is more.
 const NEAR_END = 120; // px from the end of the list at which the next page is asked for
 
+export function SessionTitle({ session, terms = [] }) {
+  const issue = session.issue?.parent ? session.issue : { title: session.title || session.id };
+  return <ConversationTitle issue={issue} className="" words={terms} mark={(text, words) => <Highlighted text={text} terms={words} />} />;
+}
+
 /**
  * One session of a list. The task window's picker (tasks/SessionPicker.jsx) draws the same row: `checked` marks the one that is the value now (the trailing check the window's menus have), `disabled` a
  * session that cannot be chosen there.
@@ -25,7 +31,7 @@ export function Row({ session, selected, terms, now, optionRef, onSelect, onKeyD
     className={cn('flex w-full items-center gap-3 rounded-[10px] px-2 py-2.5 text-left outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring', selected && 'bg-accent', disabled && 'opacity-55')}>
     <ConversationAvatar title={session.title || session.id} size={32} />
     <span className="min-w-0 flex-1">
-      <span className="block truncate text-[14px]/5 font-medium"><Highlighted text={session.title || session.id} terms={terms} /></span>
+      <span className="block text-[14px]/5 font-medium"><SessionTitle session={session} terms={terms} /></span>
       <span className="block truncate text-xs/4 text-muted-foreground" title={session.cwd}>{projectOf(session)} · {when(session.updatedAt, now)}</span>
       {session.evidence?.text && <span className="block truncate text-xs/4 text-muted-foreground"><Highlighted text={searchSnippet(session.evidence.text, terms)} terms={terms} /></span>}
     </span>

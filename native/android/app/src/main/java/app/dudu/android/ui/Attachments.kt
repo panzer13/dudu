@@ -38,6 +38,7 @@ import app.dudu.android.*
 import app.dudu.android.R
 import app.dudu.android.data.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -46,8 +47,22 @@ import java.io.ByteArrayOutputStream
 internal const val PHOTO_LIMIT = 9
 internal const val FILE_LIMIT = 5
 
-/** What the + sheet adds (the iPhone's `PendingSheetAction`): pictures or a video from the phone's photos (the system photo picker, as the iPhone's photo library), or a file. */
-enum class AttachmentKind { Photos, Video, File }
+/** What the + sheet adds (the iPhone's `PendingSheetAction`): pictures and videos from the phone's album (the system photo picker, both at once), a picture taken with the camera, or a file. */
+enum class AttachmentKind { Album, Camera, File }
+
+/** The album picker for pictures and videos together (or one of them, by what the message may still take): up to `limit` at once. */
+@Composable
+private fun rememberAlbum(limit: Int, picked: (List<Uri>) -> Unit): (ActivityResultContracts.PickVisualMedia.VisualMediaType) -> Unit {
+    val latest by rememberUpdatedState(picked)
+    val one = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri -> uri?.let { latest(listOf(it)) } }
+    val count = limit.coerceIn(2, PHOTO_LIMIT + FILE_LIMIT)
+    val contract = remember(count) { ActivityResultContracts.PickMultipleVisualMedia(count) }
+    val many = rememberLauncherForActivityResult(contract) { uris -> if (uris.isNotEmpty()) latest(uris) }
+    return { type ->
+        val request = PickVisualMediaRequest(type)
+        if (limit > 1) many.launch(request) else one.launch(request)
+    }
+}
 
 /**
  * The system's photo picker for pictures, as the iPhone's `photosPicker(… matching: .images)`: as many as `remaining` at once (one picker for one, the multiple one for more, which needs at least
@@ -67,21 +82,45 @@ internal fun rememberPhotoLibrary(remaining: Int, picked: (List<Uri>) -> Unit): 
 }
 
 @Composable
-fun rememberAttachmentPicker(state: UiState, model: DuduViewModel, actions: Actions): (AttachmentKind) -> Unit {
+fun rememberAttachmentPicker(state: UiState, model: DuduViewModel, actions: Actions, pending: PendingPhotos): (AttachmentKind) -> Unit {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var target by remember { mutableStateOf<Pair<String, String>?>(null) }
-    // Pictures are made into the message's own JPEGs; a video and a file go up to the computer (the iPhone sends a file as a file, a picture among them).
-    fun load(uris: List<Uri>, pictures: Boolean) {
-        val session = state.session ?: return
-        if (target != (state.computerId to session.id)) return
-        target = null
-        if (uris.isEmpty()) return
-        DuduLog.record(if (pictures) "photos.select" else "files.select", counts = mapOf("attachmentCount" to uris.size.toLong()))
+    // A picture is made into the message's own JPEG, one after another, behind a tile that is already in the box; a video and a file go up to the computer (the iPhone sends a file as a file).
+    fun loadPictures(uris: List<Uri>, session: Session) {
+        var room = PHOTO_LIMIT - state.attachments.count { it.has("dataBase64") } - pending.items.size
+        val accepted = uris.take(maxOf(room, 0))
+        if (accepted.size < uris.size) model.toast(word("部分照片未添加"), ToastKind.Warning)
+        val tiles = accepted.map { pending.add() }
+        scope.launch {
+            var failed = false
+            for ((index, uri) in accepted.withIndex()) {
+                val tile = tiles[index]
+                if (tile !in pending.items) continue
+                try {
+                    tile.thumbnail = withContext(Dispatchers.IO) { photoThumbnail(context.contentResolver, uri) }
+                    if (tile !in pending.items) continue
+                    val name = withContext(Dispatchers.IO) { displayName(context, uri) }
+                    val bytes = withContext(Dispatchers.IO) { preparePhoto(context.contentResolver, uri) }
+                    val base64 = withContext(Dispatchers.Default) { Base64.encodeToString(bytes, Base64.NO_WRAP) }
+                    if (tile !in pending.items) continue
+                    pending.remove(tile)
+                    if (model.state.value.session?.watchId == session.watchId)
+                        model.attach(json("dataBase64" to base64, "mimeType" to "image/jpeg", "name" to "${name.substringBeforeLast('.')}.jpg"))
+                } catch (error: Exception) {
+                    if (error is kotlinx.coroutines.CancellationException) throw error
+                    DuduLog.failure("photos.prepare.fail", error)
+                    pending.remove(tile)
+                    failed = true
+                }
+            }
+            if (failed && model.state.value.session?.watchId == session.watchId) model.toast(word("部分照片未添加"), ToastKind.Warning)
+        }
+    }
+    fun loadFiles(uris: List<Uri>, session: Session) {
         actions.run {
-            var images = state.attachments.count { it.has("dataBase64") }
             var files = state.attachments.count { it.has("receiptId") }
-            var rejected = 0
-            try { for (uri in uris) {
+            for (uri in uris) {
                 val metadata = withContext(Dispatchers.IO) {
                     var name = "file"
                     var bytes: Long? = null
@@ -91,58 +130,99 @@ fun rememberAttachmentPicker(state: UiState, model: DuduViewModel, actions: Acti
                             if (!it.isNull(1)) bytes = it.getLong(1).takeIf { size -> size >= 0 }
                         }
                     }
-                    Triple(name, context.contentResolver.getType(uri).orEmpty(), bytes)
+                    name to bytes
                 }
                 if (model.state.value.session?.watchId != session.watchId) return@run
-                val (name, mime, length) = metadata
-                if (pictures) {
-                    // As the iPhone's `PhotoAttachments.load`: what is past the limit or cannot be read is left out, and a warning says so at the end.
-                    if (images >= PHOTO_LIMIT || !mime.startsWith("image/")) { rejected++; continue }
-                    val bytes = try { withContext(Dispatchers.IO) { preparePhoto(context.contentResolver, uri) } }
-                        catch (error: Exception) {
-                            if (error is kotlinx.coroutines.CancellationException) throw error
-                            DuduLog.failure("photos.prepare.fail", error)
-                            rejected++; continue
-                        }
-                    val base64 = withContext(Dispatchers.Default) { Base64.encodeToString(bytes, Base64.NO_WRAP) }
-                    if (model.state.value.session?.watchId == session.watchId) {
-                        images++
-                        model.attach(json("dataBase64" to base64, "mimeType" to "image/jpeg",
-                            "name" to "${name.substringBeforeLast('.')}.jpg"))
-                    }
-                } else {
-                    if (++files > FILE_LIMIT) throw ApiFailure("LIMIT_EXCEEDED")
-                    val receipt = model.upload(uri, name, length, session.id)
-                    // A video is kept on the phone under its receipt too, so that its tile in the box and the message on its way show its first frame and open the player (the iPhone's
-                    // `uploaded.video`). A copy that fails leaves the file staged as a file.
-                    if (app.dudu.android.media.VideoPreviewStorage.isVideo(name)) try {
-                        app.dudu.android.media.VideoPreviewStorage.store(context, app.dudu.android.media.VideoKey(state.computerId, session.id,
-                            receipt.getString("receiptId")), name, uri)
-                    } catch (error: Exception) {
-                        if (error is kotlinx.coroutines.CancellationException) throw error
-                        DuduLog.failure("video.stage.fail", error)
-                    }
-                    if (model.state.value.session?.watchId == session.watchId)
-                        model.attach(json("receiptId" to receipt.getString("receiptId"), "name" to receipt.getString("name")))
+                val (name, length) = metadata
+                if (++files > FILE_LIMIT) throw ApiFailure("LIMIT_EXCEEDED")
+                val receipt = model.upload(uri, name, length, session.id)
+                // A video is kept on the phone under its receipt too, so that its tile in the box and the message on its way show its first frame and open the player (the iPhone's
+                // `uploaded.video`). A copy that fails leaves the file staged as a file.
+                if (app.dudu.android.media.VideoPreviewStorage.isVideo(name)) try {
+                    app.dudu.android.media.VideoPreviewStorage.store(context, app.dudu.android.media.VideoKey(state.computerId, session.id,
+                        receipt.getString("receiptId")), name, uri)
+                } catch (error: Exception) {
+                    if (error is kotlinx.coroutines.CancellationException) throw error
+                    DuduLog.failure("video.stage.fail", error)
                 }
-            } } finally {
-                if (rejected > 0 && model.state.value.session?.watchId == session.watchId) model.toast(word("部分照片未添加"), ToastKind.Warning)
+                if (model.state.value.session?.watchId == session.watchId)
+                    model.attach(json("receiptId" to receipt.getString("receiptId"), "name" to receipt.getString("name")))
             }
         }
     }
-    val photos = rememberPhotoLibrary(PHOTO_LIMIT - state.attachments.count { it.has("dataBase64") }) { load(it, pictures = true) }
-    val video = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri -> load(listOfNotNull(uri), pictures = false) }
-    val file = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> load(listOfNotNull(uri), pictures = false) }
+    // `album`: what came from the album is sorted by its type, a picture to a JPEG and a video to a file; what the file picker gave is always a file.
+    fun load(uris: List<Uri>, album: Boolean) {
+        val session = state.session ?: return
+        if (target != (state.computerId to session.id)) return
+        target = null
+        if (uris.isEmpty()) return
+        DuduLog.record(if (album) "photos.select" else "files.select", counts = mapOf("attachmentCount" to uris.size.toLong()))
+        val pictures = if (album) uris.filter { context.contentResolver.getType(it).orEmpty().startsWith("image/") } else emptyList()
+        val others = uris.filterNot { it in pictures }
+        if (pictures.isNotEmpty()) loadPictures(pictures, session)
+        if (others.isNotEmpty()) loadFiles(others, session)
+    }
+    // What was started for another conversation is dropped when the conversation changes, or the screen goes.
+    LaunchedEffect(state.session?.id) { pending.clear() }
+    DisposableEffect(Unit) { onDispose { pending.clear() } }
+    val pictureRoom = if (state.allowsImages) PHOTO_LIMIT - state.attachments.count { it.has("dataBase64") } - pending.items.size else 0
+    val fileRoom = if (state.textOnly || actions.busy) 0 else FILE_LIMIT - state.attachments.count { it.has("receiptId") }
+    val album = rememberAlbum(maxOf(pictureRoom, 0) + maxOf(fileRoom, 0)) { load(it, album = true) }
+    val file = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> load(listOfNotNull(uri), album = false) }
+    // The camera takes a picture into the app's own cache, through the file provider; the system camera needs the app's camera permission when the manifest names it.
+    var shot by remember { mutableStateOf<Uri?>(null) }
+    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { done -> shot?.takeIf { done }?.let { load(listOf(it), album = true) } }
+    fun capture() {
+        val directory = java.io.File(context.cacheDir, "camera-captures").apply { deleteRecursively(); mkdirs() }
+        val uri = androidx.core.content.FileProvider.getUriForFile(context, context.packageName + ".files",
+            java.io.File(directory, "camera-${System.currentTimeMillis()}.jpg"))
+        shot = uri
+        camera.launch(uri)
+    }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) capture() else model.toast(word("请在系统设置中允许相机访问。"), ToastKind.Warning)
+    }
     return { kind ->
         state.session?.let {
             target = state.computerId to it.id
             when (kind) {
-                AttachmentKind.Photos -> { DuduLog.record("photos.open"); photos() }
-                AttachmentKind.Video -> { DuduLog.record("videos.open"); video.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)) }
+                AttachmentKind.Album -> {
+                    DuduLog.record("photos.open")
+                    album(when {
+                        pictureRoom > 0 && fileRoom > 0 -> ActivityResultContracts.PickVisualMedia.ImageAndVideo
+                        pictureRoom > 0 -> ActivityResultContracts.PickVisualMedia.ImageOnly
+                        else -> ActivityResultContracts.PickVisualMedia.VideoOnly
+                    })
+                }
+                AttachmentKind.Camera -> {
+                    DuduLog.record("camera.open")
+                    if (androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.CAMERA) ==
+                        android.content.pm.PackageManager.PERMISSION_GRANTED) capture() else permission.launch(android.Manifest.permission.CAMERA)
+                }
                 AttachmentKind.File -> { DuduLog.record("files.open"); file.launch(arrayOf("*/*")) }
             }
         }
     }
+}
+
+/** A small copy of a picture for its tile while the real one is prepared; none before Android 9, whose tile stays grey until the picture is ready. */
+internal fun photoThumbnail(resolver: android.content.ContentResolver, uri: Uri): ImageBitmap? {
+    if (android.os.Build.VERSION.SDK_INT < 28) return null
+    return runCatching {
+        android.graphics.ImageDecoder.decodeBitmap(android.graphics.ImageDecoder.createSource(resolver, uri)) { decoder, info, _ ->
+            decoder.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
+            val scale = minOf(1f, 240f / maxOf(info.size.width, info.size.height))
+            decoder.setTargetSize(maxOf(1, (info.size.width * scale).toInt()), maxOf(1, (info.size.height * scale).toInt()))
+        }.asImageBitmap()
+    }.getOrNull()
+}
+
+private fun displayName(context: android.content.Context, uri: Uri): String {
+    var name = "image"
+    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+        if (it.moveToFirst() && !it.isNull(0)) name = it.getString(0).replace(Regex("[/\\\\]"), "_").take(160)
+    }
+    return name
 }
 
 internal fun preparePhoto(resolver: android.content.ContentResolver, uri: Uri): ByteArray {
@@ -188,12 +268,14 @@ internal fun preparePhoto(resolver: android.content.ContentResolver, uri: Uri): 
 }
 
 @Composable
-fun StagedAttachments(state: UiState, model: DuduViewModel) {
-    AttachmentTiles(state.attachments, !state.sending, state.session?.let { state.computerId to it.id }, remove = model::removeAttachment)
+fun StagedAttachments(state: UiState, model: DuduViewModel, pending: PendingPhotos) {
+    AttachmentTiles(state.attachments, !state.sending, state.session?.let { state.computerId to it.id }, remove = model::removeAttachment,
+        pending = pending.items, removePending = pending::remove)
 }
 
 @Composable
-fun AttachmentTiles(files: List<JSONObject>, enabled: Boolean, videoOwner: Pair<String, String>? = null, add: (() -> Unit)? = null, remove: (Int) -> Unit) {
+fun AttachmentTiles(files: List<JSONObject>, enabled: Boolean, videoOwner: Pair<String, String>? = null, add: (() -> Unit)? = null,
+    pending: List<PendingPhoto> = emptyList(), removePending: (PendingPhoto) -> Unit = {}, remove: (Int) -> Unit) {
     var preview by remember { mutableStateOf<JSONObject?>(null) }
     var playing by remember { mutableStateOf<java.io.File?>(null) }
     val context = LocalContext.current
@@ -224,6 +306,26 @@ fun AttachmentTiles(files: List<JSONObject>, enabled: Boolean, videoOwner: Pair<
                 }
                 IconButton(onClick = { remove(index) }, enabled = enabled,
                     modifier = Modifier.align(Alignment.TopEnd).size(40.dp)) {
+                    Box(Modifier.size(22.dp).background(Color.Black.copy(alpha = .55f), CircleShape), contentAlignment = Alignment.Center) {
+                        Glyph(DuduGlyphs.close, w("移除文件"), 11, Color.White)
+                    }
+                }
+            }
+        }
+        // A picture still being prepared: grey with a spinner, then its picture dimmed under a white spinner; it can be taken off at once (the iPhone's `ComposerPhoto` tile).
+        items(pending.size) { index ->
+            val photo = pending[index]
+            Box(Modifier.size(76.dp)) {
+                Surface(Modifier.fillMaxSize(), shape = RoundedCornerShape(16.dp), color = Color(0xFFEFEFEF)) {
+                    Box(contentAlignment = Alignment.Center) {
+                        photo.thumbnail?.let {
+                            Image(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                            Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .24f)))
+                        }
+                        DeliveryLoadingMark(16, if (photo.thumbnail != null) Color.White else Color(0xFF96989D))
+                    }
+                }
+                IconButton(onClick = { removePending(photo) }, modifier = Modifier.align(Alignment.TopEnd).size(40.dp)) {
                     Box(Modifier.size(22.dp).background(Color.Black.copy(alpha = .55f), CircleShape), contentAlignment = Alignment.Center) {
                         Glyph(DuduGlyphs.close, w("移除文件"), 11, Color.White)
                     }

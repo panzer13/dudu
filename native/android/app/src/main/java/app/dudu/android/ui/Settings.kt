@@ -46,7 +46,7 @@ internal fun settingsCanvas() = if (isSystemInDarkTheme()) MaterialTheme.colorSc
  * (更改没能保存 when it said nothing); what it reports done is a message too. While something is saved, and while the computer is not connected, the rows wait and the page cannot be left.
  */
 @Composable
-fun SettingsScreen(route: Route, model: DuduViewModel) {
+fun SettingsScreen(route: Route, model: DuduViewModel, popup: (() -> Unit)? = null) {
     val scope = rememberCoroutineScope()
     val notifications = model.collectorNotifications
     val notificationChoices by notifications.state.collectAsState()
@@ -137,7 +137,7 @@ fun SettingsScreen(route: Route, model: DuduViewModel) {
                 val result = model.request("settings.act", body, timeoutSeconds = if (section == "connectors" && name == "add") 120 else 30)
                 confirmation = null
                 result.optJSONObject("toast")?.nullableString("message")?.let { model.toast(it, ToastKind.Success, literal = true) }
-                if (result.optBoolean("back")) model.backRoute()
+                if (result.optBoolean("back")) { if (popup != null) popup() else model.backRoute() }
                 else if (model.settingsPagesFromComputer() && result.optJSONObject("page") != null) receive(result.getJSONObject("page"), notificationRevision)
                 else load()
             } catch (error: Exception) {
@@ -224,7 +224,11 @@ fun SettingsScreen(route: Route, model: DuduViewModel) {
         (preview == null || !previewValue.isNullOrEmpty() && previewedValue == previewValue)
     // Leaving while a change is being saved would lose what it answers (the iPhone hides the back button then).
     BackHandler(enabled = busy) {}
-    Page(page?.optString("title") ?: w(route.title), { if (!busy) model.backRoute() }, nested = true, background = settingsCanvas(), top = {
+    // As a popup (the inbox's +) the page has 取消 and 保存 in its bar, and asks before dropping what was typed (the iPhone's `CollectorAddSheet`).
+    var discarding by remember { mutableStateOf(false) }
+    Page(page?.optString("title") ?: w(route.title), {
+        if (!busy) { if (popup == null) model.backRoute() else if (changed) discarding = true else popup() }
+    }, nested = popup == null, cancels = popup != null, background = settingsCanvas(), top = {
         if (save != null) TextButton(onClick = { activate(save, form = true) }, enabled = canSave, modifier = Modifier.testTag("settings-save")) {
             if (busy || previewing) DeliveryLoadingMark(modifier = Modifier.size(16.dp), color = MaterialTheme.colorScheme.onSurface)
             else Text(save.getString("title"), fontSize = 15.sp, fontWeight = FontWeight.Medium)
@@ -374,6 +378,10 @@ fun SettingsScreen(route: Route, model: DuduViewModel) {
     offer?.let { connect ->
         ConnectorSheet(connect, model, onChanged = { scope.launch { if (!busy) load() } }) { offer = null }
     }
+    if (discarding) AlertDialog(onDismissRequest = { discarding = false },
+        title = { Text(w("有未保存的修改")) },
+        confirmButton = { TextButton(onClick = { discarding = false; if (canSave) save?.let { activate(it, form = true) } }, enabled = canSave) { Text(w("保存修改")) } },
+        dismissButton = { TextButton(onClick = { discarding = false; popup?.invoke() }) { Text(w("放弃")) } })
     confirmation?.let { button ->
         val dialog = button.getJSONObject("confirm")
         DuduConfirmation(dialog.optString("title"), dialog.nullableString("message"), !busy,

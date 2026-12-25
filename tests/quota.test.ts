@@ -41,6 +41,38 @@ test('/usage is read into the two windows every plan has, a model\'s week only o
   assert.equal(parseClaudeUsage('Current session: 5% used', { now: NOW }).windows[0].resetsAt, undefined, 'a window with no reset says none');
 });
 
+test('/usage tolerates extra elapsed segments, reordered or multi-line layouts, % left, and never returns an empty ok window list', () => {
+  const decNow = Date.UTC(2026, 11, 15, 15, 25); // 23:25 in Shanghai
+  const withElapsed = parseClaudeUsage([
+    'Current session: 13% used · 2h 57m of 5h · resets Dec 16 at 1:30am (Asia/Shanghai)',
+    'Current week (all models): 26% used · day 1 of 7 · resets Dec 22 at 2am (Asia/Shanghai)',
+    'Current week (Fable): 0% used · resets Dec 22 at 2am (Asia/Shanghai)',
+  ].join('\n'), { now: decNow });
+  assert.equal(withElapsed.kind, 'windows');
+  assert.deepEqual(withElapsed.windows.map((w: any) => [w.key, w.used, w.resetsAt]), [
+    ['five_hour', 0.13, Date.UTC(2026, 11, 15, 17, 30)],
+    ['seven_day', 0.26, Date.UTC(2026, 11, 21, 18, 0)],
+  ]);
+
+  const varied = parseClaudeUsage([
+    '5-hour: ████░░░░ 80% left | resets in 2h 15m | extra note',
+    'Weekly (Sonnet only)',
+    '  35% used',
+    '  Resets Dec 22 at 14:30 (Asia/Shanghai)',
+  ].join('\n'), { now: decNow });
+  assert.equal(varied.kind, 'windows');
+  assert.deepEqual(varied.windows.map((w: any) => [w.key, Math.round(w.used * 100), w.resetsAt]), [
+    ['five_hour', 20, decNow + (2 * 60 + 15) * 60_000],
+    ['seven_day_sonnet', 35, Date.UTC(2026, 11, 22, 6, 30)],
+  ]);
+
+  assert.equal(
+    parseClaudeUsage('Current week (Fable): 0% used · resets Dec 22 at 2am (Asia/Shanghai)', { now: decNow }).kind,
+    'unavailable',
+    'when no displayable window was parsed, fail instead of storing windows: []',
+  );
+});
+
 test('a /usage with no figure is a sign-in that is gone or a reading that did not work, and the counts it closes with are no HTTP status', () => {
   assert.equal(parseClaudeUsage('Error: not logged in · run /login', { now: NOW }).kind, 'login');
   assert.equal(parseClaudeUsage('Claude Code: /usage is temporarily unavailable', { now: NOW }).kind, 'unavailable');

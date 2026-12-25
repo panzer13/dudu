@@ -372,7 +372,7 @@ internal fun monthDay(at: Long): String {
  */
 @Composable
 internal fun IssueChip(title: String, enabled: Boolean, tag: String = "", icon: @Composable () -> Unit, iconOnly: Boolean = false, detail: String? = null,
-    click: () -> Unit) {
+    parent: String? = null, click: () -> Unit) {
     val shape = RoundedCornerShape(50)
     Box(Modifier.heightIn(min = 44.dp).alpha(if (enabled) 1f else .45f)
         .clickable(enabled = enabled, interactionSource = remember { MutableInteractionSource() }, indication = null, role = Role.Button, onClick = click)
@@ -382,7 +382,8 @@ internal fun IssueChip(title: String, enabled: Boolean, tag: String = "", icon: 
                 .padding(horizontal = if (iconOnly) 8.dp else 11.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 icon()
-                if (!iconOnly) Text(title, Modifier.widthIn(max = 220.dp), fontSize = 14.sp, fontWeight = FontWeight.Medium,
+                if (!iconOnly && parent != null) BoardConversationTitle(title, parent, 14.sp, 20.sp, Modifier.widthIn(max = 220.dp), weight = FontWeight.Medium)
+                else if (!iconOnly) Text(title, Modifier.widthIn(max = 220.dp), fontSize = 14.sp, fontWeight = FontWeight.Medium,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (!iconOnly && detail != null) Text(detail, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }

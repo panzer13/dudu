@@ -30,12 +30,6 @@ struct PreparedPhotoImage: @unchecked Sendable {
     let image: UIImage
 }
 
-private struct ProcessedPhoto: Sendable {
-    let jpegData: Data
-    let thumbnailData: Data?
-    let thumbnailImage: PreparedPhotoImage?
-}
-
 private struct ProcessedThumbnail: Sendable {
     let data: Data
     let image: PreparedPhotoImage
@@ -97,39 +91,13 @@ enum PhotoAttachments {
         var rejectedCount = max(0, items.count - availableCount)
 
         for item in items.prefix(availableCount) {
-            guard let sourceData = try? await item.loadTransferable(type: Data.self) else {
+            guard let sourceData = try? await item.loadTransferable(type: Data.self),
+                  let photo = await prepare(sourceData, id: UUID().uuidString) else {
                 rejectedCount += 1
                 continue
             }
-
-            let processed = await Task.detached(priority: .utility) {
-                processImage(from: sourceData)
-            }.value
-
-            guard let processed else {
-                rejectedCount += 1
-                continue
-            }
-
-            let base64 = await Task.detached(priority: .utility) {
-                processed.jpegData.base64EncodedString()
-            }.value
-            totalBytes += processed.jpegData.count
-
-            let upload = UploadAttachment(
-                id: UUID().uuidString,
-                name: "photo-\(UUID().uuidString.prefix(8)).jpg",
-                mimeType: "image/jpeg",
-                dataBase64: base64
-            )
-            photos.append(
-                PreparedPhotoAttachment(
-                    attachment: upload,
-                    compressedBytes: processed.jpegData.count,
-                    thumbnailData: processed.thumbnailData,
-                    thumbnailImage: processed.thumbnailImage
-                )
-            )
+            totalBytes += photo.compressedBytes
+            photos.append(photo)
         }
 
         return PhotoAttachmentLoad(photos: photos, rejectedCount: rejectedCount, totalBytes: totalBytes)
@@ -147,55 +115,48 @@ enum PhotoAttachments {
             return PhotoAttachmentLoad(photos: [], rejectedCount: 1, totalBytes: totalBytes)
         }
 
-        let processed = await Task.detached(priority: .utility) {
-            processImage(from: data)
-        }.value
-        guard let processed else {
-            return PhotoAttachmentLoad(photos: [], rejectedCount: 1, totalBytes: totalBytes)
-        }
-
-        let base64 = await Task.detached(priority: .utility) {
-            processed.jpegData.base64EncodedString()
-        }.value
-        let identifier = UUID().uuidString
         let sourceName = URL(fileURLWithPath: name).deletingPathExtension().lastPathComponent
         let safeStem = String(sourceName
             .replacingOccurrences(of: #"[^A-Za-z0-9_-]"#, with: "_", options: .regularExpression)
             .prefix(48))
-        let upload = UploadAttachment(
-            id: identifier,
-            name: "\(safeStem.isEmpty ? "photo" : safeStem)-\(identifier.prefix(8)).jpg",
-            mimeType: "image/jpeg",
-            dataBase64: base64
-        )
-        let photo = PreparedPhotoAttachment(
-            attachment: upload,
-            compressedBytes: processed.jpegData.count,
-            thumbnailData: processed.thumbnailData,
-            thumbnailImage: processed.thumbnailImage
-        )
+        guard let photo = await prepare(data, id: UUID().uuidString, stem: safeStem.isEmpty ? "photo" : safeStem) else {
+            return PhotoAttachmentLoad(photos: [], rejectedCount: 1, totalBytes: totalBytes)
+        }
         return PhotoAttachmentLoad(
             photos: [photo],
             rejectedCount: 0,
-            totalBytes: totalBytes + processed.jpegData.count
+            totalBytes: totalBytes + photo.compressedBytes
         )
     }
 
-    private static func processImage(from data: Data) -> ProcessedPhoto? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+    @concurrent
+    static func prepare(
+        _ data: Data, id: String, stem: String = "photo",
+        onThumbnail: (@MainActor @Sendable (PreparedPhotoImage) -> Void)? = nil
+    ) async -> PreparedPhotoAttachment? {
+        guard !Task.isCancelled, !data.isEmpty,
+              let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let preview = makePreviewThumbnail(from: source)
+        if let preview, !Task.isCancelled { await onThumbnail?(preview.image) }
 
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: 2_048,
         ]
-        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
-              let jpeg = UIImage(cgImage: image).jpegData(compressionQuality: 0.82) else {
+        guard !Task.isCancelled,
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+              !Task.isCancelled, let jpeg = UIImage(cgImage: image).jpegData(compressionQuality: 0.82),
+              !Task.isCancelled else {
             return nil
         }
-        let preview = makePreviewThumbnail(from: source)
-        return ProcessedPhoto(
-            jpegData: jpeg,
+        let upload = UploadAttachment(
+            id: id, name: "\(stem)-\(id.prefix(8)).jpg", mimeType: "image/jpeg",
+            dataBase64: jpeg.base64EncodedString()
+        )
+        return PreparedPhotoAttachment(
+            attachment: upload,
+            compressedBytes: jpeg.count,
             thumbnailData: preview?.data,
             thumbnailImage: preview?.image
         )

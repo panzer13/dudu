@@ -5,7 +5,7 @@
 // - `.rowTop(id)` holds a row's top at the top of the viewport (the 待办 card the owner asked for).
 // - a jump of the offset to the top that no scroll of the reader's makes is put back, also while the reader's finger is down (`restore`, `offsetJumped`): SwiftUI's List does it inside its own
 //   batch update when a turn ends (owner, 2026-11-24: the list went to the top while he read).
-// - when List resets during an older page insertion, restore the distance from the end across the resize in a single write.
+// - older history uses the idle gate and multiple visible anchors from OpenClaw 95e793359bbd, with Dudu's row padding and index lookup.
 // - rows drawn over each other for more than 0.6 s once the finger and the fling are done are logged (`chat.layout.overlap`: which row, how many points, where in the list, cell and content heights, the blank given to the row, then `chat.layout.after` 1 s and 5 s later), diagnostics only (owner, 2026-11-24: an agent's message and his own drawn on top of each other; 2026-12-14: the cause is still unknown, so the log says which row and how it was sized).
 
 import CoreGraphics
@@ -63,6 +63,7 @@ struct ChatReadingRow: Equatable {
     var key: ChatReadingRowKey
     var frame: CGRect
     var answerTop: CGFloat?
+    var paddingTop: CGFloat = 0
 }
 
 struct ChatReadingWrite: Equatable {
@@ -93,12 +94,11 @@ struct ChatReadingWrite: Equatable {
 /// position alone, which would count List's compensation twice.
 struct ChatReadingPolicy {
     static let turnAnchor: CGFloat = 0.18
-    /// Layout passes a prepend may wait for its rows before it is abandoned.
-    static let prependPassLimit = 30
-    /// Passes after the rows land that still hold the position while List settles their sizes.
-    static let prependSettlePasses = 3
+    static let prependFrameLimit = 30
+    static let prependSettleFrames = 18
     /// No finger or fling moves the list this far (or a viewport and a quarter, if that is more) in one step.
     static let teleportDistance: CGFloat = 1_000
+    static let offsetJumpThreshold: CGFloat = 500
 
     struct Anchor: Equatable {
         var key: ChatReadingRowKey
@@ -121,15 +121,15 @@ struct ChatReadingPolicy {
         var resumesFollowing: Bool
     }
 
-    /// An older page about to land above the reader, usually mid-fling. Everything from the
-    /// viewport down is unchanged by it, so the distance from the end of the content is the
-    /// reading position. List's compensation moves content height and offset together and the
-    /// reader's fling is re-read on every pass without new content, so neither is undone.
+    /// Prefer the message's screen position. Distance from the end is a fallback while List has no row.
     struct Prepend: Equatable {
+        let initialHeight: CGFloat
         var distanceFromEnd: CGFloat
         var contentHeight: CGFloat
-        var passes = 0
-        var passesSinceLanding: Int?
+        var frames = 0
+        var framesSinceLanding: Int?
+        let anchors: [Anchor]
+        var movement: CGFloat = 0
     }
 
     private(set) var mode: ScrollFollowTarget? = .latest
@@ -139,11 +139,16 @@ struct ChatReadingPolicy {
     /// Where the list was before it was thrown to the top (`offsetJumped`); put back by the next `layout`.
     private(set) var restore: CGFloat?
 
-    /// While a prepend is pending every frame lays out, even if nothing changes: the reader's fling
-    /// is re-read before the rows land, and once they land a later, unrelated content change
-    /// cannot be read as part of the prepend.
     var needsNextPass: Bool {
         self.prepend != nil
+    }
+
+    mutating func readerBeganScrolling() {
+        self.anchor = nil
+        if let prepend, prepend.frames > 0 {
+            self.prepend = nil
+            self.restore = nil
+        }
     }
 
     /// Send, session open, a turn leaving the transcript, the reader's scroll starting.
@@ -159,6 +164,7 @@ struct ChatReadingPolicy {
     mutating func readerSettled(_ geometry: ChatReadingGeometry, topRow: ChatReadingRow?) {
         self.mode = nil
         self.disclosure = nil
+        guard self.restore == nil, self.prepend == nil else { return }
         self.anchor = topRow.map { Anchor($0, offsetY: geometry.offsetY) }
     }
 
@@ -166,6 +172,7 @@ struct ChatReadingPolicy {
     /// stay put while its row grows or shrinks below it, even while following.
     mutating func disclosureWillToggle(_ geometry: ChatReadingGeometry, topRow: ChatReadingRow?) {
         let resumesFollowing = self.mode == .latest || self.disclosure?.resumesFollowing == true
+        self.prepend = nil
         self.mode = nil
         self.anchor = topRow.map { Anchor($0, offsetY: geometry.offsetY) }
         self.disclosure = Disclosure(resumesFollowing: resumesFollowing)
@@ -183,15 +190,25 @@ struct ChatReadingPolicy {
     }
 
     /// Runs synchronously before older rows are published, while List still shows the old rows.
-    mutating func olderPageWillPrepend(_ geometry: ChatReadingGeometry) {
+    mutating func olderPageWillPrepend(_ geometry: ChatReadingGeometry, topRow: ChatReadingRow? = nil, neighbors: [ChatReadingRow] = []) {
         guard self.mode == nil else { return }
         if self.restore != nil, self.prepend != nil { return }
+        let offset = self.restore ?? geometry.offsetY
+        let anchors = ([topRow].compactMap { $0 } + neighbors.prefix(5)).map { row in
+            var anchor = Anchor(row, offsetY: offset)
+            anchor.top += row.paddingTop
+            return anchor
+        }
+        self.anchor = nil
         self.prepend = Prepend(
-            distanceFromEnd: geometry.contentHeight - (self.restore ?? geometry.offsetY),
-            contentHeight: geometry.contentHeight)
+            initialHeight: geometry.contentHeight,
+            distanceFromEnd: geometry.contentHeight - offset,
+            contentHeight: geometry.contentHeight,
+            anchors: anchors)
     }
 
     mutating func jumpToLatest(_ geometry: ChatReadingGeometry) -> ChatReadingWrite? {
+        self.restore = nil
         self.setMode(.latest)
         return Self.write(geometry.bottomOffset, .jump, from: geometry)
     }
@@ -200,9 +217,13 @@ struct ChatReadingPolicy {
     /// back ~20 ms later, but not when a finger is down). Nothing a reader does moves the list that far in one step, so remember where it was: `layout` puts it back, which it does
     /// not otherwise do while the reader's finger is down.
     mutating func offsetJumped(from old: CGFloat, to new: CGFloat, _ geometry: ChatReadingGeometry) {
-        let threshold = self.prepend == nil ? max(Self.teleportDistance, geometry.viewportHeight * 1.25) : 500
-        guard self.restore == nil, old.isFinite, new.isFinite, new <= geometry.topOffset + 1,
-              old - new > threshold else { return }
+        guard self.restore == nil, old.isFinite, new.isFinite, old - new > Self.offsetJumpThreshold else { return }
+        if let prepend {
+            guard new <= geometry.topOffset + 1 ||
+                geometry.contentHeight - new > prepend.distanceFromEnd + Self.offsetJumpThreshold else { return }
+        } else {
+            guard new <= geometry.topOffset + 1, old - new > max(Self.teleportDistance, geometry.viewportHeight * 1.25) else { return }
+        }
         self.restore = old
     }
 
@@ -218,14 +239,14 @@ struct ChatReadingPolicy {
             self.restore = nil
             // A batch update can move to the top and resize the list in either order.
             // The pre-insertion offset alone is already stale once the rows have landed.
-            if let prepend = self.prepend {
-                let target = geometry.clamped(geometry.contentHeight - prepend.distanceFromEnd)
-                if abs(geometry.contentHeight - prepend.contentHeight) > 0.5 {
-                    return self.holdPrepend(geometry)
-                }
-                return Self.write(target, .restore, from: geometry)
+            if self.prepend != nil {
+                return self.holdPrepend(geometry, row: row, restoring: true)
             }
-            if let write = Self.write(geometry.clamped(y), .restore, from: geometry) { return write }
+            if self.mode == .latest, !interacting {
+                return Self.write(geometry.bottomOffset, .follow, from: geometry)
+            }
+            if geometry.offsetY <= geometry.topOffset + (interacting ? Self.offsetJumpThreshold : 1),
+               let write = Self.write(geometry.clamped(y), .restore, from: geometry) { return write }
         }
         switch self.mode {
         case .latest:
@@ -242,41 +263,68 @@ struct ChatReadingPolicy {
             return Self.write(geometry.clamped(card.frame.minY - geometry.insetTop), .turn, from: geometry)
         case nil:
             if interacting { self.disclosure = nil }
-            if self.prepend != nil { return self.holdPrepend(geometry) }
+            if self.prepend != nil { return self.holdPrepend(geometry, row: row, interacting: interacting) }
             // The reader's own scroll owns the offset; List compensates rows sizing above it.
             guard !interacting else { return nil }
             return self.holdAnchor(geometry, row: row, topRow: topRow)
         }
     }
 
-    /// Runs during the reader's fling too: the write is an assignment that does not stop it.
-    private mutating func holdPrepend(_ geometry: ChatReadingGeometry) -> ChatReadingWrite? {
+    mutating func recordPrependMovement(_ geometry: ChatReadingGeometry) {
+        guard var prepend, self.restore == nil, abs(geometry.contentHeight - prepend.contentHeight) <= 0.5 else { return }
+        let previous = geometry.clamped(geometry.contentHeight - prepend.distanceFromEnd)
+        let movement = geometry.clamped(geometry.offsetY) - previous
+        guard abs(movement) > 0.5 else { return }
+        prepend.distanceFromEnd -= movement
+        prepend.movement += movement
+        self.prepend = prepend
+    }
+
+    private mutating func holdPrepend(
+        _ geometry: ChatReadingGeometry,
+        row: (ChatReadingRowKey) -> ChatReadingRow?,
+        interacting: Bool = false,
+        restoring: Bool = false) -> ChatReadingWrite?
+    {
         guard var prepend = self.prepend else { return nil }
-        prepend.passes += 1
-        var write: ChatReadingWrite?
-        if abs(geometry.contentHeight - prepend.contentHeight) > 0.5 {
-            // Rows changed above the reader: hold the distance from the end. Accepted edge: the
-            // reader's fling in the ~2 frames where List changes content at the landing is not kept
-            // (~8 pt measured). There List's compensation cannot be told from the reader's scroll:
-            // it can land before the content height changes, so observing the offset adopted it.
-            write = Self.write(
-                geometry.clamped(geometry.contentHeight - prepend.distanceFromEnd),
-                .prepend,
-                from: geometry)
-            prepend.contentHeight = geometry.contentHeight
-            prepend.distanceFromEnd = geometry.contentHeight - (write?.y ?? geometry.offsetY)
-            prepend.passesSinceLanding = 0
-        } else {
-            // Unchanged content: the offset moved only by the reader's own scrolling.
-            prepend.distanceFromEnd = geometry.contentHeight - geometry.offsetY
-            prepend.passesSinceLanding = prepend.passesSinceLanding.map { $0 + 1 }
+        let resized = abs(geometry.contentHeight - prepend.contentHeight) > 0.5
+        let previous = prepend.contentHeight - prepend.distanceFromEnd
+        var desired = geometry.contentHeight - prepend.distanceFromEnd
+        var resolved: ChatReadingRow?
+        for anchor in prepend.anchors {
+            guard let current = row(anchor.key) else { continue }
+            resolved = current
+            desired = current.frame.minY + current.paddingTop - (anchor.top - anchor.offsetY) + prepend.movement
+            break
         }
-        let settled = (prepend.passesSinceLanding ?? 0) >= Self.prependSettlePasses ||
-            prepend.passes >= Self.prependPassLimit
-        self.prepend = settled ? nil : prepend
-        // The rows that held the position may be gone; hold the new top row from the next pass.
-        if settled { self.anchor = nil }
+        let shifted = abs(desired - previous) > 0.5
+        if interacting, !resized, !shifted, !restoring {
+            self.recordPrependMovement(geometry)
+            self.anchor = resolved.map { Anchor($0, offsetY: geometry.offsetY) }
+            return nil
+        }
+        let target = geometry.clamped(desired)
+        let reason: ChatReadingWrite.Reason = restoring && !resized && resolved == nil ? .restore : .prepend
+        let write = Self.write(target, reason, from: geometry)
+        if resized || shifted || write != nil {
+            if prepend.framesSinceLanding != nil || geometry.contentHeight > prepend.initialHeight + 0.5 || (resolved != nil && shifted) {
+                prepend.framesSinceLanding = 0
+            }
+        }
+        prepend.contentHeight = geometry.contentHeight
+        prepend.distanceFromEnd = geometry.contentHeight - desired
+        self.anchor = resolved.map { Anchor($0, offsetY: target) }
+        self.prepend = prepend
         return write
+    }
+
+    mutating func prependFrameEnded() {
+        guard var prepend = self.prepend else { return }
+        prepend.frames += 1
+        prepend.framesSinceLanding = prepend.framesSinceLanding.map { $0 + 1 }
+        let settled = (prepend.framesSinceLanding ?? 0) >= Self.prependSettleFrames ||
+            prepend.frames >= Self.prependFrameLimit
+        self.prepend = settled ? nil : prepend
     }
 
     private mutating func holdAnchor(
@@ -343,7 +391,26 @@ final class ChatReadingPosition {
     private var applying = false
     private var layoutCheck: DispatchWorkItem?
     private var lastLayoutLogAt: CFTimeInterval = 0
+    private var lastRowRemeasureAt: CFTimeInterval = 0
     private var prependSignpost = ChatScrollSignpostInterval("OlderPagePrepend")
+    private let prependFrame = PagePresentationFrame()
+    struct PageRow: Equatable {
+        let key: ChatReadingRowKey
+        let index: Int
+        let count: Int
+        let paddingTop: CGFloat
+    }
+
+    var pageRow: PageRow? {
+        didSet { if self.policy.prepend != nil { self.sentinel?.setNeedsLayout() } }
+    }
+
+    var pageAnchorKeys: [ChatReadingRowKey] { self.policy.prepend?.anchors.map(\.key) ?? [] }
+
+    var canPublishOlderHistory: Bool {
+        guard let scroller, scroller.window != nil else { return true }
+        return !scroller.isTracking && !scroller.isDragging && !scroller.isDecelerating
+    }
 
     private struct WeakMarker {
         weak var marker: Marker?
@@ -356,6 +423,10 @@ final class ChatReadingPosition {
     func setMode(_ mode: ScrollFollowTarget?) {
         self.policy.setMode(mode)
         self.sentinel?.setNeedsLayout()
+    }
+
+    func readerBeganScrolling() {
+        self.policy.readerBeganScrolling()
     }
 
     func readerSettled() {
@@ -379,10 +450,33 @@ final class ChatReadingPosition {
     func olderPageWillPrepend() {
         ChatBehaviorProbe.mark("older-prepend")
         guard let collection = self.scroller, let geometry = Self.geometry(collection) else { return }
-        self.policy.olderPageWillPrepend(geometry)
+        self.pageRow = nil
+        let primary = self.topRow(in: collection, geometry)
+        let neighbors = self.rows.compactMap { key, entry -> ChatReadingRow? in
+            guard key != primary?.key, let marker = entry.marker,
+                  let row = Self.row(of: marker, key: key, in: collection),
+                  row.frame.maxY > geometry.visibleMinY + 0.5, row.frame.minY < geometry.visibleMaxY else { return nil }
+            return row
+        }.sorted { $0.frame.minY < $1.frame.minY }
+        self.policy.olderPageWillPrepend(geometry, topRow: primary, neighbors: neighbors)
         guard self.policy.prepend != nil else { return }
         self.prependSignpost.begin()
+        self.schedulePrependFrame()
         self.sentinel?.setNeedsLayout()
+    }
+
+    private func schedulePrependFrame() {
+        self.prependFrame.afterLayout { [weak self] in
+            guard let self else { return }
+            self.policy.prependFrameEnded()
+            guard self.policy.needsNextPass else {
+                self.pageRow = nil
+                self.prependSignpost.end()
+                return
+            }
+            self.sentinel?.setNeedsLayout()
+            self.schedulePrependFrame()
+        }
     }
 
     func jumpToLatest() {
@@ -400,6 +494,8 @@ final class ChatReadingPosition {
 
     func reset() {
         self.policy = ChatReadingPolicy()
+        self.pageRow = nil
+        self.prependFrame.cancel()
         self.prependSignpost.end()
         self.sentinel?.setNeedsLayout()
     }
@@ -434,7 +530,13 @@ final class ChatReadingPosition {
         return self.row(.cell(id), in: collection) != nil
     }
 
-    private func row(_ key: ChatReadingRowKey, in collection: UICollectionView) -> ChatReadingRow? {
+    private func row(_ key: ChatReadingRowKey, in collection: UICollectionView, page: PageRow? = nil) -> ChatReadingRow? {
+        if let page, page.key == key, collection.numberOfSections == 1,
+           collection.numberOfItems(inSection: 0) == page.count,
+           let frame = collection.layoutAttributesForItem(at: IndexPath(item: page.index, section: 0))?.frame,
+           !frame.isEmpty {
+            return ChatReadingRow(key: key, frame: frame, paddingTop: page.paddingTop)
+        }
         if case let .answerBlock(run, oldBlock) = key {
             let blocks = self.answerBlocks(run: run, in: collection)
             let exact = blocks.filter { $0.key == key }
@@ -466,7 +568,7 @@ final class ChatReadingPosition {
               collection.cellForItem(at: index) === cell,
               let frame = collection.layoutAttributesForItem(at: index)?.frame,
               !frame.isEmpty else { return nil }
-        return ChatReadingRow(key: key, frame: frame)
+        return ChatReadingRow(key: key, frame: frame, paddingTop: marker.paddingTop)
     }
 
     /// The topmost keyed row reaching into the viewport. Unkeyed rows (the older-history
@@ -532,7 +634,15 @@ final class ChatReadingPosition {
         collection.addSubview(sentinel)
         self.sentinel = sentinel
         self.observations = [
-            collection.observe(\.contentSize, options: [.old, .new]) { [weak self] _, change in
+            collection.observe(\.contentSize, options: [.old, .new, .prior]) { [weak self] scroll, change in
+                if change.isPrior {
+                    MainActor.assumeIsolated {
+                        guard let self, !self.applying, !self.reconciling, self.policy.prepend?.framesSinceLanding != nil,
+                              self.follow?.isUserScrolling == true, let geometry = Self.geometry(scroll) else { return }
+                        self.policy.recordPrependMovement(geometry)
+                    }
+                    return
+                }
                 guard change.oldValue != change.newValue else { return }
                 MainActor.assumeIsolated { self?.sentinel?.setNeedsLayout() }
             },
@@ -542,7 +652,7 @@ final class ChatReadingPosition {
             },
             // Only a step of more than 500 pt is looked at, so a scroll costs one comparison a frame.
             collection.observe(\.contentOffset, options: [.old, .new]) { [weak self] scroll, change in
-                guard let old = change.oldValue?.y, let new = change.newValue?.y, abs(old - new) > 500 else { return }
+                guard let old = change.oldValue?.y, let new = change.newValue?.y, old - new > ChatReadingPolicy.offsetJumpThreshold else { return }
                 MainActor.assumeIsolated { self?.offsetChanged(scroll, from: old, to: new) }
             },
         ]
@@ -632,6 +742,10 @@ final class ChatReadingPosition {
                     return
                 }
                 let now = CACurrentMediaTime()
+                if found.how == "content", now - self.lastRowRemeasureAt > 1 {
+                    self.lastRowRemeasureAt = now
+                    self.remeasureRow(found, in: collection)
+                }
                 guard now - self.lastLayoutLogAt > 5 else { return }
                 self.lastLayoutLogAt = now
                 self.recordLayout("chat.layout.overlap", found, in: collection, after: nil)
@@ -648,6 +762,19 @@ final class ChatReadingPosition {
         }
         self.layoutCheck = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
+    }
+
+    /// A settled overflowing row means SwiftUI's List kept its old self-sizing height. Invalidate only that item's layout so UIKit asks its hosted content for a fresh size.
+    private func remeasureRow(_ found: LayoutOverlap, in collection: UICollectionView) {
+        guard let index = found.index,
+              index < collection.numberOfItems(inSection: 0),
+              !collection.isTracking, !collection.isDragging, !collection.isDecelerating else { return }
+        let path = IndexPath(item: index, section: 0)
+        let context = UICollectionViewLayoutInvalidationContext()
+        context.invalidateItems(at: [path])
+        collection.collectionViewLayout.invalidateLayout(with: context)
+        collection.layoutIfNeeded()
+        self.sentinel?.setNeedsLayout()
     }
 
     /// One `chat.layout.overlap` (or the look at it afterwards): numbers, and the kind of the row (`turn`, `user`, ...). `found` nil is a state that has mended itself.
@@ -707,23 +834,25 @@ final class ChatReadingPosition {
         self.reconciling = true
         defer {
             self.reconciling = false
-            // The older page landed (or was abandoned): close its interval. Until it settles, lay
-            // out every frame so the reader's fling is re-read between passes.
-            if self.policy.prepend?.passesSinceLanding != nil || self.policy.prepend == nil {
+            if self.policy.prepend?.framesSinceLanding != nil || self.policy.prepend == nil {
                 self.prependSignpost.end()
             }
-            if self.policy.needsNextPass { self.sentinel?.setNeedsLayout() }
             self.scheduleLayoutCheck(collection)
         }
         // A write re-lays out the cells, which can resize them again; converge within this pass.
         for _ in 0..<3 {
             guard let geometry = Self.geometry(collection) else { return }
-            let interacting = collection.isTracking || collection.isDragging || collection.isDecelerating ||
-                self.follow?.isUserScrolling == true
+            let scrolling = !self.canPublishOlderHistory
+            if scrolling, let prepend = self.policy.prepend, prepend.frames > 0 {
+                self.policy.readerBeganScrolling()
+            }
+            let interacting = scrolling || (self.follow?.isUserScrolling == true &&
+                (self.policy.prepend != nil || self.policy.anchor == nil))
+            let page = self.policy.prepend == nil ? nil : self.pageRow
             guard let write = self.policy.layout(
                 geometry,
                 interacting: interacting,
-                row: { self.row($0, in: collection) },
+                row: { self.row($0, in: collection, page: page) },
                 topRow: { self.topRow(in: collection, geometry) }) else { return }
             self.apply(write, to: collection)
             collection.layoutIfNeeded()

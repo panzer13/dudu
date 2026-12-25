@@ -105,8 +105,9 @@ export function createNativeAssistant({ assistant, remote, fail, attachments, fi
           const value = await assistant.issues('recipients', { q: params.q, limit: 50 });
           return {
             outcome: value?.outcome ?? 'error',
-            items: (value?.items ?? []).slice(0, 50).map(({ id, ref, title, agent, project, session }) => ({
+            items: (value?.items ?? []).slice(0, 50).map(({ id, ref, title, parent, agent, project, session }) => ({
               id, ref, title, agent, session, project: project?.name ? { name: project.name } : null,
+              ...(parent ? { parent: { id: parent.id, ref: parent.ref, title: parent.title, status: parent.status, statusType: parent.statusType } } : {}),
             })),
           };
         }

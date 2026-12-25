@@ -3,17 +3,11 @@ import { T } from '../strings.js';
 import { AgentLogo } from '../issues/AgentLogo.jsx';
 import { when } from '../issues/activity.js';
 import { ConversationMark } from '../issues/ConversationAvatar.jsx';
-import { ConversationTitle, issueOf } from '../issues/conversation-row.jsx';
+import { ConversationTitle, conversationTitle, issueOf, Marked } from '../issues/conversation-row.jsx';
 import { conversationTime } from '../issues/conversation-time.js';
 import { AgentAvatar } from '../issues/icons.jsx';
 import { ConnectorAvatar } from '../collector/ConnectorAvatar.jsx';
 import { scheduleLabel, stamp } from '../tasks/format.js';
-import { markParts } from './search-model.js';
-
-/** A text with the words of the query in the app's blue (the phone's blue is the interface's `--ring`), as Lark marks them. */
-export function Marked({ text, words }) {
-  return <>{markParts(text, words).map((part, index) => (part.hit ? <mark key={index} className="bg-transparent font-medium text-ring">{part.text}</mark> : part.text))}</>;
-}
 
 const enter = (open) => (event) => { if (event.key === 'Enter' && event.target === event.currentTarget) { event.preventDefault(); open(); } };
 
@@ -23,7 +17,7 @@ const enter = (open) => (event) => { if (event.key === 'Enter' && event.target =
  */
 export function SessionResultRow({ entry, words, selected, badge, menu, onOpen }) {
   const issue = issueOf(entry);
-  const label = issue.parent ? `${issue.parent.title}#${issue.title}` : issue.title;
+  const label = conversationTitle(issue);
   return (
     <div role="listitem">
       {menu(entry, <div tabIndex={0} className="dudu-conversation-row" data-search-row="session" data-snippet={entry.snippet ? '' : undefined} aria-label={label} aria-current={selected ? 'true' : undefined} title={label}
@@ -31,7 +25,7 @@ export function SessionResultRow({ entry, words, selected, badge, menu, onOpen }
         {badge(entry, 40)}
         <div className="dudu-conversation-row-copy">
           <div className="dudu-conversation-row-title">
-            <ConversationTitle issue={issue} mark={(text) => <Marked text={text} words={words} />} />
+            <ConversationTitle issue={issue} words={words} />
             {entry.receivedAt > 0 && <time className="dudu-conversation-row-time" dateTime={new Date(entry.receivedAt).toISOString()}>{conversationTime(entry.receivedAt)}</time>}
           </div>
           <div className="dudu-conversation-row-preview">

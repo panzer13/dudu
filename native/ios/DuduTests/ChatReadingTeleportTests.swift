@@ -43,6 +43,50 @@ final class ChatReadingTeleportTests: XCTestCase {
         XCTAssertEqual(policy.layout(frame, interacting: true, row: { _ in nil }, topRow: { nil })?.y, 1429)
     }
 
+    func testTemporaryShrinkDoesNotFinishAnOlderPageBeforeItsRowsArrive() {
+        var policy = reading()
+        var frame = ChatReadingGeometry(offsetY: 849, contentHeight: 2123, viewportHeight: 912, insetTop: 112, insetBottom: 0)
+        policy.olderPageWillPrepend(frame)
+        policy.offsetJumped(from: frame.offsetY, to: -112, frame)
+        frame.offsetY = -112
+        frame.contentHeight = 1933
+        for _ in 0...ChatReadingPolicy.prependSettleFrames {
+            if let write = policy.layout(frame, interacting: true, row: { _ in nil }, topRow: { nil }) {
+                frame.offsetY = write.y
+            }
+            policy.prependFrameEnded()
+        }
+        frame.offsetY -= 30
+        _ = policy.layout(frame, interacting: true, row: { _ in nil }, topRow: { nil })
+        frame.contentHeight = 3967
+        XCTAssertEqual(policy.layout(frame, interacting: true, row: { _ in nil }, topRow: { nil })?.y, 2663)
+    }
+
+    func testLateOffsetResetAfterPageResizeDoesNotBecomeTheReadersPosition() {
+        var policy = reading()
+        var frame = ChatReadingGeometry(offsetY: 1086, contentHeight: 2522, viewportHeight: 912, insetTop: 112, insetBottom: 0)
+        policy.olderPageWillPrepend(frame)
+        frame.contentHeight = 4925
+        let landing = policy.layout(frame, interacting: true, row: { _ in nil }, topRow: { nil })
+        XCTAssertEqual(landing?.y, 3489)
+        frame.offsetY = 3489
+        for _ in 0..<ChatReadingPolicy.prependSettleFrames {
+            XCTAssertNil(policy.layout(frame, interacting: true, row: { _ in nil }, topRow: { nil }))
+        }
+        frame.offsetY = 1086
+        policy.offsetJumped(from: 3489, to: 1086, frame)
+        XCTAssertEqual(policy.layout(frame, interacting: true, row: { _ in nil }, topRow: { nil })?.y, 3489)
+    }
+
+    func testRefreshDoesNotUndoAListThatAlreadyRestoredItsReadingPosition() {
+        var policy = reading()
+        var frame = ChatReadingGeometry(offsetY: -112, contentHeight: 8441, viewportHeight: 912, insetTop: 112, insetBottom: 0)
+        policy.offsetJumped(from: 6821, to: -112, frame)
+        frame.contentHeight = 6171
+        frame.offsetY = 4551
+        XCTAssertNil(policy.layout(frame, interacting: false, row: { _ in nil }, topRow: { nil }))
+    }
+
     @MainActor
     func testOnePagePerDragTowardOlderMessagesAndNoneOnBottomBounce() {
         let reader = ChatOlderHistoryReader()

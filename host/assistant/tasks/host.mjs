@@ -16,7 +16,7 @@ const LISTED_WHEN_UNAVAILABLE = new Set(['claude', 'codex', 'pi', 'deepseek']);
  * `dudu()` is the runner of the tasks 嘟嘟 does itself (home/task-session.mjs) or null while the conversation is not there: such a task needs no workspace and no session of DSH's to start with, its
  * runner makes the conversation of each run.
  */
-export function createTaskHost({ dsh, registry, controller, agents, access = () => 'danger-full-access', modelOf = (agent) => agent?.options, dudu = () => null }) {
+export function createTaskHost({ dsh, registry, controller, agents, sessionIssues, access = () => 'danger-full-access', modelOf = (agent) => agent?.options, dudu = () => null }) {
   const projects = () => registry.list().map((item) => ({ id: item.id, name: item.title, path: item.path }));
   const read = (promise) => withAbort(promise, AbortSignal.timeout(12_000));
   const chosen = async (task) => modelFor(task.agent, await read(dsh.models()), task.model ?? undefined) ?? reject('provider_unavailable');
@@ -68,6 +68,7 @@ export function createTaskHost({ dsh, registry, controller, agents, access = () 
       const own = catalog.groups.filter((group) => !isHarness(group.id));
       providers.unshift({ id: 'dudu', name: '嘟嘟', available: Boolean(dudu()) && Boolean(pickModel(catalog)), models: [...new Set(own.flatMap((group) => group.models.map((model) => model.id)))] });
       const workspaces = projects();
+      const bySession = listed.length ? sessionIssues?.() : null;
       const sessions = listed.filter((item) => {
         const id = item.sessionId ?? item.id;
         return id && !id.startsWith('dudu-assistant-') && registry.list().some((entry) => entry.sessionIds.includes(id));
@@ -75,6 +76,7 @@ export function createTaskHost({ dsh, registry, controller, agents, access = () 
         const id = item.sessionId ?? item.id;
         const projected = item.projections?.values?.title;
         const title = typeof projected === 'string' ? projected : projected?.title ?? item.title;
+        const issue = bySession?.get(`dsh:${id}`);
         const values = item.projections?.values ?? {};
         // The session's own provider/model, read the same way a resumed task reads it (see `modelOf`'s comment above): what a
         // picked session is already on, so choosing one here can set the task's provider/model to match instead of leaving a
@@ -82,6 +84,7 @@ export function createTaskHost({ dsh, registry, controller, agents, access = () 
         const selection = values.modelSelection?.next ?? values.modelSelection?.pending ?? values.modelSelection?.lastUsed ?? agents.get(id)?.options;
         return {
           id, title: title || id, workspaceId: registry.list().find((entry) => entry.sessionIds.includes(id))?.id,
+          ...(issue?.parent ? { issue } : {}),
           agent: isHarness(selection?.provider) ? selection.provider : 'deepseek',
           ...(typeof selection?.model === 'string' && selection.model ? { model: selection.model } : {}),
           updatedAt: item.updatedAt ?? 0,

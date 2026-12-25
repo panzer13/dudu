@@ -15,7 +15,7 @@ final class ConversationMarkdown: @unchecked Sendable {
     init(texts: Set<String>, reusing previous: ConversationMarkdown) {
         self.texts = texts
         contents = Dictionary(uniqueKeysWithValues: texts.map { text in
-            (text, previous.content(for: text) ?? MarkdownContent(text))
+            (text, previous.content(for: text) ?? ChatMarkdown.content(text))
         })
     }
 
