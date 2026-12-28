@@ -23,10 +23,10 @@ permissions:
 
 env:
   # The programs the suite drives, pinned to the versions installed on the owner's machine on 2026-11-19. DSH is the one the
-  # Desktop app ships, which is what Dudu is for: the 0.2.0 on npm lacks what the plugin needs (phone control, session projections).
+  # Desktop app ships (0.4.0-rc.1 since 2026-12-28), which is what Dudu is for.
   # Move them together with the tests.
   NODE_VERSION: 24.14.0
-  DSH_VERSION: 0.2.2-rc.3
+  DSH_VERSION: 0.4.0-rc.1
   CLAUDE_CODE_VERSION: 2.1.326
   CODEX_VERSION: 0.169.0
   PI_VERSION: 1.4.0

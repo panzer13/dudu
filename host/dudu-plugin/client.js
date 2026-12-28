@@ -1076,6 +1076,7 @@ body:has([data-dudu-session-panel])>span:has([data-session-panel-details])>*{z-i
           historyCache = ui?.installSessionHistoryCache(ctx.sessions, { workspaces: ctx.get?.('workspaces') });
           return () => { historyCache?.(); historyCache = undefined; };
         });
+        ctx.effect(() => ui?.keepPageWhenArchived({ layout: ctx.layout, sessions: ctx.sessions, workspaces: ctx.get?.('workspaces'), panelId: PANEL_ID }));
         ctx.effect(() => ui?.installSessionReadReceipts(ctx.sessions, request));
         ctx.effect(() => ui?.installSessionActivityUpdates(ctx.sessions));
         let embeddedSurface;
@@ -1136,11 +1137,14 @@ body:has([data-dudu-session-panel])>span:has([data-session-panel-details])>*{z-i
             try {
               while (lane.pending && !closed && document.visibilityState !== 'hidden') {
                 lane.pending = false;
-                const sessionIds = targets();
-                if (!sessionIds.length) continue;
+                let sessionIds = targets();
                 try {
-                  const result = await request('sessions/sync', { sessionIds, recover });
-                  if (!closed && (result.updated?.length || result.replacements?.length)) await ctx.sessions.refresh();
+                  // The plugin answers within a few seconds and names the sessions that are left.
+                  while (sessionIds?.length && !closed && document.visibilityState !== 'hidden') {
+                    const result = await request('sessions/sync', { sessionIds, recover });
+                    if (!closed && (result.updated?.length || result.replacements?.length)) await ctx.sessions.refresh();
+                    sessionIds = result.remaining;
+                  }
                 } catch { /* a disconnected window retries on focus or the next pass */ }
               }
             } finally { lane.running = false; }
@@ -1212,9 +1216,12 @@ body:has([data-dudu-session-panel])>span:has([data-session-panel-details])>*{z-i
           const requestedId = sessionId;
           if (synchronize && !sessionId.startsWith('dudu-assistant-')) {
             onStage?.('sync');
-            const synchronized = await request('sessions/sync', { sessionIds: [sessionId], recover: true }, { signal });
-            const replacement = synchronized.replacements?.find((entry) => entry.previousId === sessionId);
-            if (replacement) sessionId = replacement.sessionId;
+            for (let left = [requestedId]; left?.length;) {
+              const synchronized = await request('sessions/sync', { sessionIds: left, recover: true }, { signal });
+              const replacement = synchronized.replacements?.find((entry) => entry.previousId === requestedId);
+              if (replacement) sessionId = replacement.sessionId;
+              left = synchronized.remaining;
+            }
           }
           // On cold startup the host catalog may not have arrived yet. Discover the persisted
           // session first; the existing visible-session synchronizer updates its native tail.
@@ -1266,7 +1273,7 @@ body:has([data-dudu-session-panel])>span:has([data-session-panel-details])>*{z-i
           return content;
         };
         const findConversation = ui?.createConversationFinder(async (sessionId, page, signal) => {
-          const result = await ctx.remote.session.page({
+          const result = await ctx.remote.session.events({
             address: { kind: 'session', sessionId }, maxMessages: 100, ...page,
           }, signal);
           if (result.error) throw new Error(result.error.message);
@@ -1351,7 +1358,7 @@ body:has([data-dudu-session-panel])>span:has([data-session-panel-details])>*{z-i
             return result.value;
           },
           readConversation: async ({ sessionId, cursor }, beforeSeq) => {
-            const result = await ctx.remote.session.page({
+            const result = await ctx.remote.session.events({
               address: { kind: 'session', sessionId }, throughSeq: cursor, maxMessages: 100,
               ...(beforeSeq === undefined ? {} : { beforeSeq }),
             });
@@ -1382,10 +1389,7 @@ body:has([data-dudu-session-panel])>span:has([data-session-panel-details])>*{z-i
             } finally { reference.release(); }
           },
           conversationImage: async (sessionId, attachment) => {
-            // DSH 0.2.2 asks for the attachment itself (as the phone's bridge sends it) and refuses its id alone ("wire field request failed boundary validation", found 2026-11-10: the history
-            // pictures of the pet did not load); 0.2.0 took the id alone. The attachment is tried first, the id is the way for the older one.
-            let result = await ctx.remote.session.attachment({ sessionId, attachment });
-            if (result.error) result = await ctx.remote.session.attachment({ sessionId, attachmentId: attachment.attachmentId });
+            const result = await ctx.remote.session.attachment({ sessionId, attachment });
             if (result.error) throw new Error(result.error.message);
             const value = result.value ?? result;
             return `data:${value.attachment.mediaType};base64,${value.data}`;

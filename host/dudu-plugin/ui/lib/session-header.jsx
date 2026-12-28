@@ -128,7 +128,7 @@ function SessionPanelPopover({ sessionId, renderSlot, onNavigate }) {
       <Scope floating>
         <div ref={surface} data-dudu-session-panel="" data-window-drag-exclude="" className="dudu-host-conversation dudu-session-panel-popover">
           {renderSlot(PANEL_BODY, {
-            useVisibility, useProbes: () => true, createProbeRef: () => null,
+            useVisibility, useProbes: () => true, createProbeRef: () => () => {}, // DSH 0.4 calls the ref itself
             closeOverlay: () => { close(); onNavigate?.(); },
           })}
         </div>

@@ -11,6 +11,7 @@ export const PAGE_READ_METHODS = Object.freeze([
   'session/modelCatalog',
   'session/projections',
   'session/page',
+  'session/events', // what DSH 0.4 calls session/page, which DSH 0.3's own page still asks for
   'session/canOpenWorkspacePath',
   'permissionPresets/catalog',
   'agentPresets/list',
