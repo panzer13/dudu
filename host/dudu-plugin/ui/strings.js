@@ -31,7 +31,7 @@ const en = {
     targets: { reuse: 'Create a conversation and reuse it', new: 'New conversation each run', existing: 'Existing conversation' },
     kinds: { daily: 'Every day', workdays: 'Monday to Friday', weekly: 'Every week', monthly: 'Every month', interval: 'Interval', once: 'Once', cron: 'Cron' },
     pause: 'Pause task', resume: 'Resume task', run: 'Run now', duplicate: 'Duplicate task', delete: 'Delete task',
-    linked: 'Linked conversation', unsaved: 'You have unsaved changes', discard: 'Discard', save: 'Save changes', more: 'Load more', optionsFailed: 'Could not load', // NEW (2026-11-18): the retry button in the window's header when the providers, models and workspaces could not be read
+    linked: 'Linked conversation', unsaved: 'You have unsaved changes', discard: 'Discard', save: 'Confirm', more: 'Load more', optionsFailed: 'Could not load', // NEW (2026-11-18): the retry button in the window's header when the providers, models and workspaces could not be read
     delivery: { delivered: 'Delivered', delivering: 'Delivering', failed: 'Delivery failed', uncertain: 'Needs confirmation' },
     runFailed: 'Run failed', // NEW
   },
@@ -340,6 +340,7 @@ const en = {
     collectors: {
       add: 'Add collector', name: 'Name', connector: 'Connector', prompt: 'What to collect', empty: 'No collectors', needConnector: 'Add a connector first',
       frequency: 'How often, such as 30m, 2h, 1d, or cron', common: 'Common frequencies',
+      probe: 'Pre-check command; skipped when its output is unchanged', // NEW (2026-12-23): the owner chose the form and reviewed the Chinese (2026-12-23)
       everyMinutes: (n) => `Every ${n} minutes`, everyHours: (n) => (n === 1 ? 'Every hour' : `Every ${n} hours`), everyDays: (n) => (n === 1 ? 'Every day' : `Every ${n} days`),
       preset: {
         '5m': 'Every 5 minutes', '15m': 'Every 15 minutes', '30m': 'Every 30 minutes', '1h': 'Every hour', '6h': 'Every 6 hours',
@@ -462,7 +463,7 @@ const zh = {
     targets: { reuse: '新建对话并复用', new: '每次新建对话', existing: '已有会话' },
     kinds: { daily: '每天', workdays: '周一至周五', weekly: '每周', monthly: '每月', interval: '间隔', once: '仅一次', cron: 'Cron' },
     pause: '暂停任务', resume: '恢复任务', run: '立即执行', duplicate: '复制任务', delete: '删除任务',
-    linked: '关联会话', unsaved: '有未保存的修改', discard: '放弃', save: '保存修改', more: '加载更多', optionsFailed: '没能读取', // NEW（2026-11-18）：供应商、模型、工作区没读到时，窗口标题栏里重试按钮的名字，待主人审核
+    linked: '关联会话', unsaved: '有未保存的修改', discard: '放弃', save: '确认', more: '加载更多', optionsFailed: '没能读取', // NEW（2026-11-18）：供应商、模型、工作区没读到时，窗口标题栏里重试按钮的名字，待主人审核
     delivery: { delivered: '已投递', delivering: '正在投递', failed: '投递失败', uncertain: '待确认' },
     runFailed: '运行失败', // NEW (2026-11-11): 待主人审核
   },
@@ -705,6 +706,7 @@ const zh = {
     // NEW (2026-11-05): 收集器通过一个连接器去读。频率、笔记和“上次采集”一行原来属于连接器。
     collectors: { add: '添加收集器', name: '名称', connector: '连接器', prompt: '收集什么', empty: '没有收集器', needConnector: '先添加一个连接器',
       frequency: '频率，如 30m、2h、1d，或 cron', common: '常用频率',
+      probe: '预检命令，输出不变则跳过', // NEW (2026-12-23): 主人选了方案 B 并审过这句
       everyMinutes: (n) => `每 ${n} 分钟`, everyHours: (n) => (n === 1 ? '每小时' : `每 ${n} 小时`), everyDays: (n) => (n === 1 ? '每天' : `每 ${n} 天`),
       preset: {
         '5m': '每 5 分钟', '15m': '每 15 分钟', '30m': '每 30 分钟', '1h': '每小时', '6h': '每 6 小时',
@@ -837,6 +839,9 @@ const diagnostics = [
   // NEW (2026-11-05): why a frequency was not saved.
   ['Give how often, such as 30m, 2h or 1d, or a cron expression such as 0 9 * * 1-5.', 'Write how often, such as 30m, 2h, 1d, or a cron expression such as 0 9 * * 1-5.', '请写多久采集一次，如 30m、2h、1d，或 cron 表达式，如 0 9 * * 1-5。'],
   ['The shortest time between collections is 5 minutes.', 'The shortest time between collections is 5 minutes.', '最短每 5 分钟采集一次。'],
+  // NEW (2026-12-23): why a pre-check command was not saved. The first is the owner's (「预检命令无法运行」); the second is reviewed (2026-12-29).
+  ['The pre-check command cannot run.', 'The pre-check command cannot run.', '预检命令无法运行。'],
+  ['The pre-check command has a quote that is not closed.', 'The pre-check command has a quote that is not closed.', '预检命令中的引号未闭合。'],
 ];
 en.diagnostics = Object.fromEntries(diagnostics.map(([key, value]) => [key, value]));
 zh.diagnostics = Object.fromEntries(diagnostics.map(([key, , value]) => [key, value]));

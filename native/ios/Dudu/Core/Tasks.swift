@@ -201,6 +201,13 @@ struct ScheduledTask: Codable, Identifiable, Equatable, Sendable {
     var prompt: String
     var agent: String
     var model: String?
+    /// The route of the model (one id can be on an account's route and on an API key's) and its thinking level, with the names the computer has for the model and the level. An older plugin has none of them.
+    var modelProvider: String?
+    var reasoningEffort: String?
+    var modelName: String?
+    var effortName: String?
+    /// The pre-check command: the computer runs it when the task falls due, and an output that did not change skips the run.
+    var probe: String?
     /// The workspace the task works in. A task of 嘟嘟 has none (`null`): it works in 嘟嘟's own folder.
     var project: TaskProject?
     var target: TaskTarget
@@ -212,6 +219,11 @@ struct ScheduledTask: Codable, Identifiable, Equatable, Sendable {
     var origin: String?
 
     var isActive: Bool { status == "active" }
+    /// The model and, behind it, its thinking level.
+    var modelText: String {
+        guard let model else { return L10n.text("默认模型") }
+        return [modelName ?? model, effortName ?? reasoningEffort].compactMap { $0 }.joined(separator: "  ")
+    }
     /// The 任务 list is not for the tasks a conversation made for itself (owner, 2026-11-26): they are in that conversation's own list (`SessionTasksSheet`), which reads all of them.
     var isListed: Bool { origin != "session" }
     var taskAgent: TaskAgent? { TaskAgent(id: agent) }
@@ -271,6 +283,8 @@ struct TaskProvider: Codable, Identifiable, Equatable, Sendable {
     var name: String
     var available: Bool
     var models: [String]
+    /// The models with their names, routes and thinking levels. An older plugin sends the ids alone.
+    var modelChoices: [IssueModelChoice]?
 
     var taskAgent: TaskAgent? { TaskAgent(id: id) }
 }
@@ -291,6 +305,7 @@ struct TaskSession: Codable, Identifiable, Equatable, Sendable {
     /// plugin that does not send them yet.
     var agent: String?
     var model: String?
+    var modelProvider: String?
     var updatedAt: Double?
 }
 
@@ -301,6 +316,8 @@ struct TaskOptions: Decodable, Equatable, Sendable {
     var projects: [TaskProject]
     var sessions: [TaskSession]?
     var timezone: String?
+    /// A task may have a pre-check command. An older plugin does not say so and refuses one.
+    var probe: Bool?
 }
 
 /// The values of the editor, for a new task or an existing one.
@@ -308,10 +325,16 @@ struct TaskDraft: Equatable {
     var title = ""
     var prompt = ""
     var agent = "deepseek"
+    /// The model, the route it is on and its thinking level go together (`choose(model:)`); no model is the provider's default, which has no level of its own.
     var model: String?
+    var modelProvider: String?
+    var reasoningEffort: String?
     var project: TaskProject?
     var target = TaskTarget(mode: "reuse")
     var schedule: TaskSchedule
+    /// The pre-check command, empty for none, and whether the task had one (it is sent then even when it was emptied).
+    var probe = ""
+    private var hadProbe = false
 
     /// A new task starts as the desktop's does: the first available provider (嘟嘟 when the plugin offers it: no workspace, a new conversation for each run), else the first workspace and one conversation
     /// that is reused, every day at 09:00 in this computer's time zone. The editor is drawn before the computer has said what it offers (`options` is nil then; owner, 2026-11-24: the choices are the
@@ -331,9 +354,13 @@ struct TaskDraft: Equatable {
         prompt = task.prompt
         agent = task.agent
         model = task.model
+        modelProvider = task.modelProvider
+        reasoningEffort = task.reasoningEffort
         project = task.project
         target = task.target
         schedule = task.schedule
+        probe = task.probe ?? ""
+        hadProbe = !probe.isEmpty
     }
 
     var isDudu: Bool { agent == TaskAgent.duduID }
@@ -346,6 +373,7 @@ struct TaskDraft: Equatable {
         start.title = title
         start.prompt = prompt
         start.schedule = schedule
+        if options.probe == true { start.probe = probe }
         if schedule.timezone == placeholder.schedule.timezone { start.schedule.timezone = blank.schedule.timezone }
         return start
     }
@@ -357,7 +385,7 @@ struct TaskDraft: Equatable {
         guard id != agent else { return }
         let wasDudu = isDudu
         agent = id
-        model = nil
+        choose(model: nil)
         guard wasDudu != isDudu else { return }
         if isDudu {
             project = nil
@@ -366,6 +394,24 @@ struct TaskDraft: Equatable {
             project = projects.first
             target = TaskTarget(mode: "reuse")
         }
+    }
+
+    mutating func choose(model selection: IssueModelSelection?) {
+        model = selection?.model
+        modelProvider = selection?.provider
+        reasoningEffort = selection?.reasoningEffort
+    }
+
+    /// Where a run goes. A conversation that is named keeps its own level, as its model.
+    mutating func choose(target mode: String) {
+        guard mode != target.mode else { return }
+        target = TaskTarget(mode: mode, sessionId: mode == "existing" ? "" : nil)
+        if mode == "existing" { reasoningEffort = nil }
+    }
+
+    /// The draft's model among the computer's. A task that names no route is on the first one that has the model, as the plugin takes it.
+    func choice(in choices: [IssueModelChoice]) -> IssueModelChoice? {
+        choices.first { $0.model == model && (modelProvider == nil || $0.provider == modelProvider) }
     }
 
     /// What the plugin would refuse is not sent. 嘟嘟 needs no workspace.
@@ -381,7 +427,7 @@ struct TaskDraft: Equatable {
     var json: JSONValue {
         var targetObject: [String: JSONValue] = ["mode": .string(target.mode)]
         if target.mode == "existing" { targetObject["sessionId"] = .string(target.sessionId ?? "") }
-        return .object([
+        var fields: [String: JSONValue] = [
             "title": .string(title.trimmingCharacters(in: .whitespacesAndNewlines)),
             "prompt": .string(prompt.trimmingCharacters(in: .whitespacesAndNewlines)),
             "agent": .string(agent),
@@ -389,7 +435,30 @@ struct TaskDraft: Equatable {
             "project": isDudu ? JSONValue.null : (project?.json ?? JSONValue.null),
             "target": .object(targetObject),
             "schedule": schedule.json,
-        ])
+        ]
+        // Only a plugin that knows levels gave the route: an older one refuses a field it does not know.
+        if model != nil, let modelProvider {
+            fields["modelProvider"] = .string(modelProvider)
+            fields["reasoningEffort"] = reasoningEffort.map(JSONValue.string) ?? .null
+        }
+        // Sent only when there is one or was one: a plugin that does not know the field refuses it.
+        let command = probe.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !command.isEmpty || hadProbe { fields["probe"] = command.isEmpty ? .null : .string(command) }
+        return .object(fields)
+    }
+
+    /// A command as it was typed: iOS turns two hyphens into a dash and straight quotes into curly ones, which no program takes.
+    static func command(_ typed: String) -> String {
+        [("—", "--"), ("“", "\""), ("”", "\""), ("‘", "'"), ("’", "'")].reduce(typed) { $0.replacingOccurrences(of: $1.0, with: $1.1) }
+    }
+
+    /// Why a task was not saved: the plugin's code, or the sentence of the collectors for a pre-check command it refused.
+    static func problem(_ code: String) -> String {
+        switch code {
+        case "probe_missing": L10n.text("预检命令无法运行。")
+        case "probe_quote": L10n.text("预检命令中的引号未闭合。")
+        default: code
+        }
     }
 }
 

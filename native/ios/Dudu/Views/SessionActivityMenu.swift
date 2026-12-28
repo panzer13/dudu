@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// The conversation's three-dot menu. Each row uses the same data as the sheet it opens.
+/// The conversation's three-dot menu. Each row reads what the sheet it opens reads, and counts only what is running now (a scheduled task: switched on), never everything there has been.
 struct SessionActivityMenu: View {
     @ObservedObject var store: DuduStore
     @ObservedObject var tasks: TasksModel
@@ -9,14 +9,30 @@ struct SessionActivityMenu: View {
     let dismiss: () -> Void
     let open: (SessionActivityPanel) -> Void
 
-    @StateObject private var team = SessionActivityModel()
-    @StateObject private var jobs = SessionActivityModel()
+    @StateObject private var team: SessionActivityModel
+    @StateObject private var jobs: SessionActivityModel
+
+    init(
+        store: DuduStore, tasks: TasksModel, session: SessionSummary, computerID: String,
+        dismiss: @escaping () -> Void, open: @escaping (SessionActivityPanel) -> Void
+    ) {
+        self.store = store
+        self.tasks = tasks
+        self.session = session
+        self.computerID = computerID
+        self.dismiss = dismiss
+        self.open = open
+        _team = StateObject(wrappedValue: SessionActivityModel(computerID: computerID, sessionID: session.id))
+        _jobs = StateObject(wrappedValue: SessionActivityModel(computerID: computerID, sessionID: session.id))
+    }
 
     private var connected: Bool { store.status == .connected }
-    private var subagentCount: Int { team.subagents?.count ?? 0 }
-    private var jobCount: Int { jobs.jobs.count }
-    private var taskCount: Int {
-        return tasks.tasks.filter { $0.belongs(toSession: session.id) }.count
+    /// `nil` until the computer has said it once: no number is drawn then, a 0 would say that nothing runs.
+    private var subagentCount: Int? { team.subagents?.filter(\.isRunning).count }
+    private var jobCount: Int? { jobs.hasJobs ? jobs.jobs.filter(\.isLive).count : nil }
+    private var taskCount: Int? {
+        tasks.state == .loaded || !tasks.tasks.isEmpty
+            ? tasks.tasks.filter { $0.isActive && $0.belongs(toSession: session.id) }.count : nil
     }
 
     var body: some View {
@@ -42,9 +58,9 @@ struct SessionActivityMenu: View {
     private var panel: some View {
         let shape = RoundedRectangle(cornerRadius: 26, style: .continuous)
         return VStack(spacing: 0) {
-            row(.team, icon: .team, count: subagentCount, running: team.subagents?.contains(where: \.isRunning) == true)
+            row(.team, icon: .team, count: subagentCount, showsRunning: true)
             divider
-            row(.jobs, icon: .plugins, count: jobCount, running: jobs.jobs.contains(where: \.isLive))
+            row(.jobs, icon: .plugins, count: jobCount, showsRunning: true)
             divider
             row(.tasks, icon: .schedule, count: taskCount)
         }
@@ -62,8 +78,9 @@ struct SessionActivityMenu: View {
             .accessibilityHidden(true)
     }
 
-    private func row(_ panel: SessionActivityPanel, icon: DuduGlyph, count: Int, running: Bool = false) -> some View {
-        let number = count.formatted(.number.locale(L10n.locale))
+    private func row(_ panel: SessionActivityPanel, icon: DuduGlyph, count: Int?, showsRunning: Bool = false) -> some View {
+        let running = showsRunning && (count ?? 0) > 0
+        let number = count?.formatted(.number.locale(L10n.locale)) ?? ""
         let accessibilityValue = [number, running ? L10n.text("运行中") : ""].filter { !$0.isEmpty }.joined(separator: " · ")
         return Button {
             dismiss()

@@ -16,26 +16,21 @@ export const isConversationTool = (name, { scheduled = false } = {}) =>
   isNativeEntry(name)
   && (!scheduled || name.startsWith('mcp__') || SCHEDULED_NATIVE.has(name));
 
-export function conversationToolsForStep(tools, { agent, toolSet, toolStep }, options) {
+export function conversationToolsForStep(tools, { agent, toolStep }, options) {
   if (toolStep && toolStep.agent !== agent) return [];
-  const entries = tools?.names ? tools.getAll(agent) : tools?.schemas?.(agent, toolSet) ?? [];
-  return entries.filter((entry) => isConversationTool(entry.name, options) && (!toolStep || toolStep.declares(entry)));
+  return (tools?.getAll(agent) ?? []).filter((entry) => isConversationTool(entry.name, options) && (!toolStep || toolStep.declares(entry)));
 }
 
 export function admitsConversationTool(tools, exec, options) {
   if (!isConversationTool(exec.name, options)) return false;
-  if (!tools?.names) return conversationToolsForStep(tools, exec, options).some((entry) => entry.name === exec.name);
-  const entry = tools.get(exec.name, exec.agent);
+  const entry = tools?.get(exec.name, exec.agent);
   return !!entry && (!exec.toolStep || (exec.toolStep.agent === exec.agent && exec.toolStep.declares(entry)));
 }
 
 /** Names restrict() may accept, before this agent's existing restriction has hidden them. */
 export function conversationToolNames(tools, agent, options) {
-  // DSH 0.2.2 mounts shell, files and skills on the preset's parent scope. The global
-  // schemas() view omits them, while schemas(agent) is already masked by our previous
-  // restriction. The registry exposes the inherited, pre-restriction names for exactly
-  // this purpose; own registrations must stay out because restrict() rejects them.
-  const inherited = tools.names?.(agent)?.restrictable ?? tools.view?.(agent)?.restrictableNames;
-  const names = inherited ?? (tools.schemas?.() ?? []).map((tool) => tool.name);
-  return [...names].filter((name) => isConversationTool(name, options)).sort();
+  // DSH mounts shell, files and skills on the preset's parent scope, and what the agent sees is
+  // already masked by our previous restriction. The registry exposes the inherited, pre-restriction
+  // names for exactly this purpose; own registrations must stay out because restrict() rejects them.
+  return [...tools.names(agent).restrictable].filter((name) => isConversationTool(name, options)).sort();
 }

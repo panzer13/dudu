@@ -4,6 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
+import { decide } from '../host/assistant/collectors/probe.mjs';
 import { createTasks } from '../host/assistant/tasks/index.mjs';
 import { nextOccurrence, validateSchedule } from '../host/assistant/tasks/timing.mjs';
 import { createTaskHost } from '../host/assistant/tasks/host.mjs';
@@ -245,6 +246,24 @@ test('an asynchronous rules validation cannot overwrite a simultaneous delivery 
   } finally { allowDelivery(); allowValidation(); await tasks.close(); }
 });
 
+test('a task finds its project and its conversation on DSH 0.4, where the folder belongs to the environment of a workspace and several may share it', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'dudu-task-host-'));
+  const host = createTaskHost({
+    registry: {
+      list: () => [{ id: 'w1', title: 'dudu', defaultEnvironmentId: 'e1', sessionIds: [] }, { id: 'w2', title: 'dudu again', defaultEnvironmentId: 'e2', sessionIds: ['s'] }],
+      environments: { mainDirectory: () => folder },
+    } as any,
+    controller: {}, agents: { get: () => ({ options: { provider: 'claude', model: 'default' } }) } as any,
+    dsh: { models: async () => ({ groups: [{ id: 'claude', models: [{ id: 'default' }] }] }), list: async () => [] } as any,
+  });
+  const task: any = { ...base(), project: { name: 'dudu', path: folder }, target: { mode: 'existing', sessionId: 's' } };
+  try {
+    assert.deepEqual((await host.options()).projects.map((project: any) => project.path), [folder, folder]);
+    await host.validate(task);
+    await assert.rejects(host.validate({ ...task, target: { mode: 'existing', sessionId: 'unknown' } }), { code: 'invalid_session' });
+  } finally { await rm(folder, { recursive: true, force: true }); }
+});
+
 test('task delivery uses only configured workspaces/models, checkpoints before send, and never reconfigures an existing conversation', async () => {
   const folder = await mkdtemp(join(tmpdir(), 'dudu-task-host-'));
   const calls: string[] = [];
@@ -419,7 +438,7 @@ test('a task of 嘟嘟 needs no project and no existing conversation, whatever p
 
 test('嘟嘟 is the first provider of the task options, and its tasks go to its own runner and not to a workspace', async () => {
   let runner: any = {
-    validate: async () => {},
+    validate: async () => ({ catalog: { groups: [] }, model: { provider: 'deepseek', model: 'flash' } }),
     deliver: async (_task: any, _run: any, checkpoint: any) => { await checkpoint('dudu-assistant-task-1', { provider: 'deepseek', model: 'flash' }); return { sessionId: 'dudu-assistant-task-1', workspaceId: null }; },
   };
   const host = createTaskHost({
@@ -440,3 +459,102 @@ test('嘟嘟 is the first provider of the task options, and its tasks go to its 
   await assert.rejects(host.validate(task), (error: any) => error.code === 'provider_unavailable');
 });
 
+
+test('the level and the route of a task belong to its model: an app that sends only another model drops them, another level keeps the conversation, another route does not', async () => {
+  const tasks = createTasks({ file: ':memory:', now: () => at, log: quiet, validate: async (task: any) => task.model ? { modelName: `name of ${task.model}`, effortName: 'Max' } : {},
+    deliver: async (_task: any, _run: any, checkpoint: any) => { await checkpoint('own', { provider: 'account', model: 'flash' }); return {}; } });
+  const change = async (task: any, patch: any) => { const result = await tasks.execute('update', { ...identity(task), patch }); assert.equal(result.outcome, 'success', result.code); return result.task; };
+  try {
+    let task = (await tasks.execute('create', { fields: { ...base(), agent: 'deepseek', model: 'flash' } })).task;
+    assert.deepEqual([task.modelProvider, task.reasoningEffort, task.modelName, task.effortName], [null, null, 'name of flash', null]);
+    await tasks.execute('run', identity(task)); await tasks.idle();
+    task = await change(task, { model: 'flash', modelProvider: 'account', reasoningEffort: 'max' });
+    assert.deepEqual([task.sessionId, task.reasoningEffort, task.effortName], ['own', 'max', 'Max'], 'the conversation was on that route already, and a level is not another conversation');
+    task = await change(task, { title: '改名', model: 'flash' });
+    assert.deepEqual([task.sessionId, task.modelProvider, task.reasoningEffort], ['own', 'account', 'max'], 'an app that does not know the two leaves them');
+    assert.equal((await tasks.execute('duplicate', identity(task))).task.reasoningEffort, 'max');
+    task = await change(task, { modelProvider: 'key' });
+    assert.equal(task.sessionId, null, 'the same model on another route is another conversation');
+    task = await change(task, { model: 'pro' });
+    assert.deepEqual([task.modelProvider, task.reasoningEffort], [null, null], 'the level of the old model does not go on to another');
+    task = await change(await change(task, { reasoningEffort: 'max' }), { target: { mode: 'existing', sessionId: 's' } });
+    assert.equal(task.reasoningEffort, null, 'an existing conversation keeps its own level');
+    assert.equal((await tasks.execute('update', { ...identity(task), patch: { reasoningEffort: 'max' } })).code, 'invalid_effort');
+    assert.equal((await tasks.execute('create', { fields: { ...base(), reasoningEffort: 'max' } })).code, 'invalid_task', 'a level needs a model');
+  } finally { await tasks.close(); }
+});
+
+test('a task runs on the route and the level it names; a level it does not have is refused at saving and left out when the time comes, and a route that is gone is not replaced', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'dudu-task-host-'));
+  const efforts = [{ id: 'high', name: 'High' }, { id: 'max', name: 'Max' }];
+  const flash = { id: 'flash', name: 'Flash', reasoning: { efforts, defaultEffort: 'high' } };
+  const catalog = { groups: [{ id: 'account', name: '账号', models: [flash] }, { id: 'key', models: [flash] }] };
+  const selected: any[] = [];
+  let on: any = { provider: 'key', model: 'flash' };
+  const host = createTaskHost({
+    registry: { list: () => [{ id: 'w', title: 'dudu', path: folder, sessionIds: ['s'] }] }, controller: {}, agents: { get: () => ({}) }, modelOf: () => on,
+    dsh: { models: async () => catalog, createSession: async () => ({ sessionId: 's' }), selectModel: async (_id: any, model: any) => { selected.push(model); }, setAccess: async () => {}, prompt: async () => {}, workspaceOf: async () => 'w', unarchive: async () => {} },
+  });
+  const task: any = { ...base(), agent: 'deepseek', model: 'flash', modelProvider: 'key', reasoningEffort: 'max', project: { name: 'dudu', path: folder }, sessionId: null };
+  const records: any[] = [];
+  const deliver = (over: any = {}) => host.deliver({ ...task, ...over }, { id: 'run' }, async (_id: any, record: any) => { records.push(record); });
+  try {
+    assert.deepEqual(await host.validate(task), { modelName: 'Flash', effortName: 'Max' });
+    await assert.rejects(host.validate({ ...task, reasoningEffort: 'ultra' }), (error: any) => error.code === 'invalid_effort');
+    await assert.rejects(host.validate({ ...task, modelProvider: 'gone' }), (error: any) => error.code === 'provider_unavailable');
+    await deliver();
+    await deliver({ sessionId: 's' });
+    await deliver({ reasoningEffort: 'ultra' });
+    assert.deepEqual(selected, [{ provider: 'key', model: 'flash', reasoningEffort: 'max' }, { provider: 'key', model: 'flash', reasoningEffort: 'max' }, { provider: 'key', model: 'flash' }]);
+    assert.deepEqual([records[0].modelName, records[0].reasoningEffort, records[0].effortName], ['Flash', 'max', 'Max']);
+    // An existing conversation keeps its level, and a task saved without a route (an older app) fits the route the conversation is on.
+    await deliver({ target: { mode: 'existing', sessionId: 's' }, modelProvider: null, reasoningEffort: null });
+    assert.equal(selected.length, 3); assert.equal(records.at(-1).provider, 'key');
+    on = { provider: 'account', model: 'flash' };
+    await assert.rejects(deliver({ sessionId: 's' }), (error: any) => error.code === 'session_model_mismatch', 'a route that was chosen is kept to');
+    const choices = (await host.options({ includeSessions: false })).providers.find((provider: any) => provider.id === 'deepseek').modelChoices;
+    assert.deepEqual(choices.map((choice: any) => [choice.id, choice.group, choice.efforts.length, choice.defaultEffort]), [['account:flash', '账号', 2, 'high'], ['key:flash', 'key', 2, 'high']]);
+  } finally { await rm(folder, { recursive: true, force: true }); }
+});
+
+test('a pre-check skips the firings whose output did not change, without a run; a change goes under the prompt, a failed delivery is told again, and a run by hand never asks', async () => {
+  let now = at;
+  let output = 'a';
+  let fail = false;
+  let asked = 0;
+  let during: null | (() => Promise<unknown>) = null;
+  const sent: string[] = [];
+  const probe = async (input: any) => { asked++; await during?.(); return decide({ ...input, run: async () => ({ code: 0, stdout: output, stderr: '', timedOut: false, truncated: false, failed: null }) }); };
+  const tasks = createTasks({ file: ':memory:', now: () => now, log: quiet, probe, deliver: async (task: any) => { if (fail) throw Object.assign(new Error('not sent'), { code: 'invalid_session', beforeSend: true }); sent.push(task.prompt); } });
+  const due = async () => { now += 3600_000; await tasks.tick(); await tasks.idle(); };
+  const runs = async (id: string) => (await tasks.execute('history', { id })).runs;
+  try {
+    assert.equal((await tasks.execute('create', { fields: { ...base(), probe: 'no-such-program-here' } })).code, 'probe_missing');
+    assert.equal((await tasks.execute('create', { fields: { ...base(), probe: 'node "x' } })).code, 'probe_quote');
+    const task = (await tasks.execute('create', { fields: { ...base(), probe: ' node x ' } })).task;
+    assert.equal(task.probe, 'node x');
+    await due();
+    assert.deepEqual(sent, ['汇总项目变更'], 'the first firing runs, with nothing to compare');
+    await due(); await due();
+    assert.equal((await runs(task.id)).length, 1);
+    assert.equal((await tasks.execute('get', { id: task.id })).task.nextRunAt, at + 4 * 3600_000, 'a skipped firing moves on to the next');
+    output = 'b'; fail = true;
+    await due();
+    fail = false;
+    await due();
+    assert.equal(sent.at(-1), '汇总项目变更\n\n```diff\n$ node x\n- a\n+ b\n```');
+    assert.equal((await runs(task.id))[0].task.prompt, '汇总项目变更');
+    await due();
+    assert.equal(sent.length, 2);
+    const before = asked;
+    await tasks.execute('run', identity(task)); await tasks.idle();
+    assert.deepEqual([sent.length, asked], [3, before]);
+    // An app that does not know the field keeps it; what was paused while the command ran is not sent.
+    const renamed = (await tasks.execute('update', { ...identity(task), patch: { title: '摘要' } })).task;
+    assert.equal(renamed.probe, 'node x');
+    output = 'c';
+    during = () => tasks.execute('pause', identity(renamed));
+    await due();
+    assert.equal(sent.length, 3);
+  } finally { await tasks.close(); }
+});

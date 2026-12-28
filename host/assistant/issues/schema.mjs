@@ -4,7 +4,7 @@ import { shortenProjectKeys } from './references.mjs';
 import { migrateWorkflow } from './workflow.mjs';
 import { migrateLabels } from './labels.mjs';
 import { migrateLinks } from './links.mjs';
-import { migrateInbox, migrateInboxMarks, migrateInboxOwner, migrateInboxSignals, migrateInboxReads } from '../inbox/store.mjs';
+import { addInboxProbes, hasInboxProbes, migrateInbox, migrateInboxMarks, migrateInboxOwner, migrateInboxSignals, migrateInboxReads } from '../inbox/store.mjs';
 
 export const OPEN_SQL = "status NOT IN ('done','canceled')";
 export const FINISHED_SQL = "status IN ('done','canceled')";
@@ -182,9 +182,14 @@ export class SchemaTooNew extends Error {
 
 const version = (db) => db.prepare('PRAGMA user_version').get().user_version;
 
+/**
+ * A released step is never edited: a store that ran it does not run it again (2026-12-23: the pre-check's column was first added to one, and no collector could finish). A change that the
+ * release before reads past (a new table, a column with a default) is not a step either: it is looked for at every opening and leaves the version as it is, so that a store still opens
+ * when the plugin goes back to that release (DSH does so by itself when an update fails).
+ */
 export function migrate(db) {
   if (version(db) > SCHEMA_VERSION) throw new SchemaTooNew(version(db));
-  if (version(db) === SCHEMA_VERSION) return;
+  if (version(db) === SCHEMA_VERSION && hasInboxProbes(db)) return;
   db.exec('BEGIN IMMEDIATE');
   try {
     // Another process may have migrated while this one waited for the lock.
@@ -195,6 +200,7 @@ export function migrate(db) {
       if (typeof migration === 'function') migration(db);
       else db.exec(migration);
     }
+    if (!hasInboxProbes(db)) addInboxProbes(db);
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     db.exec('COMMIT');
   } catch (error) {

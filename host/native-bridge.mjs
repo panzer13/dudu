@@ -130,7 +130,7 @@ const GATEWAY_ENDPOINTS = new Set([
   'session/attachment',
   'session/prompt',
   'session/updateQueue',
-  'session/page',
+  'session/events',
   'session/fork',
   'session/rename',
   'session/selectModel',
@@ -167,7 +167,7 @@ const REQUEST_ARGUMENTS = new Map([
   ['session/attachment', 'request'],
   ['session/prompt', 'request'],
   ['session/updateQueue', 'request'],
-  ['session/page', 'request'],
+  ['session/events', 'request'],
   ['session/fork', 'request'],
   ['session/rename', 'request'],
   ['session/selectModel', 'request'],
@@ -223,11 +223,38 @@ function typertArguments(endpoint, values) {
   }
 }
 
+// DSH 0.4 removed these methods and answers them another way. A DSH that still has the old one keeps being asked for it.
+const REPLACED_METHODS = Object.freeze({
+  'session/search': async (gateway, call) => {
+    const items = [];
+    let hasMore = false;
+    const frames = await gateway.stream({ ...call, method: 'searchStream', args: { request: { ...call.args.request, archived: 'include' } } });
+    for await (const frame of frames) {
+      if (frame.type === 'matches') items.push(...frame.items);
+      else if (frame.type === 'done') hasMore = frame.hasMore;
+    }
+    return { items, hasMore };
+  },
+});
+
 export function createTypertRpcAdapter({ gateway, peer, diagnostics, modelCatalog }) {
   if (!gateway || typeof gateway.invoke !== 'function' || typeof gateway.stream !== 'function'
     || !peer || peer.principal?.kind !== 'owner') {
     throw new TypeError('Native bridge requires the owner-scoped Typert Gateway.');
   }
+  const removed = new Set(); // the methods this DSH turned out not to have
+  const invoke = async (endpoint, call) => {
+    const replacement = REPLACED_METHODS[endpoint];
+    if (!replacement) return gateway.invoke(call);
+    if (!removed.has(endpoint)) {
+      try { return await gateway.invoke(call); }
+      catch (error) {
+        if (error?.code !== 'gateway/invocation-unavailable') throw error;
+        removed.add(endpoint);
+      }
+    }
+    return replacement(gateway, call);
+  };
   const request = async (mode, channel, endpoint, values) => {
     if (channel !== '/api' || typeof endpoint !== 'string' || !GATEWAY_ENDPOINTS.has(endpoint)) {
       throw new NativeBridgeError('UNSUPPORTED');
@@ -246,7 +273,7 @@ export function createTypertRpcAdapter({ gateway, peer, diagnostics, modelCatalo
     if (values.at(-1) instanceof AbortSignal) signal = values.pop();
     const call = { namespace, method, args: typertArguments(endpoint, values), peer, signal };
     try {
-      if (mode !== 'stream') return await gateway.invoke(call);
+      if (mode !== 'stream') return await invoke(endpoint, call);
       const source = await gateway.stream(call);
       return {
         dispose: () => source.dispose?.(),
@@ -1471,7 +1498,7 @@ function applyProjection(state, key, value, seq) {
   return true;
 }
 
-/** Exported for its test: DSH's control frames of both shapes (0.2.1 and 0.2.2+). */
+/** Exported for its test: DSH's control frames. */
 export function applyControlFrame(state, frame, sessionId) {
   if (frame?.type === 'baseline') {
     const baseline = frame.value?.projections?.[sessionId];
@@ -1489,17 +1516,12 @@ export function applyControlFrame(state, frame, sessionId) {
     }
     return changed;
   } else if (frame?.type === 'projection' && frame.sessionId === sessionId) {
-    // DSH 0.2.2 and newer send every key an event changed in one frame (`changes: [{ key, val }]`); 0.2.1 sent one key per frame
-    // (`key`, `value`). Reading only the old shape dropped every live change of the task list, the goal and the queue: a phone saw
-    // them only when it opened the conversation again (owner, 2026-12-15).
-    if (Array.isArray(frame.changes)) {
-      let changed = false;
-      for (const change of frame.changes) {
-        if (isRecord(change) && applyProjection(state, change.key, change.val, frame.seq)) changed = true;
-      }
-      return changed;
+    // Every key an event changed comes in one frame. Missing them left the task list, the goal and the queue as they were when a phone opened the conversation (owner, 2026-12-15).
+    let changed = false;
+    for (const change of Array.isArray(frame.changes) ? frame.changes : []) {
+      if (isRecord(change) && applyProjection(state, change.key, change.val, frame.seq)) changed = true;
     }
-    return applyProjection(state, frame.key, frame.value, frame.seq);
+    return changed;
   }
   return false;
 }
@@ -1780,7 +1802,7 @@ const phoneSource = (connection, how) => ({
   how,
 });
 
-export function createNativeBridge({ rpc, pages, navigation, conversationReads, fileTransfers, questionBridge, codexSpeed, sessionActivity, acknowledgeRead, sessionSearch, assistantConversation, assistant, board, duduPages, notifications, foreground, submission, handoffs, pendingHandoff, onBoardUpdate, boardJournalFolder }) {
+export function createNativeBridge({ rpc, pages, navigation, conversationReads, fileTransfers, questionBridge, codexSpeed, sessionActivity, acknowledgeRead, sessionSearch, assistantConversation, assistant, board, duduPages, notifications, foreground, submission, handoffs, pendingHandoff, restingProjections, onBoardUpdate, boardJournalFolder }) {
   // What a phone is told of an agent switch (host/providers/handoff/store.mjs): the agents only, named as the plugin names them.
   const handoffOf = typeof handoffs?.requestHandoff === 'function' ? (requestId) => phoneHandoff(handoffs.requestHandoff(requestId)) : undefined;
   const remote = createRemote(rpc);
@@ -1964,13 +1986,13 @@ export function createNativeBridge({ rpc, pages, navigation, conversationReads, 
     return next;
   }
 
-  async function findSessionRow(sessionId, { fresh = false, enrich = true } = {}) {
+  async function findSessionRow(sessionId, { fresh = false, enrich = true, wait = true } = {}) {
     // One row is wanted (the header of a conversation that is opening, a file's session): a row the bridge already holds answers at once, and the list is
-    // asked for again in the background when it is older than the cache allows.
+    // asked for again in the background when it is older than the cache allows. `wait: false`: a row that is not held is not waited for either.
     const held = !fresh ? sessionRowsCache?.find((item) => (item.sessionId ?? item.id) === sessionId) : undefined;
-    if (held) {
+    if (held || !wait) {
       if (!sessionRowsFlight && Date.now() - sessionRowsCacheAt >= SESSION_ROWS_CACHE_MS) requestSessionRows().catch(() => {});
-      return enrich ? enrichSessionRow(held) : held;
+      return held && enrich ? enrichSessionRow(held) : held;
     }
     const rows = await loadSessionRows({ fresh });
     const row = rows.find((item) => (item.sessionId ?? item.id) === sessionId);
@@ -2019,7 +2041,7 @@ export function createNativeBridge({ rpc, pages, navigation, conversationReads, 
   // 嘟嘟's own settings, drawn by the app: the pages the web view used to show, asked through the same list of actions (phone-pages.mjs).
   const settingsBridge = createNativeSettings({ call: (action, body) => (duduPages?.allowed(action) ? duduPages.call(action, body) : { status: 404, body: {} }) });
   const activityBridge = createNativeSessionActivity({
-    remote, rowOf: findSessionRow, summaryOf: summaryFrom, streamHandle, fail,
+    remote, rowOf: findSessionRow, restingProjections, summaryOf: summaryFrom, streamHandle, fail,
   });
 
   async function sessionRows(archived) {
@@ -2377,7 +2399,7 @@ export function createNativeBridge({ rpc, pages, navigation, conversationReads, 
 
   async function eventAt(watched, seq, signal) {
     if (!Number.isSafeInteger(seq) || seq < 0 || seq > watched.state.conversation.cursor) fail('BAD_REQUEST');
-    const page = await remote.call('session/page', {
+    const page = await remote.call('session/events', {
       address: watched.address ?? sessionAddress(watched.sessionId), throughSeq: seq, beforeSeq: seq + 1, maxMessages: 1,
     }, ...(signal ? [signal] : []));
     const event = page?.records?.find((record) => record.type === 'event' && record.event?.seq === seq)?.event;
@@ -2390,7 +2412,7 @@ export function createNativeBridge({ rpc, pages, navigation, conversationReads, 
     if (reference?.resultSeq !== undefined) return eventAt(watched, reference.resultSeq, signal);
     let beforeSeq = watched.state.conversation.cursor + 1;
     while (beforeSeq > 1) {
-      const page = await remote.call('session/page', {
+      const page = await remote.call('session/events', {
         address: watched.address ?? sessionAddress(watched.sessionId),
         throughSeq: watched.state.conversation.cursor, beforeSeq, maxMessages: 50,
       }, ...(signal ? [signal] : []));
@@ -2784,7 +2806,7 @@ export function createNativeBridge({ rpc, pages, navigation, conversationReads, 
           const throughSeq = params.throughSeq ?? watched.state.conversation.cursor;
           if (!Number.isSafeInteger(throughSeq) || throughSeq < 0 || throughSeq > watched.state.conversation.cursor
             || !Number.isSafeInteger(params.beforeSeq) || params.beforeSeq < 1 || params.beforeSeq > throughSeq + 1) fail('BAD_REQUEST');
-          const page = await remote.call('session/page', {
+          const page = await remote.call('session/events', {
             address: watched.address ?? sessionAddress(params.id), throughSeq, beforeSeq: params.beforeSeq, maxMessages: 50,
             turnWindow: { minMessages: 25, minTurns: 2 },
           });
@@ -2886,7 +2908,7 @@ export function createNativeBridge({ rpc, pages, navigation, conversationReads, 
             let beforeSeq = params.seq + 1;
             for (let count = 0; count < 200; count += 1) {
               stillWatched(connection, watched);
-              const page = await remote.call('session/page', {
+              const page = await remote.call('session/events', {
                 address: watched.address ?? sessionAddress(params.id),
                 throughSeq: params.seq, beforeSeq, maxMessages: 50,
               });

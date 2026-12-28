@@ -5,7 +5,7 @@ import { validateAnswers } from '../../native-conversation.mjs';
 const fail = (code) => { throw Object.assign(new Error(code), { code }); };
 
 /** The same bounded host operations used by native session controls. No caller-selected RPC or raw command line. */
-export function createAssistantSessionOperations({ rpc, dsh, controller, questionBridge, modelCatalog = () => controller.modelCatalog() }) {
+export function createAssistantSessionOperations({ rpc, dsh, controller, questionBridge, restingProjections, modelCatalog }) {
   const remote = {
     async call(endpoint, ...args) {
       const answer = await rpc.call('/api', endpoint, ...args);
@@ -14,10 +14,14 @@ export function createAssistantSessionOperations({ rpc, dsh, controller, questio
     },
     open: (endpoint, ...args) => rpc.open('/api', endpoint, ...args),
   };
+  // One list serves the rows of a whole team: DSH takes a second or more to make it.
+  let list;
+  let listAt = 0;
   const activity = createNativeSessionActivity({
-    remote, streamHandle, fail, summaryOf: summaryFrom,
+    remote, streamHandle, fail, summaryOf: summaryFrom, restingProjections,
     rowOf: async (id) => {
-      const result = await controller.list();
+      if (!list || Date.now() - listAt > 2_000) { list = controller.list(); listAt = Date.now(); }
+      const result = await list;
       return (result.items ?? result).find((row) => (row.sessionId ?? row.id) === id);
     },
   });

@@ -11,20 +11,24 @@ import { useServices } from '../services.jsx';
 import { T } from '../strings.js';
 import { SessionPicker } from './SessionPicker.jsx';
 import { inTasksWindow } from './session-tasks.js';
+import { TaskModel } from './TaskModel.jsx';
 import { TaskSelect } from './TaskSelect.jsx';
-import { DUDU, chooseProvider, followSession, providerDefaults, scheduleLabel, stamp, targetModes, taskAgentName, timezoneLabel, weekday } from './format.js';
+import { DUDU, changedFields, chooseProvider, followSession, providerDefaults, scheduleLabel, stamp, targetModes, taskAgentName, timezoneLabel, weekday } from './format.js';
 
-const keys = ['title', 'prompt', 'agent', 'model', 'project', 'target', 'schedule'];
-// A task of 嘟嘟 has no workspace: its `project` is null, whether the plugin sends that or leaves the key out.
-const fields = (task) => ({ ...Object.fromEntries(keys.map((key) => [key, task[key]])), project: task.project ?? null });
+const keys = ['title', 'prompt', 'agent', 'model', 'modelProvider', 'reasoningEffort', 'project', 'target', 'schedule', 'probe'];
+// A task of 嘟嘟 has no workspace, and one saved before levels or the pre-check has none: null, whether the plugin sends that or leaves the key out.
+const fields = (task) => Object.fromEntries(keys.map((key) => [key, task[key] ?? null]));
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const readRequest = (request, action, body = {}, signal) => request(action, body, { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000) });
 // A new task is by the first provider that can be used (嘟嘟, when the plugin lists it), with that provider's own workspace and place.
 function newTask(options = {}) {
   const agent = options.providers?.find((provider) => provider.available)?.id ?? 'deepseek';
-  return { title: '', prompt: '', agent, model: null, ...providerDefaults(agent, options),
-    schedule: { kind: 'daily', time: '09:00', timezone: options.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone } };
+  return { title: '', prompt: '', agent, model: null, modelProvider: null, reasoningEffort: null, ...providerDefaults(agent, options),
+    schedule: { kind: 'daily', time: '09:00', timezone: options.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone }, probe: null };
 }
+/** Why a task was not saved: the plugin's code, or for its pre-check command the sentence the collectors have. */
+const PROBE_PROBLEMS = { probe_missing: 'The pre-check command cannot run.', probe_quote: 'The pre-check command has a quote that is not closed.' };
+const problemText = (code) => T.diagnostics[PROBE_PROBLEMS[code]] ?? code;
 function Status({ value }) {
   return <span className={cn('shrink-0 rounded px-2 py-1 text-[11px] leading-none', value === 'active' ? 'bg-success/10 text-success' : 'bg-muted text-muted-foreground')}>{T.tasks.statuses[value]}</span>;
 }
@@ -40,7 +44,7 @@ function Menu({ trigger, children, label }) {
     </PopoverContent></Popover>;
 }
 
-function TaskForm({ value, onChange, options, disabled }) {
+function TaskForm({ value, onChange, options, saved, disabled }) {
   const S = T.tasks;
   const set = (key, next) => onChange({ ...value, [key]: next });
   const timing = (patch) => set('schedule', { ...value.schedule, ...patch });
@@ -54,8 +58,6 @@ function TaskForm({ value, onChange, options, disabled }) {
   const existing = value.target.mode === 'existing';
   const bare = existing && !value.target.sessionId;
   const targets = targetModes(value.agent).map((mode) => ({ value: mode, label: S.targets[mode] }));
-  const modelIds = [...new Set([...(value.model ? [value.model] : []), ...(provider?.models ?? [])])];
-  const models = [{ value: '', label: S.defaultModel }, ...modelIds.map((id) => ({ value: id, label: id }))];
   const projects = options.projects ?? [];
   const timezones = useMemo(() => [...new Set([schedule.timezone, options.timezone, ...(Intl.supportedValuesOf?.('timeZone') ?? [])].filter(Boolean))].sort().map((zone) => ({ value: zone, label: timezoneLabel(zone) })), [schedule.timezone, options.timezone]);
   const times = useMemo(() => [...new Set([schedule.time, ...Array.from({ length: 96 }, (_, index) => `${String(Math.floor(index / 4)).padStart(2, '0')}:${String(index % 4 * 15).padStart(2, '0')}`)].filter(Boolean))].sort().map((time) => ({ value: time, label: time })), [schedule.time]);
@@ -64,12 +66,12 @@ function TaskForm({ value, onChange, options, disabled }) {
     <Field label={S.prompt}><textarea aria-label={S.prompt} className="dudu-task-text dudu-task-textarea" rows={3} value={value.prompt} maxLength={100000} onChange={(event) => set('prompt', event.target.value)} required /></Field>
     <div className="dudu-task-rule-rows">
       <TaskSelect row label={S.provider} value={value.agent} options={providers} onChange={(agent) => onChange(chooseProvider(value, agent, options))} disabled={disabled || existing} blank={bare} />
-      <TaskSelect row label={S.model} value={value.model ?? ''} options={models} onChange={(model) => set('model', model || null)} searchable disabled={disabled || existing} blank={bare} />
+      <TaskModel value={value} onChange={onChange} models={provider?.modelChoices} saved={saved} disabled={disabled || existing} blank={bare} />
       {/* 嘟嘟 works in its own folder: no workspace to choose, and no existing conversation to take over. */}
       {!byDudu && <TaskSelect row label={S.workspace} value={value.project?.path ?? ''} options={projects.map((project) => ({ value: project.path, label: project.name }))} searchable disabled={disabled || existing} blank={bare}
         onChange={(path) => onChange({ ...value, project: projects.find((project) => project.path === path) })} />}
       <TaskSelect row label={S.target} value={value.target.mode} options={targets} disabled={disabled}
-        onChange={(mode) => set('target', { mode, ...(mode === 'existing' ? { sessionId: '' } : {}) })} />
+        onChange={(mode) => onChange({ ...value, target: { mode, ...(mode === 'existing' ? { sessionId: '' } : {}) }, ...(mode === 'existing' ? { reasoningEffort: null } : {}) })} />
       {existing && <SessionPicker label={S.linked} value={value.target.sessionId} options={options} disabled={disabled} onPick={(session) => onChange(followSession(value, session, options))} />}
     </div>
     <Field label={S.timing}><div className="dudu-task-rule-rows">
@@ -87,7 +89,10 @@ function TaskForm({ value, onChange, options, disabled }) {
         onClick={() => timing({ weekdays: schedule.weekdays?.includes(day) ? schedule.weekdays.filter((item) => item !== day) : [...(schedule.weekdays ?? []), day].sort() })}>{weekday(day)}</Button>)}</div>
       </div>}
       <TaskSelect row label={S.timezone} value={schedule.timezone} options={timezones} searchable disabled={disabled} onChange={(timezone) => timing({ timezone })} />
-    </div></Field>
+    </div>
+      <input className={cn('dudu-task-text', value.probe && 'font-mono text-[13px]')} aria-label={T.settings.collectors.probe} placeholder={T.settings.collectors.probe} spellCheck={false} maxLength={2000}
+        value={value.probe ?? ''} onChange={(event) => set('probe', event.target.value || null)} />
+    </Field>
   </fieldset>;
 }
 
@@ -132,7 +137,7 @@ function History({ task, request, onOpen }) {
         <span className="ml-auto text-xs text-muted-foreground">{T.tasks.delivery[run.status]}</span>
       </div>
       <p className="mt-2 ml-[26px] whitespace-pre-wrap text-xs leading-5 text-muted-foreground">{run.task.prompt}</p>
-      <div className="mt-2 ml-[26px] flex min-w-0 items-center gap-2 text-xs text-muted-foreground"><AgentLogo agent={run.task.agent} /><span>{taskAgentName(run.task.agent)}</span><span className="truncate">{run.model ?? run.task.model ?? T.tasks.defaultModel}</span>
+      <div className="mt-2 ml-[26px] flex min-w-0 items-center gap-2 text-xs text-muted-foreground"><AgentLogo agent={run.task.agent} /><span>{taskAgentName(run.task.agent)}</span><span className="truncate">{run.modelName ?? run.model ?? run.task.model ?? T.tasks.defaultModel}</span>{run.effortName && <span className="shrink-0">{run.effortName}</span>}
         {run.sessionId && <Button variant="ghost" size="xs" className="ml-auto" onClick={() => onOpen(run.sessionId, run.workspaceId)}>{T.detail.openSession}<ArrowUpRight /></Button>}
       </div>
     </article>)}
@@ -245,9 +250,7 @@ export function TasksDialog({ open, initialTaskId, onOpenChange, onConversation 
   };
   const save = async () => {
     if (!draft) return false;
-    const base = selected ? fields(selected) : null;
-    const patch = base ? Object.fromEntries(keys.filter((key) => !same(draft[key], base[key])).map((key) => [key, draft[key]])) : null;
-    return change(selected ? 'update' : 'create', selected ? { patch } : { fields: draft });
+    return change(selected ? 'update' : 'create', selected ? { patch: changedFields(draft, fields(selected)) } : { fields: draft });
   };
   const openSession = async (sessionId, workspaceId) => {
     try { await openNativeSession({ provider: 'dsh', id: sessionId, workspaceId }); onOpenChange(false); } catch { setProblem('invalid_session'); }
@@ -306,7 +309,7 @@ export function TasksDialog({ open, initialTaskId, onOpenChange, onConversation 
             </div>
           </aside>
           <section className="flex min-w-0 flex-1 flex-col">
-            {problem && !optionsProblem && <div role="alert" className="flex shrink-0 items-center gap-2 border-b px-6 py-2 text-xs text-destructive"><span>{T.toast.failed} · {problem}</span>
+            {problem && !optionsProblem && <div role="alert" className="flex shrink-0 items-center gap-2 border-b px-6 py-2 text-xs text-destructive"><span>{T.toast.failed} · {problemText(problem)}</span>
               {problem === 'conflict' && selected && <Button variant="ghost" size="xs" disabled={busy} onClick={() => guard(() => void change('get'))}>{T.descriptionHistory.current}</Button>}
               {problem === 'unavailable' && <Button variant="ghost" size="xs" disabled={loading} onClick={retryLoad}>{T.retry}</Button>}
               {!options && <Button variant="ghost" size="xs" onClick={() => { onOpenChange(false); }}>{T.pet.close}</Button>}
@@ -333,7 +336,7 @@ export function TasksDialog({ open, initialTaskId, onOpenChange, onConversation 
               </div>
               <div role="tabpanel" id={`dudu-task-panel-${tab}`} aria-labelledby={`dudu-task-tab-${tab}`} className="flex min-h-0 flex-1 flex-col">
                 {tab === 'rules' ? <form id="dudu-task-form" className="min-h-0 flex-1 overflow-y-auto px-6 py-3" onSubmit={(event) => { event.preventDefault(); void save(); }}>
-                  <TaskForm value={draft} onChange={setDraft} options={options ?? {}} disabled={busy} />
+                  <TaskForm value={draft} onChange={setDraft} options={options ?? {}} saved={selected} disabled={busy} />
                 </form> : selected && <History key={selected.id} task={selected} request={request} onOpen={(id, workspaceId) => guard(() => void openSession(id, workspaceId))} />}
               </div>
               <footer className="flex min-h-12 shrink-0 items-center gap-2 border-t px-6 py-2 text-[11px] text-muted-foreground">
@@ -347,7 +350,7 @@ export function TasksDialog({ open, initialTaskId, onOpenChange, onConversation 
     </Dialog>
     <Dialog open={Boolean(confirm)} onOpenChange={(value) => { if (!value && !mutation.current) setConfirm(null); }}><DialogContent aria-modal="true" aria-describedby={undefined} className="sm:max-w-[400px]">
       <DialogTitle className="text-base font-semibold">{S.unsaved}</DialogTitle>
-      <div className="flex justify-end gap-2"><Button variant="ghost" size="sm" disabled={busy} onClick={() => setConfirm(null)}>{T.newIssue.cancel}</Button>
+      <div className="flex justify-end gap-2">
         <Button variant="outline" size="sm" disabled={busy} onClick={() => { const action = confirm; setConfirm(null); action?.(); }}>{S.discard}</Button>
         <Button size="sm" disabled={busy} onClick={async () => { if (await save()) { const action = confirm; setConfirm(null); action?.(); } }}>{S.save}</Button></div>
     </DialogContent></Dialog>

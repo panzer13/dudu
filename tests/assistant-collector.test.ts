@@ -324,3 +324,15 @@ test('collections never overlap, one that is asked for twice is one, and a failu
   await q.scheduler.dispose();
   assert.equal((await q.scheduler.runNow('a') as any).outcome, 'no_op');
 });
+
+test('only a collection that the clock asked for may be skipped by a pre-check; one that someone asked for, also while it waits in the queue, is not', async () => {
+  const seen: any[] = [];
+  const q = queue([{ id: 'a', frequency: '5m' }, { id: 'b', frequency: '5m' }], {
+    run: async (id: string, options: any) => { seen.push([id, options.scheduled]); await new Promise((done) => setTimeout(done, 5)); return { outcome: 'success' }; },
+  });
+  const ticking = q.scheduler.tick();
+  await q.scheduler.runNow('b');
+  await ticking;
+  assert.deepEqual(seen, [['a', true], ['b', false]], 'b was queued by the clock and then asked for');
+  await q.scheduler.dispose();
+});

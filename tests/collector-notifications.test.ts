@@ -9,7 +9,7 @@ const decoder = new TextDecoder();
 const collector = { id: 'mentions', name: '飞书 @我', notify: true };
 const record = { id: 1, title: '发布确认', text: '请确认生产配置。' };
 
-test('the notification feed is opt-in, live-only and sanitized, with the final version of each row', async () => {
+test('the notification feed is opt-in and live-only, with the final version of each row as it was collected', async () => {
   const feed = createCollectorNotifications();
   feed.publish(collector, [{ ...record, title: '历史记录' }]);
   const response = feed.follow();
@@ -23,9 +23,7 @@ test('the notification feed is opt-in, live-only and sanitized, with the final v
   const event = JSON.parse(decoder.decode((await reader.read()).value));
   assert.equal(event.title, collector.name);
   assert.equal(event.collector, collector.id);
-  assert.ok(event.body.startsWith('已确认\n'));
-  assert.ok(!event.body.includes(record.title));
-  assert.ok(!event.body.includes('sk-test-0123456789abcdefghijklmnop'));
+  assert.equal(event.body, '已确认\ntoken sk-test-0123456789abcdefghijklmnop', 'nothing is redacted (owner, 2026-12-02)');
   assert.deepEqual(Object.keys(event).sort(), ['body', 'collector', 'id', 'title'], 'no severity or attachment');
   await reader.cancel();
   assert.doesNotThrow(() => feed.publish(collector, [record]));

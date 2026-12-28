@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createRestingProjections } from '../host/dsh-resting-projections.mjs';
 import { createNativeSessionActivity } from '../host/native-session-activity.mjs';
 
 const limit = 64 * 1024;
@@ -8,13 +9,14 @@ const job = (overrides = {}) => ({
   output: { earliest: 0, total: 0 }, ...overrides,
 });
 
-function harness({ projections = {}, rows = {}, states = {}, jobs = [], outputFrames = [] } = {}) {
+function harness({ projections = {}, rows = {}, states = {}, jobs = [], outputFrames = [], restingProjections = undefined } = {}) {
   const calls = [];
   const streams = [];
   const fail = (code) => { throw Object.assign(new Error(code), { code }); };
   const activity = createNativeSessionActivity({
     fail,
     rowOf: async (id) => rows[id],
+    restingProjections,
     summaryOf: (row) => ({
       id: row.sessionId, title: row.title ?? row.sessionId, updatedAt: 0,
       status: row.running || row.status === 'running' ? 'running' : 'idle',
@@ -80,8 +82,47 @@ test('team deduplicates the authoritative child catalogs and reads unlisted chil
   assert.equal(members[1].name, 'Research');
   assert.equal(members[1].modelId, 'codex:gpt');
   assert.deepEqual(members[1].session.subagent, { parentSessionId: 'parent', mode: 'one-shot' });
-  assert.deepEqual(calls.filter(({ endpoint }) => endpoint === 'session/state').map(({ request }) => request.sessionId), ['child', 'finished']);
+  assert.deepEqual(calls.filter(({ endpoint }) => endpoint === 'session/state').map(({ request }) => request.sessionId), ['parent', 'child', 'finished']);
   assert.equal(calls.some(({ endpoint }) => /prompt|create|resume/u.test(endpoint)), false);
+});
+
+test('past the limit the oldest children are left out, never the ones that run now', async () => {
+  const ids = Array.from({ length: 230 }, (_, index) => `child-${index}`);
+  const { activity } = harness({
+    rows: { parent: { sessionId: 'parent', title: 'Parent', running: false } },
+    states: Object.fromEntries(ids.map((id) => [id, { running: id === 'child-229' }])),
+    projections: {
+      parent: { subagentCatalog: ids.map((id) => ({ id, label: id, mode: 'one-shot' })) },
+      ...Object.fromEntries(ids.map((id) => [id, {}])),
+    },
+  });
+  const { members } = await activity.dispatch('session.team', { id: 'parent' });
+  assert.equal(members.length, 201);
+  assert.equal(members[1].id, 'child-30');
+  assert.deepEqual(members.filter((member) => member.activity === 'running').map((member) => member.id), ['child-229']);
+});
+
+test('the log of an ended child stays closed: what DSH wrote down of it answers, with or without its time', async () => {
+  const restingProjections = createRestingProjections({
+    isLoaded: (id) => id === 'live',
+    persistence: () => ({ stat: async (id) => ({ header: { id } }) }),
+    projections: () => ({ getProjectionsFromCache: ({ id }) => id === 'stored'
+      ? { values: { subagentTiming: { settledMs: 5, lastTurnCompleted: true } } } : undefined }),
+  });
+  const { activity, calls } = harness({
+    restingProjections,
+    // The list is some seconds old: the child that runs now is still idle in it, the ended one still runs.
+    rows: { parent: { sessionId: 'parent' }, live: { sessionId: 'live', running: false }, stored: { sessionId: 'stored', running: true } },
+    states: { live: { running: true } },
+    projections: {
+      parent: { subagentCatalog: ['live', 'stored', 'unwritten'].map((id) => ({ id, label: id, mode: 'one-shot' })) },
+      live: {},
+    },
+  });
+  const { members } = await activity.dispatch('session.team', { id: 'parent' });
+  assert.deepEqual(members.slice(1).map((member) => [member.id, member.activity, member.timing?.settledMs, member.canOpen]),
+    [['live', 'running', undefined, true], ['stored', 'completed', 5, true], ['unwritten', 'idle', undefined, true]]);
+  assert.deepEqual(calls.filter(({ request }) => ['stored', 'unwritten'].includes(request.sessionId)), []);
 });
 
 test('child addressing comes from its real parent and mode, never from the phone', async () => {

@@ -3,8 +3,7 @@
 //
 //   const dsh = createDshSessions(ctx);       // the adapter createAgentSessions takes
 //
-// Every service is looked up when it is used: a DSH that lacks one still runs the plugin, and the call that needs it says so. Both
-// runtimes have all of them (the npm `dsh web` 0.2.0-rc.2 and the Desktop's bundled CLI 0.2.1-rc.3); neither needs `connection.createPeer`.
+// Every service is looked up when it is used: a DSH that lacks one still runs the plugin, and the call that needs it says so.
 import { randomUUID } from 'node:crypto';
 import { createDshContentSearch } from './session-search.mjs';
 import { withAbort } from '../../providers/async.mjs';
@@ -12,7 +11,7 @@ import { readSessionHistory, scanSessionHistory } from '../../dsh-session-histor
 import { isHarness } from '../../providers/catalog.mjs';
 import { createReplyStream } from './reply-stream.mjs';
 import { createSessionFacts } from './session-facts.mjs';
-import { dshModelCatalog } from '../../dudu-plugin/dsh-compat.mjs';
+import { dshModelCatalog, dshWorkspacePath } from '../../dudu-plugin/dsh-compat.mjs';
 
 const textOf = (content) => (typeof content === 'string' ? content : (Array.isArray(content) ? content : []).filter((block) => block?.type === 'text').map((block) => block.text).join('\n'));
 
@@ -225,7 +224,10 @@ export function createDshSessions(ctx, { hidden = () => false, nativeDefaults, c
       }
     },
     isRunning: (sessionId) => optional('agents')?.get(sessionId)?.status === 'running',
-    projects: () => (optional('workspaceRegistry')?.list() ?? []).map((item) => ({ name: item.title, path: item.path, id: item.id })),
+    projects: () => {
+      const registry = optional('workspaceRegistry');
+      return (registry?.list() ?? []).map((item) => ({ name: item.title, path: dshWorkspacePath(registry, item), id: item.id }));
+    },
     async list() {
       const result = await service('sessionController').list();
       return result.items ?? result;
@@ -244,7 +246,7 @@ export function createDshSessions(ctx, { hidden = () => false, nativeDefaults, c
       await contentSearch.ready;
       const items = await catalogItems(refresh, signal);
       const registry = optional('workspaceRegistry');
-      const workspaces = registry?.list() ?? [];
+      const workspaces = (registry?.list() ?? []).map((item) => ({ id: item.id, title: item.title, path: dshWorkspacePath(registry, item), sessionIds: item.sessionIds }));
       const archived = new Set(registry?.archivedSessionIds ?? []);
       const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
       let hits = new Map();
@@ -273,7 +275,7 @@ export function createDshSessions(ctx, { hidden = () => false, nativeDefaults, c
         return {
           key: `dsh:${id}`, id, provider: 'dsh', dshSessionId: id, workspaceId: workspace?.id,
           agent: isHarness(selection?.provider) ? selection.provider : 'deepseek',
-          ...(typeof selection?.model === 'string' && selection.model ? { model: selection.model } : {}),
+          ...(typeof selection?.model === 'string' && selection.model ? { model: selection.model, modelProvider: selection.provider } : {}),
           project: workspace ? { name: workspace.title, path: workspace.path } : null,
           title, cwd: item.cwd, updatedAt: item.updatedAt ?? 0,
           seq: item.seq,

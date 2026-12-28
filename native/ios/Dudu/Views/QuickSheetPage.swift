@@ -182,6 +182,43 @@ struct QuickSheetPage<Actions: View, Filters: View, Content: View, Footer: View>
 #endif
 }
 
+/// Rows a sheet folds away, as one row that opens them: 已结束 in 定时任务, 子智能体 and 后台任务.
+struct SheetFoldRow: View {
+    let icon: DuduGlyph
+    let title: String
+    let count: Int
+    let isOpen: Bool
+    let toggle: () -> Void
+
+    var body: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.2), toggle)
+        } label: {
+            HStack(spacing: 12) {
+                DuduIcon(icon, size: 18).foregroundStyle(DuduStyle.muted)
+                    .frame(width: 20, height: 20)
+                Text(title)
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(DuduStyle.ink)
+                Spacer(minLength: 8)
+                Text("\(count)")
+                    .font(.system(size: 14))
+                    .foregroundStyle(DuduStyle.muted)
+                    .monospacedDigit()
+                DuduIcon(isOpen ? .down : .right, size: 16)
+                    .foregroundStyle(DuduStyle.muted)
+            }
+            .padding(.horizontal, 16)
+            .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(DuduRowButtonStyle())
+        .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .accessibilityValue(L10n.text(isOpen ? "点按收起" : "点按展开"))
+    }
+}
+
 /// Fits the actual content, excluding the safe area that UIKit adds to a height detent.
 struct AssistantQuickSheet: View {
     @ObservedObject var state: AssistantQuickSheetState

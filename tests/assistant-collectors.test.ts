@@ -34,8 +34,8 @@ test('a collector is a name, a connector, what to collect and how often', (t) =>
   const mine: any = w.collectors.dudu.register({ id: 'alerts', name: '告警群', connector: 'lark', prompt: '看 Platform Alerts 里没恢复的告警。' });
   assert.deepEqual(w.collectors.owner.list(), {
     outcome: 'success', diagnostics: [], collectors: [
-      { id: 'at-me', name: '飞书 @我', connector: 'lark', prompt: '收集 @ 我的消息。', frequency: '15m', notify: false, source: 'owner' },
-      { id: 'alerts', name: '告警群', connector: 'lark', prompt: '看 Platform Alerts 里没恢复的告警。', frequency: null, notify: false, source: 'dudu' },
+      { id: 'at-me', name: '飞书 @我', connector: 'lark', prompt: '收集 @ 我的消息。', frequency: '15m', probe: null, notify: false, source: 'owner' },
+      { id: 'alerts', name: '告警群', connector: 'lark', prompt: '看 Platform Alerts 里没恢复的告警。', frequency: null, probe: null, notify: false, source: 'dudu' },
     ],
   });
   assert.equal(mine.outcome, 'success');
@@ -277,4 +277,25 @@ test('removing a collector tells whoever clears what it brought, once and only w
   assert.equal(collectors.dudu.remove(b.collector.id).outcome, 'success', 'the same for 嘟嘟\'s own call, and a failing hook does not bring the collector back');
   assert.deepEqual(removed, [a.collector.id, b.collector.id]);
   assert.equal((collectors.owner.list() as any).collectors.length, 0);
+});
+
+test('a collector keeps its pre-check command in a fenced block under the prompt, apart from what to collect; a command that cannot run is refused when it is changed, not when something else is', (t) => {
+  const w = world(t);
+  w.connectors.owner.add({ id: 'lark', name: '飞书', prompt: '用 lark CLI 读。' });
+  const command = 'node -e "console.log(1 | 2)"';
+  const added: any = w.collectors.owner.add({ id: 'at-me', name: '飞书 @我', connector: 'lark', prompt: '收集 @ 我的消息。', probe: command });
+  assert.equal(added.outcome, 'success', JSON.stringify(added));
+  assert.match(w.read(), /收集 @ 我的消息。\n\n```probe\nnode -e "console.log\(1 \| 2\)"\n```\n/);
+  const listed: any = w.collectors.owner.list();
+  assert.equal(listed.collectors[0].probe, command);
+  assert.equal(listed.collectors[0].prompt, '收集 @ 我的消息。', 'the command is no part of what to collect');
+  assert.equal((w.collectors.owner.update('at-me', { name: '改名' }) as any).collector.probe, command, 'an update that does not name it leaves it');
+  assert.equal((w.collectors.owner.update('at-me', { probe: '' }) as any).collector.probe, null, 'an empty one clears it');
+  assert.doesNotMatch(w.read(), /probe/);
+  const before = w.read();
+  const refused: any = w.collectors.owner.update('at-me', { probe: 'no-such-program-here --x' });
+  assert.equal(refused.outcome, 'needs_clarification');
+  assert.equal(w.read(), before);
+  writeFileSync(w.file, `${w.read().trimEnd()}\n\n\`\`\`probe\nno-such-program-here --x\n\`\`\`\n`);
+  assert.equal((w.collectors.owner.update('at-me', { name: '再改名' }) as any).outcome, 'success', 'a command that is not touched is not checked again');
 });

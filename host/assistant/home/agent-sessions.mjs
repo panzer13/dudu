@@ -82,23 +82,33 @@ const clarify = (message, next = 'Correct the input and call again.') => ({ outc
 const failure = (error, next) => ({ outcome: 'error', message: error instanceof Error ? error.message : String(error), ...(next ? { next } : {}) });
 const absolute = (path) => typeof path === 'string' && (path.startsWith('/') || /^[A-Za-z]:[\\/]/.test(path));
 
-/** The model an agent runs on: the harnesses have a route of their own; DeepSeek is whatever DSH's own default is. */
-export function modelFor(agent, catalog, wanted) {
+/**
+ * The model an agent runs on: the harnesses have a route of their own; DeepSeek is whatever DSH's own default is. One model id can be on several routes (an account and an API key): `provider` names the one that
+ * was chosen, and without it the first route that has the model is taken.
+ */
+export function modelFor(agent, catalog, wanted, provider) {
   const groups = catalog?.groups ?? [];
   const harnessRoutes = Object.values(HARNESS_ROUTES);
   const pick = (group, id) => (group?.models?.some((model) => model.id === id) ? { provider: group.id, model: id } : null);
   if (HARNESS_ROUTES[agent]) {
     const group = groups.find((candidate) => candidate.id === HARNESS_ROUTES[agent]);
-    if (!group?.models?.length) return null;
+    if (!group?.models?.length || provider && provider !== group.id) return null;
     // The harness's own default comes first in its list; Claude also has a model that is simply called "default".
     if (wanted) return pick(group, wanted);
     return pick(group, group.models[0].id);
   }
   if (agent !== 'deepseek') return null;
   const own = groups.filter((group) => !harnessRoutes.includes(group.id) && group.models?.length);
-  if (wanted) return own.map((group) => pick(group, wanted)).find(Boolean) ?? null;
+  if (wanted) return own.filter((group) => !provider || group.id === provider).map((group) => pick(group, wanted)).find(Boolean) ?? null;
   const usual = own.find((group) => group.id === catalog?.default?.provider);
   return (usual && pick(usual, catalog.default.model)) ?? (own[0] ? pick(own[0], own[0].models[0].id) : null);
+}
+
+/** What a run records of its model beside the ids: the level it is on, and the names the catalog has for the two. */
+export function shownNames(catalog, model) {
+  const entry = catalog?.groups?.find((group) => group.id === model.provider)?.models?.find((item) => item.id === model.model);
+  const effort = entry?.reasoning?.efforts?.find((item) => item.id === model.reasoningEffort);
+  return { ...(entry?.name ? { modelName: entry.name } : {}), ...(model.reasoningEffort ? { reasoningEffort: model.reasoningEffort, ...(effort?.name ? { effortName: effort.name } : {}) } : {}) };
 }
 
 /** The state of a session from what DSH says of it (the rules of host/assistant/sessions/states.mjs for a DSH session). */

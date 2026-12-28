@@ -28,6 +28,17 @@ final class SessionSubagentTests: XCTestCase {
         XCTAssertNil(children[0].elapsed(at: .now))
     }
 
+    func testOnlyWhatRunsOrWaitsForAnAnswerStaysUnfolded() throws {
+        func member(_ state: String, _ activity: String) -> String {
+            #"{"id":"\#(state)-\#(activity)","name":"","state":"\#(state)","activity":"\#(activity)","canOpen":true,"#
+                + #""session":{"id":"child","title":"","updatedAt":0,"status":"idle"}}"#
+        }
+        let members = [member("working", "running"), member("blocked", "idle"), member("completed", "completed"),
+                       member("failed", "idle"), member("idle", "idle"), member("working", "completed")]
+        let answer = try JSONDecoder().decode(SessionTeamAnswer.self, from: Data("{\"members\":[\(members.joined(separator: ","))]}".utf8))
+        XCTAssertEqual(answer.members.filter(\.isCurrent).map(\.id), ["working-running", "blocked-idle"])
+    }
+
     func testCatalogActivityAndTaskStatusAreIndependent() throws {
         let answer = try JSONDecoder().decode(SessionTeamAnswer.self, from: Data(#"""
         {"members":[

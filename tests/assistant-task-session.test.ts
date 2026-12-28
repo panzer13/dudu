@@ -17,7 +17,7 @@ function world(script: any[] = [], { hold = false, over = {} as any } = {}) {
   const agentCtxFor = () => {
     const seen: any = { registered: [] as any[], guards: [] as any[], hooks: {} as Record<string, any>, restricted: [] as any[] };
     seen.ctx = {
-      tools: { presentAs() {}, restrict: ({ allow }: any) => { seen.restricted.push(allow); return () => {}; }, guard: (fn: any) => seen.guards.push(fn), register: (tool: any) => seen.registered.push(tool) },
+      tools: { setRoot() {}, restrict: ({ allow }: any) => { seen.restricted.push(allow); return () => {}; }, guard: (fn: any) => seen.guards.push(fn), register: (tool: any) => seen.registered.push(tool) },
       systemPrompt: { suppressRuntimeContext() {}, variable() {} },
       on: (name: string, fn: any) => { seen.hooks[name] = fn; },
     };
@@ -34,8 +34,9 @@ function world(script: any[] = [], { hold = false, over = {} as any } = {}) {
     return { agent, dispose: async () => { log.disposed.push(id); } };
   };
   const ctx: any = {
+    loader: { import: async () => ({ NativeToolRegistry: class {} }) },
+    modelController: { catalog: async () => catalog },
     sessionController: {
-      modelCatalog: async () => catalog,
       prompt: async ({ sessionId, content, requestId }: any) => {
         log.prompts.push({ sessionId, text: content[0].text, requestId });
         const agent = sessions.get(sessionId);
@@ -58,7 +59,7 @@ function world(script: any[] = [], { hold = false, over = {} as any } = {}) {
     workspaceRegistry: { archiveSession: async (id: string) => { log.folded.push(id); } },
     permissionPresets: { catalog: () => ({ defaultOptions: [{ value: 'read-only' }, { value: 'danger-full-access' }] }), set: (_session: any, preset: string) => { (log as any).permission = preset; } },
     sessionProjections: { stateOf: () => undefined },
-    tools: { view: () => ({ restrictableNames: ['bash', 'read', 'web_fetch', 'not_for_dudu'] }), schemas: () => [{ name: 'bash' }, { name: 'web_fetch' }, { name: 'not_for_dudu' }] },
+    tools: { names: () => ({ restrictable: ['bash', 'read', 'web_fetch', 'not_for_dudu'] }), get: (name: string) => ({ name }) },
   };
   const assistant = { folder: '/home/dudu', settings: { value: () => ({ model: null, permission: 'danger-full-access' }) } };
   const runner = createTaskSessions({
@@ -195,4 +196,22 @@ test('shutting down stops the run in flight and says nothing in the chat for it'
   assert.deepEqual(log.cancelled, [delivered.sessionId]);
   assert.equal(log.said.length, 0);
   await assert.rejects(runner.deliver(task(), run('r2'), noop), (error: any) => error.code === 'unavailable');
+});
+
+test('a run of 嘟嘟 is on the level the task names, and a conversation it uses again takes a level that was changed', async () => {
+  const efforts = [{ id: 'high', name: 'High' }, { id: 'max', name: 'Max' }];
+  const { runner, log, ctx } = world(['a', 'b']);
+  const models = [{ id: 'flash', name: 'Flash', reasoning: { efforts, defaultEffort: 'high' } }];
+  ctx.modelController.catalog = async () => ({ groups: [{ id: 'account', models }, { id: 'key', models }] });
+  const selections: any[] = [];
+  for (const name of ['create', 'resume']) { const open = ctx.agents[name]; ctx.agents[name] = async (options: any) => { selections.push(options.agentOptions); return open(options); }; }
+  const t: any = task({ model: 'flash', modelProvider: 'key', reasoningEffort: 'max', target: { mode: 'reuse' } });
+  const records: any[] = [];
+  const keep = async (sessionId: string, record: any) => { t.sessionId = sessionId; records.push(record); };
+  await runner.deliver(t, run('r1'), keep); await runner.idle();
+  await runner.deliver({ ...t, reasoningEffort: null }, run('r2'), keep); await runner.idle();
+  assert.deepEqual(selections, [{ provider: 'key', model: 'flash', reasoningEffort: 'max' }, { provider: 'key', model: 'flash', reasoningEffort: 'high' }]);
+  assert.equal(log.resumed.length, 1, 'the same conversation');
+  assert.deepEqual([records[0].modelName, records[0].effortName], ['Flash', 'Max']);
+  await assert.rejects(runner.validate(task({ model: 'flash', modelProvider: 'gone' })), (error: any) => error.code === 'provider_unavailable');
 });

@@ -205,7 +205,7 @@ struct TaskSheet: View {
         ]
         if let project = task.project { rows.append(TaskValue(L10n.text("关联工作区"), project.name)) }
         rows.append(TaskValue(L10n.text("供应商"), task.taskAgent?.name ?? task.agent))
-        rows.append(TaskValue(L10n.text("模型"), task.model ?? L10n.text("默认模型")))
+        rows.append(TaskValue(L10n.text("模型"), task.modelText))
         return rows
     }
 
@@ -331,7 +331,7 @@ struct TaskSheet: View {
 // MARK: - The editor
 
 private enum TaskPicker: Hashable {
-    case provider, model, workspace, target, session, timezone
+    case provider, model, modelEffort, workspace, target, session, timezone
 }
 
 /// One thing to choose in a list: what it is called, a line under it, a logo, whether it can be chosen.
@@ -516,6 +516,20 @@ struct TaskEditorSheet: View {
     private var sameComputer: Bool { computerID != nil && computerID == store.activeComputer?.id }
     private var isDirty: Bool { draft != original }
     private var provider: TaskProvider? { options?.providers.first { $0.id == draft.agent } }
+    /// The models to choose from with their levels; nil from an older plugin, which sends the ids alone. A conversation that is named keeps its own level, so there is none to choose for it.
+    private var modelChoices: [IssueModelChoice]? {
+        guard let choices = provider?.modelChoices, draft.target.mode == "existing" else { return provider?.modelChoices }
+        return choices.map { var choice = $0; choice.efforts = []; choice.defaultEffort = nil; return choice }
+    }
+    private var chosenModel: IssueModelChoice? { draft.choice(in: modelChoices ?? []) }
+    private var modelName: String {
+        guard let id = draft.model else { return L10n.text("默认模型") }
+        return chosenModel?.name ?? (task?.model == id ? task?.modelName : nil) ?? id
+    }
+    private var effortName: String? {
+        guard let id = draft.reasoningEffort else { return nil }
+        return chosenModel?.efforts.first { $0.id == id }?.name ?? (task?.reasoningEffort == id ? task?.effortName : nil) ?? id
+    }
     private var canSave: Bool {
         draft.isComplete && options != nil && provider?.available != false && !isSaving && sameComputer && store.status == .connected && (task == nil || isDirty)
     }
@@ -560,7 +574,7 @@ struct TaskEditorSheet: View {
                                 .font(.system(size: 13))
                                 .foregroundStyle(DuduStyle.chatError)
                             if !failure.isEmpty {
-                                Text(failure).font(.system(size: 12)).foregroundStyle(DuduStyle.muted)
+                                Text(TaskDraft.problem(failure)).font(.system(size: 12)).foregroundStyle(DuduStyle.muted)
                             }
                         }
                         .accessibilityIdentifier("taskeditor.error")
@@ -634,7 +648,7 @@ struct TaskEditorSheet: View {
             chip(provider?.name ?? TaskAgent(id: draft.agent)?.name ?? draft.agent, identifier: "provider", picker: .provider) {
                 if let agent = TaskAgent(id: draft.agent) { TaskAgentLogo(agent: agent, size: 16) } else { DuduIcon(.model, size: 16, scalesStroke: true) }
             }
-            chip(draft.model ?? L10n.text("默认模型"), identifier: "model", picker: .model) {
+            chip(modelName, detail: effortName, identifier: "model", picker: .model) {
                 DuduIcon(.model, size: 16, scalesStroke: true)
             }
             if !draft.isDudu {
@@ -668,15 +682,15 @@ struct TaskEditorSheet: View {
     }
 
     /// A pill that opens the list of what it can be. All but 执行位置 choose among what the computer offers, so they wait for it (the new-issue sheet's pills do the same).
-    private func chip<Icon: View>(_ title: String, parent: BoardIssueParent? = nil, identifier: String, picker: TaskPicker, @ViewBuilder icon: @escaping () -> Icon) -> some View {
+    private func chip<Icon: View>(_ title: String, detail: String? = nil, parent: BoardIssueParent? = nil, identifier: String, picker: TaskPicker, @ViewBuilder icon: @escaping () -> Icon) -> some View {
         Button { choose(picker) } label: {
-            ContextChipLabel(title: title, parent: parent, maxTextWidth: 220, icon: icon)
+            ContextChipLabel(title: title, parent: parent, maxTextWidth: 220, detail: detail, icon: icon)
                 .frame(minHeight: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(DuduQuietPressStyle())
         .disabled(picker != .target && options == nil)
-        .accessibilityLabel(parent?.label(for: title) ?? title)
+        .accessibilityLabel([parent?.label(for: title) ?? title, detail].compactMap { $0 }.joined(separator: " "))
         .accessibilityIdentifier("taskeditor.\(identifier)")
     }
 
@@ -725,8 +739,22 @@ struct TaskEditorSheet: View {
                 timezoneRow
             }
             .background(DuduStyle.sheet, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            // Drawn at once like the rest of the editor; it goes only for a plugin that turns out not to take one.
+            if options == nil || options?.probe == true { probeField }
         }
         .disabled(store.status != .connected || !sameComputer)
+    }
+
+    private var probeField: some View {
+        TextField(L10n.text("预检命令，输出不变则跳过"), text: Binding(get: { draft.probe }, set: { draft.probe = TaskDraft.command($0) }))
+            .font(draft.probe.isEmpty ? .system(size: 15) : .system(size: 14, design: .monospaced))
+            .foregroundStyle(DuduStyle.ink)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .padding(.horizontal, 16)
+            .frame(minHeight: 48)
+            .background(DuduStyle.sheet, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .accessibilityIdentifier("taskeditor.probe")
     }
 
     private func ruleRow<Trailing: View>(_ label: String, @ViewBuilder trailing: () -> Trailing) -> some View {
@@ -933,6 +961,22 @@ struct TaskEditorSheet: View {
                 draft.choose(agent: id, projects: options?.projects ?? [])
                 path.removeLast()
             }
+        case .model where modelChoices != nil:
+            IssueCreationModelPicker(models: modelChoices ?? [], selection: Binding(
+                get: { chosenModel.map { IssueModelSelection(provider: $0.provider, model: $0.model, reasoningEffort: draft.reasoningEffort) } },
+                set: { draft.choose(model: $0) }
+            ), chooseEffort: { path.append(.modelEffort) }, finish: { path.removeLast() }, offersDefault: true)
+        case .modelEffort:
+            IssueChoiceList(title: chosenModel?.name ?? L10n.text("推理等级")) {
+                ForEach(chosenModel?.efforts ?? []) { effort in
+                    IssueChoiceRow(title: effort.name, selected: draft.reasoningEffort == effort.id) {
+                        EmptyView()
+                    } action: {
+                        if let choice = chosenModel { draft.choose(model: IssueModelSelection(provider: choice.provider, model: choice.model, reasoningEffort: effort.id)) }
+                        path = []
+                    }
+                }
+            }
         case .model:
             let known = provider?.models ?? []
             let models = [draft.model].compactMap { $0 }.filter { !known.contains($0) } + known
@@ -942,6 +986,7 @@ struct TaskEditorSheet: View {
                 selected: draft.model ?? "",
                 searchPrompt: L10n.text("模型")
             ) { id in
+                draft.choose(model: nil)
                 draft.model = id.isEmpty ? nil : id
                 path.removeLast()
             }
@@ -965,7 +1010,7 @@ struct TaskEditorSheet: View {
                 choices: TaskTarget.choices(for: draft.agent).map { TaskChoice(id: $0, title: TaskTarget.name($0)) },
                 selected: draft.target.mode
             ) { id in
-                if id != draft.target.mode { draft.target = TaskTarget(mode: id, sessionId: id == "existing" ? "" : nil) }
+                draft.choose(target: id)
                 path.removeLast()
             }
         case .session:
@@ -978,7 +1023,9 @@ struct TaskEditorSheet: View {
                 draft.target.sessionId = session.id
                 if let project = options?.projects.first(where: { $0.workspaceId == session.workspaceId }) { draft.project = project }
                 if let raw = session.agent { draft.agent = raw }
+                draft.choose(model: nil)
                 draft.model = session.model
+                draft.modelProvider = session.model == nil ? nil : session.modelProvider
                 path.removeLast()
             }
         case .timezone:

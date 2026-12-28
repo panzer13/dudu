@@ -272,13 +272,8 @@ fun TasksScreen(model: DuduViewModel, back: () -> Unit = model::backRoute,
             }
             taskRows(if (sessionId == null) visible else current)
             if (sessionId != null && finished.isNotEmpty()) item {
-                InsetCard(Modifier.padding(start = 18.dp, end = 18.dp, top = if (current.isEmpty()) 0.dp else 14.dp)) {
-                    Line(w("已结束"), leading = { Glyph(DuduGlyphs.check, size = 18, tint = MaterialTheme.colorScheme.onSurfaceVariant) },
-                        minHeight = 52, action = { finishedOpen = !finishedIsOpen }, trailing = {
-                            Text(finished.size.toString(), fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Glyph(if (finishedIsOpen) DuduGlyphs.down else DuduGlyphs.right, size = 16)
-                        })
-                }
+                SheetFoldRow(w("已结束"), DuduGlyphs.check, finished.size, finishedIsOpen,
+                    Modifier.padding(start = 18.dp, end = 18.dp, top = if (current.isEmpty()) 0.dp else 14.dp)) { finishedOpen = !finishedIsOpen }
             }
             if (sessionId != null && finishedIsOpen && finished.isNotEmpty()) {
                 item { Spacer(Modifier.height(10.dp)) }
@@ -317,6 +312,9 @@ fun TaskScreen(route: Route, state: UiState, model: DuduViewModel,
     var prompt by rememberSaveable { mutableStateOf("") }
     var agent by rememberSaveable { mutableStateOf("dudu") }
     var selectedModel by rememberSaveable { mutableStateOf("") }
+    // The route of the model and its thinking level, set together with it (`pick`); empty from an older plugin, which has neither.
+    var modelProvider by rememberSaveable { mutableStateOf("") }
+    var effort by rememberSaveable { mutableStateOf("") }
     var projectId by rememberSaveable { mutableStateOf("") }
     // A new task starts as 嘟嘟's does (the iPhone's `TaskDraft(options: nil)`), until what the computer offers is read.
     var mode by rememberSaveable { mutableStateOf(if (isNew) "new" else "reuse") }
@@ -330,6 +328,8 @@ fun TaskScreen(route: Route, state: UiState, model: DuduViewModel,
     var day by rememberSaveable { mutableStateOf("1") }
     var cron by rememberSaveable { mutableStateOf("0 9 * * *") }
     var weekdays by remember { mutableStateOf(setOf(1)) }
+    // The pre-check command, empty for none: the computer runs it when the task falls due, and an output that did not change skips the run.
+    var probe by rememberSaveable { mutableStateOf("") }
     var runs by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var cursor by remember { mutableStateOf<Long?>(null) }
     var historyFailed by remember { mutableStateOf(false) }
@@ -356,8 +356,10 @@ fun TaskScreen(route: Route, state: UiState, model: DuduViewModel,
     LaunchedEffect(editing, picker) {
         if (editing && picker == null && initialFocus) { titleFocus.requestFocus(); initialFocus = false }
     }
-    fun draftValues() = listOf(title, prompt, agent, selectedModel, projectId, mode, sessionId,
-        kind, time, zone, date, interval, day, cron, weekdays.sorted().joinToString(","))
+    fun pick(choice: TaskModel) { selectedModel = choice.model.orEmpty(); modelProvider = choice.provider.orEmpty(); effort = choice.effort.orEmpty() }
+    fun picked() = TaskModel(selectedModel.ifBlank { null }, modelProvider.ifBlank { null }, effort.ifBlank { null })
+    fun draftValues() = listOf(title, prompt, agent, selectedModel, modelProvider, effort, projectId, mode, sessionId,
+        kind, time, zone, date, interval, day, cron, weekdays.sorted().joinToString(","), probe)
     /** The conversations a task can go into are read when they are wanted (a task that goes into one; 关联会话 opened), never for an ordinary editor (the iPhone's `loadSessions`). */
     suspend fun loadSessions() {
         if (options.has("sessions")) return
@@ -378,13 +380,14 @@ fun TaskScreen(route: Route, state: UiState, model: DuduViewModel,
     fun seed(t: JSONObject) {
         editRevision = t.getInt("revision")
         title = t.optString("title"); prompt = t.optString("prompt"); agent = t.optString("agent")
-        selectedModel = t.nullableString("model").orEmpty(); projectId = t.optJSONObject("project")?.optString("path").orEmpty()
+        pick(TaskModel.parse(t)); projectId = t.optJSONObject("project")?.optString("path").orEmpty()
         val target = t.getJSONObject("target"); mode = target.getString("mode"); sessionId = target.optString("sessionId")
         val schedule = t.getJSONObject("schedule"); kind = schedule.getString("kind")
         zone = schedule.optString("timezone", zone); time = schedule.optString("time", "09:00")
         date = schedule.optString("date", date); interval = schedule.optString("minutes", "60")
         day = schedule.optString("day", "1"); cron = schedule.optString("expression", "0 9 * * *")
         weekdays = schedule.optJSONArray("weekdays")?.let { array -> (0 until array.length()).map(array::getInt).toSet() } ?: setOf(1)
+        probe = t.nullableString("probe").orEmpty()
         original = draftValues()
     }
     LaunchedEffect(actions.revision) { actions.run {
@@ -396,7 +399,7 @@ fun TaskScreen(route: Route, state: UiState, model: DuduViewModel,
             agent = options.rows("providers").firstOrNull { it.optBoolean("available") }?.optString("id") ?: "deepseek"
             mode = if (agent == "dudu") "new" else "reuse"
             projectId = if (agent == "dudu") "" else options.rows("projects").firstOrNull()?.optString("path").orEmpty()
-            original = listOf("", "", agent, selectedModel, projectId, mode, sessionId, "daily", "09:00", zone, LocalDate.now().toString(), "60", "1", "0 9 * * *", "1")
+            original = listOf("", "", agent, selectedModel, modelProvider, effort, projectId, mode, sessionId, "daily", "09:00", zone, LocalDate.now().toString(), "60", "1", "0 9 * * *", "1", "")
             seeded = true
         }
         if (!isNew) {
@@ -477,9 +480,11 @@ fun TaskScreen(route: Route, state: UiState, model: DuduViewModel,
             }
         }
         val fields = json("title" to title, "prompt" to prompt, "agent" to agent,
-            "model" to selectedModel.ifBlank { null },
             "project" to if (agent == "dudu") null else options.rows("projects").find { it.optString("path") == projectId },
             "target" to json("mode" to mode).apply { if (mode == "existing") put("sessionId", sessionId) }, "schedule" to schedule)
+        picked().fields().let { chosen -> chosen.keys().forEach { fields.put(it, chosen.get(it)) } }
+        // Sent only when there is one or was one: a plugin that does not know the field refuses it.
+        if (options.optBoolean("probe") && (probe.isNotBlank() || task?.nullableString("probe") != null)) fields.put("probe", probe.trim().ifEmpty { JSONObject.NULL })
         saving = true; saveFailure = null
         scope.launch {
             try {
@@ -502,6 +507,8 @@ fun TaskScreen(route: Route, state: UiState, model: DuduViewModel,
     }
     fun discard() { if (isNew || !editing) back() else { task?.let(::seed); editing = false; saveFailure = null } }
     val cancel: () -> Unit = { if (!actions.busy && !saving) { if (editing && dirty) confirmingDiscard = true else discard() } }
+    val modelChoices = remember(options, agent, mode) { TaskModel.choices(options.rows("providers").find { it.optString("id") == agent }, mode) }
+    val chosenModel = picked().among(modelChoices.orEmpty())
     val page = picker
     if (page != null && editing) {
         val projects = options.rows("projects")
@@ -512,9 +519,14 @@ fun TaskScreen(route: Route, state: UiState, model: DuduViewModel,
                 projects.find { it.nullableString("workspaceId") == session.nullableString("workspaceId") }
                     ?.let { projectId = it.getString("path") }
                 session.nullableString("agent")?.takeIf(String::isNotBlank)?.let { agent = it }
-                selectedModel = session.nullableString("model").orEmpty()
+                pick(TaskModel.parse(session))
                 picker = null
             }
+            return
+        }
+        if (page == TaskPicker.Model && modelChoices != null) {
+            TaskModelPage(modelChoices, chosenModel?.let { IssueModelSelection(it.provider, it.model, effort.ifBlank { null }) },
+                back = { picker = null }) { pick(TaskModel.of(it)) }
             return
         }
         val providers = options.rows("providers")
@@ -544,16 +556,17 @@ fun TaskScreen(route: Route, state: UiState, model: DuduViewModel,
                     // The iPhone's `TaskDraft.choose(agent:)`: the model belongs to the agent and is cleared; only a change between 嘟嘟 and an agent starts the new one's own way (嘟嘟: no
                     // workspace, a new conversation each run; an agent: the first workspace, one conversation reused), so a named conversation stays when one agent replaces another.
                     val wasDudu = agent == "dudu"
-                    agent = value; selectedModel = ""
+                    agent = value; pick(TaskModel())
                     if (wasDudu != (value == "dudu")) {
                         sessionId = ""
                         if (value == "dudu") { mode = "new"; projectId = "" }
                         else { mode = "reuse"; projectId = projects.firstOrNull()?.optString("path").orEmpty() }
                     }
                 }
-                TaskPicker.Model -> selectedModel = value
+                TaskPicker.Model -> pick(TaskModel(value.ifBlank { null }))
                 TaskPicker.Workspace -> { if (projectId != value) sessionId = ""; projectId = value }
-                TaskPicker.Target -> { if (mode != value) sessionId = ""; mode = value }
+                // A conversation that is named keeps its own level, as its model.
+                TaskPicker.Target -> { if (mode != value) sessionId = ""; mode = value; if (value == "existing") effort = "" }
                 TaskPicker.Session -> error("关联会话 renders TaskSessionPage, above")
                 TaskPicker.Timezone -> zone = value
             }
@@ -579,8 +592,11 @@ fun TaskScreen(route: Route, state: UiState, model: DuduViewModel,
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             IssueChip(providers.find { it.optString("id") == agent }?.optString("name") ?: w("嘟嘟"),
                 ready, "task-provider", icon = { AgentLogo(agent, 16) }) { choose(TaskPicker.Provider) }
-            IssueChip(selectedModel.ifBlank { w("默认模型") }, ready, "task-model",
-                icon = { Glyph(DuduGlyphs.model, size = 16) }) { choose(TaskPicker.Model) }
+            val stored = task?.takeIf { it.nullableString("model") == selectedModel }
+            IssueChip(if (selectedModel.isBlank()) w("默认模型") else chosenModel?.name ?: stored?.nullableString("modelName") ?: selectedModel, ready, "task-model",
+                icon = { Glyph(DuduGlyphs.model, size = 16) },
+                detail = effort.ifBlank { null }?.let { id -> chosenModel?.efforts?.find { it.first == id }?.second
+                    ?: stored?.takeIf { it.nullableString("reasoningEffort") == id }?.nullableString("effortName") ?: id }) { choose(TaskPicker.Model) }
             if (agent != "dudu") IssueChip(options.rows("projects").find { it.optString("path") == projectId }?.optString("name")
                 ?: w("关联工作区"), ready, icon = { Glyph(DuduGlyphs.workspace, size = 16) }) { choose(TaskPicker.Workspace) }
             IssueChip(taskTargetName(mode), ready,
@@ -596,9 +612,9 @@ fun TaskScreen(route: Route, state: UiState, model: DuduViewModel,
             Text(w("运行时间"), fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             // The rule in one card, the iPhone's order: the kind, the time (not for an interval or an expression), the date, the day of the month, the days of the week, the minutes, the expression,
             // and the time zone.
-            InsetCard {
             // The rule is the app's own values: it can be set while the computer's choices are still being read (a new task).
             val free = !saving && (!actions.busy || isNew && loadingOptions)
+            InsetCard {
             Choice(w("规则"), scheduleKind(kind), listOf("daily", "workdays", "weekly", "monthly", "interval", "once", "cron")
                 .map { it to scheduleKind(it) }, free, prominentLabel = true) { kind = it }
             if (kind !in listOf("interval", "cron")) { TaskRuleDivider(); TaskRuleButton(w("运行时间"), time, "task-time", free) { choosingTime = true } }
@@ -616,10 +632,16 @@ fun TaskScreen(route: Route, state: UiState, model: DuduViewModel,
                 Glyph(DuduGlyphs.right, size = 16, tint = MaterialTheme.colorScheme.onSurfaceVariant)
             })
             }
+            // Drawn at once like the rest of the editor; it goes only for a plugin that turns out not to take one.
+            if (!options.has("providers") || options.optBoolean("probe")) TaskProbeField(probe, free) { probe = it }
             saveFailure?.let { code ->
                 Column(Modifier.testTag("task-save-error"), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(w("更改没能保存"), fontSize = 13.sp, color = Color(0xFFEC1313))
-                    if (code.isNotEmpty()) Text(code, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (code.isNotEmpty()) Text(when (code) {
+                        "probe_missing" -> w("预检命令无法运行。")
+                        "probe_quote" -> w("预检命令中的引号未闭合。")
+                        else -> code
+                    }, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         } else {
@@ -727,7 +749,7 @@ private fun TaskDetail(task: JSONObject?, runs: List<JSONObject>, historyFailed:
                 w("执行位置") to taskTargetName(task.optJSONObject("target")?.optString("mode").orEmpty())) +
                 listOfNotNull(task.optJSONObject("project")?.let { w("关联工作区") to it.optString("name") }) +
                 listOf(w("供应商") to (options.rows("providers").find { it.optString("id") == task.optString("agent") }?.optString("name") ?: task.optString("agent")),
-                    w("模型") to (task.nullableString("model") ?: w("默认模型")))
+                    w("模型") to (TaskModel.text(task) ?: w("默认模型")))
             TaskSection(w("规则")) {
                 values.forEachIndexed { index, (name, value) ->
                     if (index > 0) TaskRuleDivider()
@@ -940,6 +962,23 @@ private fun TaskRuleInput(label: String, value: String, enabled: Boolean, change
                 }
             })
     }
+}
+
+/** The pre-check command under the rule, as the iPhone's `probeField`: one line on the title's grey, monospace once something is typed. */
+@Composable
+private fun TaskProbeField(value: String, enabled: Boolean, changed: (String) -> Unit) {
+    val placeholder = w("预检命令，输出不变则跳过")
+    BasicTextField(value, changed, Modifier.fillMaxWidth().testTag("task-probe"), enabled = enabled, singleLine = true,
+        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(autoCorrectEnabled = false,
+            capitalization = androidx.compose.ui.text.input.KeyboardCapitalization.None),
+        textStyle = MaterialTheme.typography.bodyLarge.copy(fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurface,
+            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace),
+        cursorBrush = androidx.compose.ui.graphics.SolidColor(DuduStyle.blue), decorationBox = { inner ->
+            Box(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer, RoundedCornerShape(16.dp)).padding(16.dp)) {
+                if (value.isEmpty()) Text(placeholder, fontSize = 16.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                inner()
+            }
+        })
 }
 
 @Composable

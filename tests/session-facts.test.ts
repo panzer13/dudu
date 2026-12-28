@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createSessionFacts, sessionFacts } from '../host/assistant/home/session-facts.mjs';
 import { createCachedContentIndex } from '../host/providers/native/cached-content-index.mjs';
+import { storageWitnessOf } from '../host/session-storage-witness.mjs';
 
 const header = { id: 'one', version: 4, cwd: '/work', createdAt: 1 };
 const message = (type: string, seq: number, text: string) => ({
@@ -93,6 +94,16 @@ test('live session facts scan from the tail and use ranged reads for the newest 
     assert.deepEqual(result.lastTurn, { last: 'answer', at: 300, ending: 'Latest answer' });
     assert.equal(offsets[0], 172, 'only the newest page is read once it contains every required fact');
   } finally { await facts.close(); await cache.close(); }
+});
+
+test('a saved witness still fits after a restart of the Mac gave the volume another device number, and no longer once the journal changed', () => {
+  const snapshot = { header, location: { kind: 'jsonl', path: '/sessions/one/session.v4.jsonl.zstd' } };
+  const file = { dev: 16777233n, ino: 7n, size: 100n, mtimeNs: 1n, ctimeNs: 2n, birthtimeNs: 3n };
+  const saved = storageWitnessOf(snapshot, file);
+  assert.equal(storageWitnessOf(snapshot, { ...file, dev: 16777232n }), saved);
+  for (const change of [{ ino: 8n }, { size: 101n }, { mtimeNs: 9n }, { ctimeNs: 9n }, { birthtimeNs: 9n }]) {
+    assert.notEqual(storageWitnessOf(snapshot, { ...file, ...change }), saved);
+  }
 });
 
 test('exact session facts survive restart, share one cold read, and invalidate on either revision or lifecycle changes', async (t) => {

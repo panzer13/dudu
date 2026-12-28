@@ -158,7 +158,7 @@ const FIELDS = {
     state: { status: true, code: true, url: true, command: true, install: true, login: true, message: true }, about: { kind: true, host: true, tools: true, command: true, text: true } },
   attempts: { id: true, from: true, status: true, message: true, at: true } },
   'connectors/recognize': { kind: true, count: true, auth: true, name: true },
-  'collectors/list': { collectors: { id: true, name: true, connector: true, frequency: true, prompt: true, notify: true } },
+  'collectors/list': { collectors: { id: true, name: true, connector: true, frequency: true, probe: true, prompt: true, notify: true } },
   'dispatch/state': { collectors: { id: true, lastRead: { at: true, ok: true, items: true } } },
   'rules/get': { projectFolder: true, rules: Object.fromEntries(Object.keys(RULE_TITLES).map((name) => [name, true])) },
   'memory/records': { records: { id: true, text: true, file: true, since: true, status: true } },
@@ -495,6 +495,8 @@ export function createNativeSettings({ call }) {
   }
 
   // --- 收集器 -----------------------------------------------------------------------------------------------------------------------------
+  // Why a pre-check command was not saved, in the words the phone shows (the plugin's own messages are English).
+  const PROBE_PROBLEMS = { 'The pre-check command cannot run.': '预检命令无法运行。', 'The pre-check command has a quote that is not closed.': '预检命令中的引号未闭合。' };
   async function collectors(target, context = {}) {
     const form = /^(?:edit:|add$)/u.test(target ?? '');
     const [state, access, collected] = await Promise.all([ask('collectors/list'), ask('connectors/list'), form ? {} : ask('dispatch/state').catch(() => ({}))]);
@@ -509,6 +511,7 @@ export function createNativeSettings({ call }) {
           options: available.map((entry) => ({ id: entry.id, title: entry.name, subtitle: KIND_WORDS[entry.kind] })) },
         { id: 'frequency', kind: 'field', key: 'frequency', title: nativeText('频率，如 30m、2h、1d，或 cron'), value: collector?.frequency ?? '', placeholder: nativeText('频率，如 30m、2h、1d，或 cron'), mono: true },
         { id: 'common', kind: 'choice', key: 'common', title: nativeText('常用频率'), selected: '', options: [{ id: '', title: '—' }, ...PRESETS.map((preset) => ({ id: preset, title: PRESET_WORDS[preset], subtitle: preset }))] },
+        { id: 'probe', kind: 'field', key: 'probe', title: nativeText('预检命令，输出不变则跳过'), value: collector?.probe ?? '', placeholder: nativeText('预检命令，输出不变则跳过'), mono: true },
         { id: 'prompt', kind: 'field', key: 'prompt', title: nativeText('收集什么'), value: collector?.prompt ?? '', placeholder: nativeText('收集什么'), multiline: true },
       ] },
       // The delete is on the page of the collector too, not only a swipe or a long press away (owner, 2026-11-21).
@@ -544,9 +547,11 @@ export function createNativeSettings({ call }) {
     }
     if (name === 'save') {
       const fields = { name: text(values?.name, 100).trim(), connector: text(values?.connector, 200), frequency: (text(values?.frequency, 100).trim() || text(values?.common, 100)).trim(), prompt: text(values?.prompt).trim() };
+      // The pre-check command is saved only by a phone that has the field (a released one sends none and leaves it as it is); an empty one clears it.
+      if (typeof values?.probe === 'string') fields.probe = text(values.probe, 2000).trim();
       if (!fields.name || !fields.connector || !fields.prompt) return { outcome: 'error', message: nativeText(FAILED) };
       const answer = args?.id ? await ask('collectors/update', { id: text(args.id, 200), ...fields }) : await ask('collectors/add', fields);
-      return ok(answer) ? { outcome: 'success', back: true } : { outcome: 'error', message: text(answer.message, 300) || nativeText(FAILED) };
+      return ok(answer) ? { outcome: 'success', back: true } : { outcome: 'error', message: PROBE_PROBLEMS[answer.message] ? nativeText(PROBE_PROBLEMS[answer.message]) : text(answer.message, 300) || nativeText(FAILED) };
     }
     if (name === 'remove') {
       const list = await ask('collectors/list');
