@@ -485,6 +485,8 @@ fun TaskScreen(route: Route, state: UiState, model: DuduViewModel,
         picked().fields().let { chosen -> chosen.keys().forEach { fields.put(it, chosen.get(it)) } }
         // Sent only when there is one or was one: a plugin that does not know the field refuses it.
         if (options.optBoolean("probe") && (probe.isNotBlank() || task?.nullableString("probe") != null)) fields.put("probe", probe.trim().ifEmpty { JSONObject.NULL })
+        // The answer to a save that is refused is under the last field, where the keyboard would cover it.
+        focus.clearFocus()
         saving = true; saveFailure = null
         scope.launch {
             try {
