@@ -1,4 +1,6 @@
-import { initialTaskState, reduceTaskState } from './oar-runtimes.mjs';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { awaitIdle, initialTaskState, reduceTaskState, userQuestionOf } from './oar-runtimes.mjs';
+import { answerNativeQuestion, NOT_RUNNING } from './question-tools.mjs';
 
 const active = (task) => ['pending', 'running', 'paused'].includes(task.status);
 const monitor = (task) => /monitor/i.test(task.nativeType ?? '');
@@ -22,12 +24,16 @@ export class OarResident {
     this.state.tasks = new Map(observedSubagents.map((task) => [task.taskId, { ...task, taskType: 'agent', status: 'stopped' }]));
     this.available = true;
     this.idle = false;
+    this.stoppedAt = undefined;
+    this.questions = new Map(); // request id -> what takes its card away
     const dormant = new Set(observedSubagents.map((task) => task.taskId));
     const commands = new Set();
     this.unsubscribe = session.rawEvents((record) => {
       const backgroundBefore = this.backgroundActive;
       this.seq = record.seq;
       const events = record.kind === 'frame' ? record.body?.events ?? [] : [];
+      if (record.kind === 'request' && record.direction === 'toApp') this.answerQuestion(record).catch(() => { /* the process is gone, and its question with it */ });
+      for (const event of events) if (event.kind === 'app_request_cancelled') this.questions.get(event.requestId)?.abort();
       // Codex announces commands before they yield a background terminal. Observe the native list during that
       // interval too: waiting for the first known task would postpone discovery until the root turn ended.
       let commandEnded = false;
@@ -51,7 +57,10 @@ export class OarResident {
       this.state = reduceTaskState(this.state, { ...record, sessionId: record.sessionId ?? session.id, agentPath: record.agentPath ?? [] });
       const exited = record.kind === 'response' && record.body?.kind === 'exited'
         && (record.sessionId === undefined || record.sessionId === session.id) && (record.agentPath?.length ?? 0) === 0;
-      if (exited) this.available = false;
+      if (exited) {
+        this.available = false;
+        this.withdrawQuestions();
+      }
       // A native child's output belongs to the process, not to whichever parent turn is currently reading.
       this.onRecord?.(record, session.id);
       this.team?.record(record, session.id, this.state.tasks);
@@ -88,7 +97,25 @@ export class OarResident {
 
   /** The process still works on its own: background work, its follow-up window, or a native turn that runs on after DSH's turn ended. It keeps an idle issue awake (deep sleep waits for it). */
   get working() {
-    return this.available && (this.backgroundActive || Boolean(this.followUp) || this.idle && this.session.status?.().value.kind === 'running');
+    return this.available && (this.backgroundActive || Boolean(this.followUp) || this.idle && this.#nativeTurn);
+  }
+
+  /** What the harness asks its person with its own tool (OAR's `userQuestions: 'host'`): `ask` puts it on DSH's card, and the answer goes back into the harness's call. */
+  async answerQuestion(record) {
+    const prompt = this.session.answerQuestion ? userQuestionOf(record.body?.type, record.body?.native) : null;
+    if (!prompt) return;
+    const withdrawn = new AbortController();
+    this.questions.set(record.id, withdrawn);
+    const answer = this.idle || !this.ask ? { kind: 'declined', reason: NOT_RUNNING } : await answerNativeQuestion(this.ask, prompt, withdrawn.signal);
+    this.questions.delete(record.id);
+    if (withdrawn.signal.aborted) return;
+    const outcome = await this.session.answerQuestion(record.id, answer);
+    // An answer the harness's question does not allow leaves it waiting: it is told so instead.
+    if (outcome.kind === 'rejected' && outcome.code === 'unsupported') await this.session.answerQuestion(record.id, { kind: 'declined', reason: outcome.reason });
+  }
+
+  withdrawQuestions() {
+    for (const withdrawn of this.questions.values()) withdrawn.abort();
   }
 
   beginFollowUp(delay) {
@@ -124,6 +151,19 @@ export class OarResident {
 
   resumeTurn() {
     this.idle = false;
+    this.stoppedAt = undefined;
+  }
+
+  /** A stop is accepted before the stopped turn has ended: what settles at that end (or the process's), so that the next message is not taken for a part of it. */
+  async stopSettled(restMs = 0) {
+    if (this.stoppedAt === undefined) return;
+    if (this.#nativeTurn) await awaitIdle(this.session);
+    const rest = this.stoppedAt + restMs - Date.now();
+    if (rest > 0) await sleep(rest);
+  }
+
+  get #nativeTurn() {
+    return this.session.status?.().value.kind === 'running';
   }
 
   close({ retryable = false } = {}) {
@@ -131,6 +171,7 @@ export class OarResident {
       clearInterval(this.timer);
       this.timer = undefined;
       this.endFollowUp();
+      this.withdrawQuestions();
       this.available = false;
       // Keep the observer until the actual exit; OAR settles unfinished native tasks as stopped/failed there.
       try { await this.session.dispose(); }

@@ -1,8 +1,8 @@
 --- a/dist/runtimes/codex/session.js
 +++ b/dist/runtimes/codex/session.js
-@@ -286,6 +286,18 @@
-                 }),
-             } : {}),
+@@ -390,6 +390,18 @@
+             ...(options.goals === true ? { goal: codexGoalControl(kernel, client, threadId) } : {}),
+             capabilities,
              compact: compaction.compact,
 +            // Dudu extension (T3 Code's Codex history injection): thread/inject_items appends Responses API items to the thread
 +            // without starting a turn. False when this codex does not know the method (-32601), before any history changed.
@@ -16,6 +16,6 @@
 +                    throw error;
 +                }
 +            },
-             prompt: via(turnProcesses.prompting(promptPlan)),
-             steer: via(steerPlan),
-             queue: via(queuePlan),
+             prompt: async (input, inputOptions) => { const result = await promptDispatch(input, inputOptions); if (result.response.body.kind !== "accepted") {
+                 ephemeralQueue?.drain();
+             } return result; },

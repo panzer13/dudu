@@ -1,0 +1,86 @@
+// Claude's own question tool, through the actual installed Claude CLI in an isolated home and the card DSH shows; only the model and the person are scripted.
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { claudeRuntime } from '@dudu/oar-adapter';
+import { createNativeQuestions } from '../host/native-questions.mjs';
+import { createSessionTools } from '../host/providers/cron-tools.mjs';
+import { createClaudeProvider } from '../host/providers/drivers/claude.mjs';
+import { startMockModel } from './e2e/mock-model.mjs';
+
+const OWN = 'AskUserQuestion';
+const OURS = 'mcp__dudu__ask_user_question';
+const question = {
+  question: 'Which colour?', header: 'Colour', multiSelect: false,
+  options: [{ label: 'Red', description: 'Warm' }, { label: 'Blue', description: 'Cold' }],
+};
+
+test('Claude asks with its own tool: the card gets the question, the answer goes back into the call, a stop takes the card away, and a read-only session keeps the host\'s tool', { timeout: 60000 }, async t => {
+  const home = await mkdtemp(join(tmpdir(), 'dudu-claude-questions-'));
+  const model = await startMockModel();
+  let listener: any;
+  const cards = createNativeQuestions({ events: { on(_name: string, callback: any) { listener = callback; return () => {}; } } });
+  const tools = createSessionTools({
+    question: {
+      schema: () => ({ parameters: { type: 'object', properties: { questions: { type: 'array', items: { type: 'object' } } } } }),
+      ask: (request: any) => listener(request, () => new Promise(() => {})),
+    },
+  });
+  let handle: any;
+  t.after(async () => {
+    try { await handle?.close(); }
+    finally {
+      await tools.close();
+      cards.close();
+      await model.stop();
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+  let shown = Promise.withResolvers<any>();
+  cards.watch('a', undefined, () => { const [card] = cards.list('a'); if (card) shown.resolve(card); });
+  const driver = createClaudeProvider().create({
+    installation: await claudeRuntime.installation() as any,
+    env: () => ({
+      HOME: home, ANTHROPIC_API_KEY: 'dudu-e2e-key', ANTHROPIC_BASE_URL: model.url.replace(/\/v1$/, ''),
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_TELEMETRY: '1', ENABLE_TOOL_SEARCH: 'false',
+    }),
+  } as any);
+  const turn = async (prompt: string, permission: string) => {
+    shown = Promise.withResolvers<any>();
+    const stop = new AbortController();
+    const hostTools = await tools.forSession('a', 'claude', { agent: { id: 'a', session: { id: 'a' } }, signal: stop.signal });
+    handle = await driver.start({ prompt, cwd: home, model: 'sonnet', permission, signal: stop.signal, hostTools, previous: handle, resume: handle?.nativeSessionId, onTasks: () => {} } as any);
+    const events = (async () => { const all: any[] = []; for await (const event of handle.events) all.push(event); return all; })();
+    return { events, stop };
+  };
+  const asks = { calls: [{ name: OWN, arguments: { questions: [question] } }], say: 'Thanks.' };
+
+  model.anthropicReplies = [asks];
+  const first = await turn('Let me choose.', 'danger-full-access');
+  const card = await shown.promise;
+  assert.deepEqual(card.questions, [{ id: 'q1', question: 'Which colour?', header: 'Colour', options: question.options, multiSelect: false }]);
+  cards.answer('a', card.callId, [{ id: 'q1', selected: ['Blue'] }]);
+  const events = await first.events;
+  assert.deepEqual(events.filter(event => event.type === 'tool-call').map(event => event.name), [OWN]);
+  const result = events.find(event => event.type === 'tool-result');
+  assert.equal(result.isError, false);
+  assert.match(result.output, /Which colour\?.*Blue/s);
+  assert.equal(events.at(-1).ok, true);
+  const offered = model.requests.find(request => request.tools.includes(OWN))!.tools;
+  assert.ok(!offered.includes(OURS), 'one question tool, not two');
+
+  const second = await turn('Let me choose again.', 'danger-full-access');
+  await shown.promise;
+  second.stop.abort(new Error('stopped'));
+  assert.equal((await second.events).at(-1).error.code, 'ABORTED');
+  assert.deepEqual(cards.list('a'), [], 'a stopped question leaves no card');
+
+  model.requests.length = 0;
+  model.anthropicReplies = [{ say: 'Read only.' }];
+  const third = await turn('Look around.', 'read-only');
+  assert.equal((await third.events).at(-1).ok, true);
+  const readOnly = model.requests.find(request => request.tools.includes('Read'))!.tools;
+  assert.ok(readOnly.includes(OURS) && !readOnly.includes(OWN));
+});

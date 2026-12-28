@@ -1,6 +1,6 @@
 --- a/dist/runtimes/claude/launch.js
 +++ b/dist/runtimes/claude/launch.js
-@@ -45,6 +45,7 @@
+@@ -74,6 +74,7 @@
          // On Windows an npm .cmd wrapper can exit while native claude keeps
          // the provider request and stdio alive. Teardown must reach both.
          killTree: true,
@@ -134,16 +134,9 @@
      readonly cwd?: string;
      readonly env?: NodeJS.ProcessEnv;
      /**
-@@ -79,4 +81,4 @@
-  * Line parsing is attached lazily; protocol SDKs can consume the raw streams.
-  */
- export declare function spawnLineProcess(command: string, args: readonly string[], options?: LineProcessOptions): LineProcess;
--//# sourceMappingURL=process.d.ts.map
-\ No newline at end of file
-+//# sourceMappingURL=process.d.ts.map
 --- a/dist/shared/executable/process.js
 +++ b/dist/shared/executable/process.js
-@@ -8,6 +8,7 @@
+@@ -11,6 +11,7 @@
  import { processShutdown } from "./process-shutdown.js";
  import { OWN_PROCESS_GROUP } from "./process-signals.js";
  import { windowsSpawnTarget } from "./windows-shim.js";
@@ -151,7 +144,7 @@
  import { prepareProcessTable, processTablePreparation } from "./process-table-preparation.js";
  export { trackOwnedProcess } from "./ownership.js";
  export { killGraceMs, KILL_GRACE_MS, killProcessTree, signalProcessGroup, OWN_PROCESS_GROUP } from "./process-signals.js";
-@@ -64,7 +65,21 @@
+@@ -87,7 +88,21 @@
          }
          return exitCode;
      })();
@@ -174,10 +167,3 @@
          spawnOk();
          if (options.killTree === true) {
              prepareProcessTable();
-@@ -148,4 +163,4 @@
-         kill: () => { shutdown.stop(); },
-     };
- }
--//# sourceMappingURL=process.js.map
-\ No newline at end of file
-+//# sourceMappingURL=process.js.map

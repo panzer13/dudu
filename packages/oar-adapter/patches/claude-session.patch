@@ -1,6 +1,39 @@
+--- a/dist/runtimes/claude/compaction.js
++++ b/dist/runtimes/claude/compaction.js
+@@ -2,6 +2,10 @@
+ import { asRecord } from "../../shared/json.js";
+ import { claudeControlResponseId } from "./effort.js";
+ export const CLAUDE_COMPACTION_BUSY = "Wait until the session is idle: a queued /compact can be reinterpreted as a project or user command before execution";
++function builtinCompact(commands) {
++    return Array.isArray(commands) && commands.some((value) => { const command = asRecord(value); return command?.name === "compact" && command.builtin === true; })
++        && !commands.some((value) => { const command = asRecord(value); return command?.name === "compact" && command.builtin !== true; });
++}
+ /** Command provenance is read in this process. Initialize also carries private account fields. */
+ export function claudeCompaction(child) {
+     let revision = 0;
+@@ -9,7 +13,8 @@
+     let pending = null;
+     return {
+         consume(message) {
+-            if (message.type === "system" && message.subtype === "commands_changed") {
++            if (message.type === "system" && message.subtype === "commands_changed" && !builtinCompact(message.commands)) {
++                // Claude pushes the full catalog for any skill reload. Only loss of builtin compact provenance invalidates this operation.
+                 revision += 1;
+             }
+             const id = claudeControlResponseId(message);
+@@ -17,8 +22,7 @@
+                 const response = asRecord(message.response);
+                 const commands = asRecord(response?.response)?.commands;
+                 pending.resolve(response?.subtype !== "success" ? { error: "unavailable" } : {
+-                    builtin: Array.isArray(commands) && commands.some((value) => { const command = asRecord(value); return command?.name === "compact" && command.builtin === true; })
+-                        && !commands.some((value) => { const command = asRecord(value); return command?.name === "compact" && command.builtin !== true; }),
++                    builtin: builtinCompact(commands),
+                     revision,
+                 });
+             }
 --- a/dist/runtimes/claude/open-settings.js
 +++ b/dist/runtimes/claude/open-settings.js
-@@ -69,7 +69,9 @@ export function claudeOpenSettings(child, limits = claudeOpenLimits) {
+@@ -97,7 +97,9 @@
                  resolve(exitError(method));
              }
              else {
@@ -10,96 +43,92 @@
 +                } })}\n`);
              }
              const answer = await promise;
-             const refusal = refusalFor(answer, option, requested, options);
-@@ -159,4 +161,4 @@ export function claudeOpenSettings(child, limits = claudeOpenLimits) {
-         },
-     };
- }
--//# sourceMappingURL=open-settings.js.map
-\ No newline at end of file
-+//# sourceMappingURL=open-settings.js.map
+             const reported = asRecord(asRecord(asRecord(answer)?.response)?.response);
+@@ -220,7 +222,10 @@
+                     }
+                 }
+                 const answer = await promise;
+-                const refusal = claudeForkIdRefusal(expected, answer, options.fork === undefined ? "resume" : "fork");
++                // Dudu: a Claude that predates get_status refuses the request. A plain resume then goes on as it did before this check existed;
++                // a fork, a timeout or another session's id still fails.
++                const unknown = options.fork === undefined && !(answer instanceof Error) && asRecord(answer.response)?.subtype === "error";
++                const refusal = unknown ? null : claudeForkIdRefusal(expected, answer, options.fork === undefined ? "resume" : "fork");
+                 if (refusal !== null) {
+                     const native = failureNative(answer);
+                     const cause = native === undefined ? undefined : nativeErrorCause("get_status", native, redact);
 --- a/dist/runtimes/claude/session.js
 +++ b/dist/runtimes/claude/session.js
-@@ -5,36 +5,58 @@ import { streamJsonSession } from "../../shared/stream-json/session.js";
- import { claudeOpenSettings } from "./open-settings.js";
+@@ -11,6 +11,7 @@
+ import { closeLineProcess } from "../../shared/executable/close.js";
  import { claudeContextBreakdownReader } from "./context-breakdown.js";
  import { launchClaude } from "./launch.js";
 +import { claudeTaskControls } from "./task-controls.js";
  import { claudeProjectionProfile, claudeUsageBaselined, initialClaudeProjection, resumedClaudeProjection } from "./projection.js";
- /** Claude owns launch flags, private account/settings readbacks and usage baselines. */
- export const claudeSession = withSessionCredentials(async (installation, options, credentials) => {
-     if (installation.via !== "executable") {
+ import { claudeApprovalRefusal } from "./options.js";
+ import { createStreamJsonApprovals } from "../../shared/stream-json/approvals.js";
+@@ -28,6 +29,7 @@
          throw new Error("The claude session adapter needs an executable installation");
      }
+     refuseSessionOptions({ ...claudeUserQuestionRefusal(installation.version), ...claudeApprovalRefusal(installation.version) }, options);
 +    options.openSignal?.throwIfAborted();
-     const sessionId = options.resume ?? randomUUID();
-     const child = await launchClaude(installation.command, sessionId, options);
+     // A fork (SessionOptions.fork) runs under a new id OAR assigns, like a new session.
+     const sessionId = options.fork === undefined ? options.resume ?? globalThis.crypto.randomUUID() : globalThis.crypto.randomUUID();
+     const requests = await openClaudeModelRequests(sessionId, options, installation.version);
+@@ -35,9 +37,16 @@
+     if (requests !== undefined) {
+         child.onExit(requests.remove);
+     }
 +    // Before the Session exists, cancellation still belongs to this OAR process owner.
 +    const cancelOpening = () => { child.kill(); };
 +    options.openSignal?.addEventListener("abort", cancelOpening, { once: true });
-+    if (options.openSignal?.aborted) cancelOpening();
++    if (options.openSignal?.aborted) {
++        cancelOpening();
++    }
      const readback = claudeOpenSettings(child);
      const contextBreakdown = claudeContextBreakdownReader(child);
      const compaction = claudeCompaction(child);
--    return streamJsonSession(child, sessionId, credentials, {
--        projection: claudeProjectionProfile,
--        initial: options.resume === undefined ? initialClaudeProjection : resumedClaudeProjection,
--        capabilities: { queue: { durable: false }, attribution: "attributed", images: true },
--        steer: true,
--        stopTask: (taskId) => ({ subtype: "stop_task", task_id: taskId }),
--        compaction: { busyReason: CLAUDE_COMPACTION_BUSY, create: compaction.create },
--        cancelQueuedCapability: "interrupt_cancel_queued_v1",
--        consume: (message) => readback.consume(message) || contextBreakdown.consume(message) || compaction.consume(message),
--        open: async (projection) => {
--            await readback.confirm(options);
--            if (options.resume !== undefined) {
--                projection.replace(claudeUsageBaselined(projection.current(), await readback.usageBaseline()));
--            }
--        },
--        exited: (code) => { readback.exited(code); contextBreakdown.exited(); compaction.close(); },
--        disposing: () => { contextBreakdown.exited(); compaction.close(); },
--        contextBreakdown: contextBreakdown.read,
--        // Preserve Claude's existing behavior: permissions are recorded, not answered.
--    });
 +    const tasks = claudeTaskControls(child, options);
-+    try {
-+        const session = await streamJsonSession(child, sessionId, credentials, {
-+            projection: claudeProjectionProfile,
-+            initial: options.resume === undefined ? initialClaudeProjection : resumedClaudeProjection,
-+            capabilities: { queue: { durable: false }, attribution: "attributed", images: true },
-+            steer: true,
-+            stopTask: (taskId) => ({ subtype: "stop_task", task_id: taskId }),
-+            compaction: { busyReason: CLAUDE_COMPACTION_BUSY, create: compaction.create },
-+            cancelQueuedCapability: "interrupt_cancel_queued_v1",
-+            controls: (kernel) => tasks.attach(kernel),
-+            consume: (message) => tasks.consume(message) || readback.consume(message) || contextBreakdown.consume(message) || compaction.consume(message),
-+            open: async (projection) => {
-+                await readback.confirm(options);
-+                await tasks.initialize();
-+                if (options.resume !== undefined) {
-+                    projection.replace(claudeUsageBaselined(projection.current(), await readback.usageBaseline()));
-+                }
-+            },
-+            exited: (code) => { tasks.exited(); readback.exited(code); contextBreakdown.exited(); compaction.close(); },
-+            disposing: () => { contextBreakdown.exited(); compaction.close(); },
-+            contextBreakdown: contextBreakdown.read,
-+            // Preserve Claude's existing behavior: permissions are recorded, not answered.
-+        });
-+        options.openSignal?.throwIfAborted();
-+        return session;
-+    }
-+    catch (error) {
+     const session = await streamJsonSession(child, sessionId, credentials, {
+         projection: claudeProjectionProfile,
+         initial: options.resume === undefined ? initialClaudeProjection : resumedClaudeProjection,
+@@ -49,11 +58,13 @@
+         cancelQueuedCapability: "interrupt_cancel_queued_v1",
+         consume: (message) => {
+             requests?.observe(message);
+-            return readback.consume(message) || contextBreakdown.consume(message) || compaction.consume(message);
++            return tasks.consume(message) || readback.consume(message) || contextBreakdown.consume(message) || compaction.consume(message);
+         },
++        controls: (kernel) => tasks.attach(kernel),
+         ...(requests === undefined ? {} : { lastModelRequest: requests.read }),
+         open: async (projection) => {
+             const settingsAnswer = await readback.confirm(options, requests);
++            await tasks.initialize();
+             // Both a plain resume (which Claude can otherwise resolve by --name title
+             // to a different session's UUID) and a fork must run under sessionId.
+             if (options.resume !== undefined) {
+@@ -74,7 +85,7 @@
+                 return result;
+             },
+         } : {}),
+-        exited: (code) => { readback.exited(code); contextBreakdown.exited(); compaction.close(); },
++        exited: (code) => { tasks.exited(); readback.exited(code); contextBreakdown.exited(); compaction.close(); },
+         disposing: () => { readback.disposing(); requests?.close(); contextBreakdown.exited(); compaction.close(); },
+         contextBreakdown: contextBreakdown.read,
+         ...(options.approvals === "host" ? { createApprovals: createStreamJsonApprovals("Claude") } : {}),
+@@ -91,7 +102,12 @@
+             ? (type, requestId) => type === "can_use_tool" ? claudePermissionDenial(requestId) : claudeAppRequestResponse(type, requestId)
+             : claudeAppRequestResponse,
+         ...(options.userQuestions === "host" ? { questionReply: claudeQuestionReply } : {}),
+-    });
++    }).then((opened) => { options.openSignal?.throwIfAborted(); return opened; }).catch(async (error) => {
 +        child.kill();
 +        await child.exited;
 +        options.openSignal?.throwIfAborted();
 +        throw error;
-+    }
-+    finally {
-+        options.openSignal?.removeEventListener("abort", cancelOpening);
-+    }
- });
- //# sourceMappingURL=session.js.map
-\ No newline at end of file
++    }).finally(() => { options.openSignal?.removeEventListener("abort", cancelOpening); });
+     if (requests !== undefined) {
+         session.events((event) => { if (event.agentPath.length === 0 && event.kind === "turn_ended") {
+             requests.ended(event.outcome);
 --- /dev/null
 +++ b/dist/runtimes/claude/task-controls.js
 @@ -0,0 +1,69 @@
@@ -174,7 +203,7 @@
 +}
 --- a/dist/runtimes/claude/tasks.js
 +++ b/dist/runtimes/claude/tasks.js
-@@ -13,6 +13,8 @@ import { asRecord } from "../../shared/json.js";
+@@ -13,6 +13,8 @@
   */
  const TASK_TYPES = {
      local_bash: "shell",
@@ -183,43 +212,3 @@
      local_agent: "agent",
      remote_agent: "agent",
      in_process_teammate: "agent",
-@@ -111,4 +113,4 @@ export function claudeTaskViews(message, descriptions, agentPath) {
-     }
-     return { events, descriptions };
- }
--//# sourceMappingURL=tasks.js.map
-\ No newline at end of file
-+//# sourceMappingURL=tasks.js.map
---- a/dist/runtimes/claude/compaction.js
-+++ b/dist/runtimes/claude/compaction.js
-@@ -2,6 +2,10 @@
- import { asRecord } from "../../shared/json.js";
- import { claudeControlResponseId } from "./effort.js";
- export const CLAUDE_COMPACTION_BUSY = "Wait until the session is idle: a queued /compact can be reinterpreted as a project or user command before execution";
-+function builtinCompact(commands) {
-+    return Array.isArray(commands) && commands.some((value) => { const command = asRecord(value); return command?.name === "compact" && command.builtin === true; })
-+        && !commands.some((value) => { const command = asRecord(value); return command?.name === "compact" && command.builtin !== true; });
-+}
- /** Command provenance is read in this process. Initialize also carries private account fields. */
- export function claudeCompaction(child) {
-     let revision = 0;
-@@ -9,7 +13,8 @@
-     let pending = null;
-     return {
-         consume(message) {
--            if (message.type === "system" && message.subtype === "commands_changed") {
-+            if (message.type === "system" && message.subtype === "commands_changed" && !builtinCompact(message.commands)) {
-+                // Claude pushes the full catalog for any skill reload. Only loss of builtin compact provenance invalidates this operation.
-                 revision += 1;
-             }
-             const id = claudeControlResponseId(message);
-@@ -17,8 +22,7 @@
-                 const response = asRecord(message.response);
-                 const commands = asRecord(response?.response)?.commands;
-                 pending.resolve(response?.subtype !== "success" ? { error: "unavailable" } : {
--                    builtin: Array.isArray(commands) && commands.some((value) => { const command = asRecord(value); return command?.name === "compact" && command.builtin === true; })
--                        && !commands.some((value) => { const command = asRecord(value); return command?.name === "compact" && command.builtin !== true; }),
-+                    builtin: builtinCompact(commands),
-                     revision,
-                 });
-             }

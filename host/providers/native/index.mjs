@@ -22,6 +22,7 @@ import { createImportRepair } from './repair.mjs';
 import { findNativeIdentity } from './session-info.mjs';
 import { canReadSessionHistory, readSessionHistory, scanSessionHistory } from '../../dsh-session-history.mjs';
 import { withAbort } from '../async.mjs';
+import { LONG_POLL_MS } from '../../long-poll.mjs';
 import { sessionStorageCheckpoint, sessionStorageWitness } from '../../session-storage-witness.mjs';
 
 // The sessions the harnesses on this computer already have, to browse, search and load into DSH. A loaded session is a
@@ -52,6 +53,8 @@ const HEAP_WATCH_EVERY = 10 * 60_000;
 // A synchronization that was put off is not tried again for the same transcript before this long: a minute when it is for the moment (the agent was working, a
 // write was in the way), ten when this DSH cannot be synchronized into at all (sync.mjs says `unsupported`): every try reads the transcript and the whole DSH session.
 const PUT_OFF_FOR = { busy: 60_000, unsupported: 10 * 60_000 };
+// What came of a synchronization that a request had stopped waiting for is kept this long for the request that asks again.
+const UNFINISHED_KEPT = 10_000;
 const MAX_LIMIT = 500;
 // The harnesses whose own sessions are read only to bring a DSH session that runs on them up to date (sync.mjs): they are not listed, searched or loaded into DSH from here. A store
 // finds one session by its id (`summary`, which says where it is and how big) and reads it as a conversation (`history`, history.mjs).
@@ -204,6 +207,7 @@ export function createNativeSessions({ sources, persistence, workspaces, attachm
   const unlinked = new Map();
   const lookedFor = new Map(); // key -> when it was last looked for in a fresh listing and was not there
   const warned = new Map(); // `${DSH session id}:${reason}` -> when the log last said that a synchronization could not be done
+  const unfinished = new Map(); // `${fresh}:${recover}:${DSH session id}` -> { run, endedAt }: a synchronization that a request stopped waiting for; it goes on
   const syncRead = new Map(); // DSH session id -> { at, wait }: when its transcript was last read for a synchronization, and how long to leave it after that
   const providerListedAt = new Map(); // provider -> when that provider was last listed live
   let scanningProvider;
@@ -840,6 +844,25 @@ export function createNativeSessions({ sources, persistence, workspaces, attachm
     return links.nativeKey(sessionId);
   }
 
+  /** Brings one session up to date. It never fails: what could not be done is said in the log. */
+  async function syncOne(sessionId, { fresh, recover }) {
+    try {
+      const native = await nativeKey(sessionId, recover);
+      if (!native) return {};
+      const [provider, ...parts] = native.split(':');
+      return await load({ provider, id: parts.join(':'), syncOnly: true, fresh, foreground: recover });
+    } catch (error) {
+      // Said once in a while per session and reason, not at every try (the panel tries every five seconds, and the log of DSH's host keeps only the last lines).
+      const said = `${sessionId}:${error.message}`;
+      if (now() - (warned.get(said) ?? -Infinity) >= WARN_EVERY) {
+        warned.set(said, now());
+        if (warned.size > MAX_LIMIT) warned.delete(warned.keys().next().value);
+        console.warn(`[dudu] Could not synchronize a native session: ${error.message}`);
+      }
+      return {};
+    }
+  }
+
   return {
     list, load,
     close: async () => {
@@ -851,28 +874,40 @@ export function createNativeSessions({ sources, persistence, workspaces, attachm
       await Promise.allSettled([...readingMessages.values()]);
       await content.close();
     },
-    async sync({ sessionIds = [], fresh = false, recover = false } = {}) {
+    /**
+     * Brings the named sessions up to date, one after the other. With `within` (milliseconds) it answers after that long at the latest and names the sessions that
+     * are left in `remaining`, to be asked for again: after a start this reads for a minute, and DSH cannot update itself while a request is open (long-poll.mjs).
+     * The session that was being read is not started over: the next request waits for the same reading.
+     */
+    async sync({ sessionIds = [], fresh = false, recover = false } = {}, { within } = {}) {
       const updated = [];
       const replacements = [];
-      for (const sessionId of [...new Set(sessionIds)].slice(0, MAX_LIMIT)) {
-        try {
-          const native = await nativeKey(sessionId, recover);
-          if (!native) continue;
-          const [provider, ...parts] = native.split(':');
-          const result = await load({ provider, id: parts.join(':'), syncOnly: true, fresh, foreground: recover });
+      let remaining = [];
+      const ids = [...new Set(sessionIds)].slice(0, MAX_LIMIT);
+      let over = false;
+      let timer;
+      const ending = within === undefined ? null : new Promise((resolve) => { timer = setTimeout(() => { over = true; resolve(null); }, within); });
+      try {
+        for (const [index, sessionId] of ids.entries()) {
+          if (over) { remaining = ids.slice(index); break; }
+          const key = `${fresh}:${recover}:${sessionId}`;
+          let entry = unfinished.get(key);
+          if (!entry || now() - (entry.endedAt ?? Infinity) > UNFINISHED_KEPT) entry = { run: syncOne(sessionId, { fresh, recover }) };
+          const result = await (ending ? Promise.race([entry.run, ending]) : entry.run);
+          if (!result) {
+            if (unfinished.get(key) !== entry) {
+              unfinished.set(key, entry);
+              void entry.run.then(() => { entry.endedAt = now(); });
+            }
+            remaining = ids.slice(index);
+            break;
+          }
+          unfinished.delete(key);
           if (result.updated) updated.push(result.sessionId ?? sessionId);
           if (result.repaired) replacements.push({ previousId: result.previousId, sessionId: result.sessionId, workspaceId: result.workspaceId });
-        } catch (error) {
-          // Said once in a while per session and reason, not at every try (the panel tries every five seconds, and the log of DSH's host keeps only the last lines).
-          const said = `${sessionId}:${error.message}`;
-          if (now() - (warned.get(said) ?? -Infinity) >= WARN_EVERY) {
-            warned.set(said, now());
-            if (warned.size > MAX_LIMIT) warned.delete(warned.keys().next().value);
-            console.warn(`[dudu] Could not synchronize a native session: ${error.message}`);
-          }
         }
-      }
-      return { updated, ...(replacements.length ? { replacements } : {}) };
+      } finally { clearTimeout(timer); }
+      return { updated, ...(replacements.length ? { replacements } : {}), ...(remaining.length ? { remaining } : {}) };
     },
     async describe({ provider, id }) {
       const { file: _file, size: _size, mtimeMs: _mtime, ...session } = await summaryOf(provider, id);
@@ -911,7 +946,7 @@ export function createNativeSessions({ sources, persistence, workspaces, attachm
         const body = request.method === 'POST' ? await request.json().catch(() => ({})) : {};
         if (action === 'list') return Response.json(await list(body), { headers: { 'cache-control': 'no-store' } });
         if (action === 'load') return Response.json(await load(body), { headers: { 'cache-control': 'no-store' } });
-        if (action === 'sync' && Array.isArray(body.sessionIds) && body.sessionIds.every((id) => typeof id === 'string')) return Response.json(await this.sync(body), { headers: { 'cache-control': 'no-store' } });
+        if (action === 'sync' && Array.isArray(body.sessionIds) && body.sessionIds.every((id) => typeof id === 'string')) return Response.json(await this.sync(body, { within: LONG_POLL_MS }), { headers: { 'cache-control': 'no-store' } });
         return new Response('Not found', { status: 404 });
       } catch (error) {
         return Response.json({ error: error instanceof Error ? error.message : String(error) }, { status: 400, headers: { 'cache-control': 'no-store' } });

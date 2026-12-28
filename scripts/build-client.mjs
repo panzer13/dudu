@@ -17,7 +17,7 @@ import { collectNotices } from './licenses.mjs';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const plugin = join(root, 'host', 'dudu-plugin');
 const ui = join(plugin, 'ui');
-// What every DSH's loader provides (its seed table in the web client: DSH 0.2.0-rc.2 has exactly these plus its own packages);
+// What every DSH's loader provides (its seed table in the web client);
 // everything else the interface uses is bundled. Newer DSH builds seed more (@tanstack/react-virtual, zod), but a plugin
 // must run on the ones that do not.
 const SHARED = ['react', 'react/jsx-runtime', 'react-dom', 'react-dom/client'];

@@ -29,7 +29,7 @@ const FIRST_WAIT_MS = 3_000;
 // Antigravity's menu stayed on "Default": agy 1.5.16 takes 11 s to list its models). Two lists are the same when their menus would be.
 const modelsSignature = (models) => JSON.stringify(models.map((model) => [model.id, model.displayName, model.default === true, model.effortLevels ?? null, model.defaultEffort ?? null, model.resolvedId ?? null, model.serviceTiers ?? null]));
 // A tool result is kept in DSH's log with the conversation: past this many characters it is cut.
-const MAX_OUTPUT = 256 * 1024;
+export const MAX_OUTPUT = 256 * 1024;
 // DSH durably stores the live stream. OAR only needs a bounded raw-payload tail
 // while native background work keeps its process resident across turns.
 const RETAINED_BYTES = 8 * 1024 * 1024;
@@ -82,6 +82,7 @@ export function contentText(parts) {
   return (Array.isArray(parts) ? parts : []).map((part) => {
     if (part?.type === 'text') return text(part.text);
     if (part?.type === 'image') return '[image]';
+    if (part?.value?.type === 'text') return text(part.value.text);   // CodeBuddy gives its one text block bare
     return part?.value === undefined ? '' : JSON.stringify(part.value);
   }).filter(Boolean).join('\n');
 }
@@ -101,6 +102,7 @@ export function failureOf(outcome, { name, login }) {
 export class OarNormalizer {
   #open = false;
   #calls = new Map();    // callId -> { name }, for the calls announced to the bridge
+  #requests = new Map(); // request id -> callId, for the requests that are calls themselves (`requestCall`)
   #inStep = 0;
   #finished = false;
   #usage;
@@ -127,9 +129,12 @@ export class OarNormalizer {
 
   /**
    * True for a request of the harness to its host that OAR itself answers (the ACP runtimes' terminal and permission requests, a
-   * Qwen permission check): it needs no one, so it does not end the turn. Claude and Codex have no such answer.
+   * Qwen permission check), or that the host answers (a question of Claude's or Codex's, oar-resident.mjs): it does not end the turn.
    */
   autoAnswered() { return false; }
+
+  /** The call a request is, `{ callId, name, input }`, where the harness reports none beside it (a question of Codex's): the answer to the request is its result. */
+  requestCall() { return undefined; }
 
   /** The turn the normalizer reported as ended continues: the harness took up a message that had been waiting. */
   reopen() { this.#finished = false; }
@@ -138,8 +143,12 @@ export class OarNormalizer {
     const events = [];
     if (this.#finished) return events;
     if (record.kind === 'frame') this.#frame(record, events);
-    else if (record.kind === 'request' && record.direction === 'toApp' && !this.autoAnswered(record)) this.#unanswerable(record, events);
+    else if (record.kind === 'request' && record.direction === 'toApp') {
+      if (this.autoAnswered(record)) this.#requested(record, events);
+      else this.#unanswerable(record, events);
+    }
     else if (record.kind === 'response' && record.body?.kind === 'exited') this.#exited(record.body, events);
+    else if (record.kind === 'response') this.#settleRequest(record.requestId, record, events, { output: JSON.stringify(record.body?.native?.result ?? {}), isError: false });
     return events;
   }
 
@@ -179,6 +188,7 @@ export class OarNormalizer {
           if (result) this.#end({ callId: event.toolCallId }, record, events, result);
           break;
         }
+        case 'app_request_cancelled': this.#settleRequest(event.requestId, record, events, { output: 'The question was withdrawn.', isError: true }); break;
         case 'compaction_started': events.push({ type: 'compaction-start' }); break;
         case 'compaction_ended': events.push({ type: 'compaction-end', outcome: event.outcome, ...(event.reason ? { reason: event.reason } : {}) }); break;
         case 'turn_ended': this.#turnEnded(event, events); break;
@@ -200,6 +210,21 @@ export class OarNormalizer {
     const call = this.#calls.get(event.callId);
     if (!call || call.announced) return;
     this.#announce(event.callId, this.inputOf(event), events, false);
+  }
+
+  #requested(record, events) {
+    const call = this.requestCall(record);
+    if (!call) return;
+    this.#requests.set(record.id, call.callId);
+    this.#calls.set(call.callId, { name: call.name, announced: false });
+    this.#announce(call.callId, call.input, events, true);
+  }
+
+  #settleRequest(requestId, record, events, result) {
+    const callId = this.#requests.get(requestId);
+    if (callId === undefined) return;
+    this.#requests.delete(requestId);
+    this.#end({ callId }, record, events, result);
   }
 
   /** `closes`: the call is complete the moment it starts, so no more can follow it in the same message. */
@@ -241,7 +266,7 @@ export class OarNormalizer {
       : { type: 'turn-end', ok: false, error: failureOf(outcome ?? { kind: 'failed', failure: 'unknown' }, this) });
   }
 
-  /** Nobody answers what the harness asks of its host: OAR has no reply channel, and a harness left waiting never finishes. */
+  /** Nobody answers this request of the harness, and a harness left waiting never finishes. */
   #unanswerable(record, events) {
     this.#closeStep(events);
     this.#finished = true;
@@ -344,13 +369,13 @@ export async function compactOarSession({ runtime, installation, sessionOptions,
 }
 
 /** One DSH turn on an OAR session. The conversation's native process is kept between turns (`OarResident`) and taken up again by the next. */
-export async function startOarRun({ runtime, installation, sessionOptions, prompt, images, history, normalizer, name, signal, queuesSteer = false, steering = true, followUpMs = FOLLOW_UP_MS, onRecord, observeSubagents, observedSubagents = [], onInput, onTasks, previous, spawnRetryWait }) {
+export async function startOarRun({ runtime, installation, sessionOptions, prompt, images, history, normalizer, name, signal, queuesSteer = false, steering = true, followUpMs = FOLLOW_UP_MS, onRecord, observeSubagents, observedSubagents = [], onInput, onTasks, previous, ask, configurable = true, ownTurns = true, stopRestMs, spawnRetryWait }) {
   if (signal?.aborted) throw signal.reason ?? harnessError('The request was aborted.', 'ABORTED');
   let session;
   let resident = previous?.resident;
   // An acknowledged stop can still end the native process. Keep the new input
   // on the DSH side until the old turn or process has actually finished.
-  const pendingStop = resident?.alive ? resident.session.waitForStop?.() : undefined;
+  const pendingStop = resident?.alive ? resident.session.waitForStop?.() ?? (ownTurns ? undefined : resident.stopSettled(stopRestMs)) : undefined;
   if (pendingStop) await (signal ? withAbort(pendingStop, signal) : pendingStop);
   if (resident && !resident.alive) resident = undefined;
   let reused = Boolean(resident);
@@ -374,7 +399,8 @@ export async function startOarRun({ runtime, installation, sessionOptions, promp
         // refusal as well. Since processes are kept between turns (2026-11-23) a changed access mode always comes this way; before, it failed the turn.
         // Codex thread/settings/update only applies model and effort. A changed tier needs thread/resume.
         const tierChanged = resident.options.serviceTier !== sessionOptions.serviceTier;
-        const configured = !tierChanged && session.configure
+        // Every OAR session can change its model and effort now; only the ones with our own controls (Claude, Codex) also refuse what a running process cannot take (a folder, a permission, its tools).
+        const configured = !tierChanged && configurable && session.configure
           ? await session.configure(sessionOptions).catch((error) => ({ kind: 'rejected', reason: error instanceof Error ? error.message : String(error) }))
           : { kind: 'unsupported' };
         if (configured.kind === 'rejected' || configured.kind === 'unsupported') {
@@ -411,6 +437,7 @@ export async function startOarRun({ runtime, installation, sessionOptions, promp
   resident ??= new OarResident(session, {
     normalizer, observedSubagents, onRecord, onTasks, options: sessionOptions, team: observeSubagents?.(), followUpMs,
   });
+  resident.ask = ask;
   const hasWork = () => resident.hasChildren || resident.backgroundActive;
   let finished = false;
   if (signal?.aborted) {
@@ -448,6 +475,8 @@ export async function startOarRun({ runtime, installation, sessionOptions, promp
   // this very call that is stopped before the call returns has no holder at all (the bridge gets nothing from a call that throws), and was left running until DSH exited.
   let handedOut = false;
   function interrupt() {
+    resident.withdrawQuestions(); // the stop answers them, not the person
+    resident.stoppedAt = Date.now();
     return stopping ??= (async () => {
       if (!finished) await session.abort().catch(() => {});
       await close({ preserveBackground: reused || handedOut });
@@ -490,6 +519,10 @@ export async function startOarRun({ runtime, installation, sessionOptions, promp
     // The harness taking up a message that waited is the turn the held end was waiting for: whatever ended before that was another turn's.
     let taken = false;
     for (const event of seen) if (event.kind === 'user_message' && event.inputId && waiting.delete(event.inputId)) taken = true;
+    // Only a harness with turns of its own (Claude, Codex) says which message it took up. To any other OAR sends a message only when no turn runs: the turn that follows is that message's.
+    if (!ownTurns && record.kind === 'request' && record.direction === 'toRuntime' && record.body?.kind === 'prompt') {
+      for (const id of record.body.carries ?? [record.body.inputId]) if (waiting.delete(id)) taken = true;
+    }
     if (held && (taken || seen.some((event) => ACTIVITY.has(event.kind) || (event.kind === 'turn_ended' && event.outcome?.kind !== 'completed'))
       || (record.kind === 'response' && record.body?.kind === 'exited'))) {
       clearTimeout(holdTimer);
@@ -635,7 +668,7 @@ export async function startOarRun({ runtime, installation, sessionOptions, promp
  * A harness provider on an OAR runtime. `session` returns what is specific to the harness in the options of one OAR
  * session (environment, tool limits, launch arguments) from the DSH access mode.
  */
-export function createOarProvider({ id, name, runtime, runtimeFor, installation: installationOf, binaryEnv, tools, fallbackTool, login, normalizer, fallbackModels, scrub, session: sessionFor, before, queuesSteer, steering = true, quota, childUsage, backgroundTasks = true, defaultEnabled = true, folds = false, listingInFolder = false, listingCleanup, modelsMark }) {
+export function createOarProvider({ id, name, runtime, runtimeFor, installation: installationOf, binaryEnv, tools, fallbackTool, login, normalizer, fallbackModels, scrub, session: sessionFor, before, queuesSteer, steering = true, quota, childUsage, asksNatively, stopRestMs, backgroundTasks = true, defaultEnabled = true, folds = false, listingInFolder = false, listingCleanup, modelsMark }) {
   const known = new Set(tools.map((tool) => tool.name));
   const environment = (extra) => ({ ...scrubbedEnvironment(scrub.patterns, scrub), ...extra });
 
@@ -739,11 +772,11 @@ export function createOarProvider({ id, name, runtime, runtimeFor, installation:
         loaded ??= { until: 0, models: fallbackModels, read: false };
         return give(loaded.models);
       };
-      const optionsFor = async ({ resume, cwd, model, effort, serviceTier, permission, signal, retained }) => {
+      const optionsFor = async ({ resume, cwd, model, effort, serviceTier, permission, signal, retained, asks = false }) => {
         if (signal?.aborted) throw abortReason(signal);
         await assertDirectory(cwd);
         if (!retained) await before?.({ resume });
-        const specific = sessionFor({ permission, signal });
+        const specific = sessionFor({ permission, signal, asks });
         return {
           cwd: cwd || homedir(),
           retainedBytes: RETAINED_BYTES,
@@ -805,19 +838,23 @@ export function createOarProvider({ id, name, runtime, runtimeFor, installation:
           };
         },
         async start({ prompt, images, history, signal, onRecord, observeSubagents, observedSubagents, onInput, onTasks, previous, hostTools, ...options }) {
-          const sessionOptions = await optionsFor({ ...options, signal, retained: previous?.alive });
+          // A harness that can ask its person with its own tool does (`ask` puts it on DSH's card); the host's question tool is then taken away from it, so that it has one, not two.
+          const asks = typeof hostTools?.ask === 'function' && asksNatively?.({ version, permission: options.permission }) === true;
+          const sessionOptions = await optionsFor({ ...options, signal, retained: previous?.alive, asks });
           // Tools the host serves to this session over MCP, and tools of the harness's own it takes away (providers/cron-tools.mjs). OAR does not remember them: every start gives them again.
           if (hostTools?.mcpServers?.length) sessionOptions.mcpServers = [...(sessionOptions.mcpServers ?? []), ...hostTools.mcpServers];
           if (hostTools?.env) sessionOptions.env = { ...sessionOptions.env, ...hostTools.env };
-          if (hostTools?.disallowedTools?.length) sessionOptions.disallowedTools = [...new Set([...(sessionOptions.disallowedTools ?? []), ...hostTools.disallowedTools])];
+          const denied = [...(hostTools?.disallowedTools ?? []), ...(asks ? [hostTools.askTool] : [])];
+          if (denied.length) sessionOptions.disallowedTools = [...new Set([...(sessionOptions.disallowedTools ?? []), ...denied])];
           if (hostTools?.launchArgs?.length) sessionOptions.launchArgs = [...(sessionOptions.launchArgs ?? []), ...hostTools.launchArgs];
           // Only the harnesses whose OAR session reads background tasks (Claude, Codex) are asked for them.
           // Claude also needs its per-task stop declaration when only subagents are observed, without a job registry.
           if ((onTasks || observeSubagents) && backgroundTasks) sessionOptions.backgroundTasks = true;
           if ((id === 'codex' || id === 'antigravity') && observedSubagents?.length) sessionOptions.observedSubagents = observedSubagents;
           return startOarRun({
-            runtime: active, installation, sessionOptions, prompt, images, history, normalizer: normalizer({ name, login }),
+            runtime: active, installation, sessionOptions, prompt, images, history, normalizer: normalizer({ name, login, asks }),
             name, signal, queuesSteer, steering, onRecord, observeSubagents, observedSubagents, onInput, onTasks, previous,
+            ask: asks ? hostTools.ask : undefined, configurable: sessionOptions.backgroundTasks === true, ownTurns: backgroundTasks, stopRestMs,
           });
         },
         async compact(options) {

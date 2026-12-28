@@ -219,6 +219,8 @@ export class HarnessBridge {
     this.onForeground = onForeground;
     // Set by the owner of the agents: registers a mirror tool for a tool name the harness's catalog does not list.
     this.onUnknownTool = undefined;
+    // Set by the same owner: registers mirror tools for what a tool search of the harness has just loaded (`loads` of a tool's spec).
+    this.onToolsLoaded = undefined;
     // Set by the owner: `(sessionId, { agent, signal }) -> { mcpServers, env,
     // disallowedTools, launchArgs } | null`. Tools keep the current run's exact
     // owner and cancellation; launch settings stay stable for retained processes.

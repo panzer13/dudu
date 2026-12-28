@@ -4,10 +4,10 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  claudeProjectionProfile, initialClaudeProjection, scriptedRuntime, streamJsonSession, withSessionCredentials,
+  claudeProjectionProfile, codexThreadOpen, initialClaudeProjection, scriptedRuntime, streamJsonSession, withSessionCredentials,
 } from '@dudu/oar-adapter/testing';
 import { ClaudeNormalizer, ENTRYPOINT, WRITING_TOOLS, createClaudeProvider } from '../host/providers/drivers/claude.mjs';
-import { CodexNormalizer, sandboxOf } from '../host/providers/drivers/codex.mjs';
+import { CodexNormalizer, createCodexProvider, sandboxOf } from '../host/providers/drivers/codex.mjs';
 import { HarnessBridge } from '../host/providers/harness-bridge.mjs';
 import { compactOarSession, startOarRun } from '../host/providers/oar.mjs';
 
@@ -130,6 +130,7 @@ test('a harness session starts where the DSH session works, with the mode, model
   assert.equal(options.effort, 'high');
   assert.equal(options.resume, undefined);
   assert.equal(options.env.CLAUDE_CODE_ENTRYPOINT, ENTRYPOINT, 'sessions stay in the terminal\'s resume list');
+  assert.equal(options.env.CLAUDE_CODE_ENABLE_TODO_TOOLS, '1', 'without it Claude Code offers no task tools, and the to-do list stays empty');
   assert.equal(options.env.ORCA_PANE_KEY, null);
   assert.equal(options.permissionMode, 'dontAsk');
   assert.deepEqual(options.disallowedTools, [...WRITING_TOOLS, 'AskUserQuestion']);
@@ -163,6 +164,17 @@ test('the tools the host serves are given to the harness session with every star
   assert.equal(asked[2].mcpServers, undefined);
   assert.equal(asked[2].env.DUDU_MCP_TEST_TOKEN, undefined, 'another launch does not inherit this session\'s tool credentials');
   assert.deepEqual(asked[2].disallowedTools, ['AskUserQuestion']);
+});
+
+// It hurt: a conversation made read-only while its process was gone went on with full access, because Codex restores the mode it saved.
+test('a resumed Codex conversation is opened with the access mode it has now', async (t) => {
+  const cwd = await workDirectory(t);
+  const { runtime, asked } = scripted(() => {});
+  const driver = createCodexProvider({ runtime } as any).create({ installation: BUNDLED });
+  for (const permission of ['read-only', 'workspace-write', 'danger-full-access']) {
+    await collect(await driver.start({ prompt: 'x', cwd, resume: 'native-1', permission }));
+    assert.equal((codexThreadOpen(asked.at(-1)).params as any).sandbox, permission);
+  }
 });
 
 test('stopping interrupts the turn and it ends as interrupted', async (t) => {
@@ -199,6 +211,7 @@ function claudeLineProcess() {
     },
     observeCancellation: async () => ({ commit() {}, complete() {} }),
     stopping: () => stopping,
+    diagnostics: () => ({ stderr: '', signal: null }),
     kill() { stopping = true; },
     exited: exited.promise,
   } as unknown as Parameters<typeof streamJsonSession>[0];
@@ -484,13 +497,15 @@ test('native background agents keep OAR alive after the root answer and are obse
   emit(turnEnded({ kind: 'completed' }));
   await wait(25);
   assert.equal(disposed, 0, 'the first root answer cannot kill its research');
-  assert.equal(published.some(event => event.type === 'step-end' || event.type === 'turn-end'), false, 'DSH must not receive an early stop boundary');
+  assert.ok(published.filter(event => event.type === 'step-end').every(event => event.continuation), 'DSH may store the answer, but it is told that the turn goes on');
+  assert.equal(published.some(event => event.type === 'turn-end'), false, 'DSH must not receive an early end of the turn');
   emit({ ...said('Research result.'), sessionId: 'child' });
   emit(frame([{ kind: 'task_ended', taskId: 'research', status: 'completed' }]));
   emit(frame([{ kind: 'turn_active' }]));
   emit(said('Research collected.'));
   emit(turnEnded({ kind: 'completed' }));
-  assert.equal((await seen).filter(event => event.type === 'text-delta').map(event => event.text).join(''), 'Research started.\n\nResearch collected.');
+  assert.deepEqual((await seen).filter(event => event.type === 'text-delta' || event.type === 'step-end').map(event => event.text ?? 'step-end'),
+    ['Research started.', 'step-end', 'Research collected.', 'step-end'], 'the two answers are two messages');
   assert.ok(records.some(record => record.sessionId === 'child'), 'the team observer receives actual child records');
   await handle.close();
   assert.equal(disposed, 1);

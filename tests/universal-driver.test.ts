@@ -116,6 +116,19 @@ test('a call that ends without ever being given an input is still a call', () =>
   assert.equal(events[0].input.tool, 'list_things');
 });
 
+// 2026-12-28: Kimi's card showed the terminal's id, CodeBuddy's its text block as JSON.
+test('a command\'s result is what it printed, also when the agent gives the terminal it ran in or one bare text block', () => {
+  const terminal = [
+    { kind: 'request', direction: 'toApp', id: 'r1', agentPath: [], body: { kind: 'native', type: 'terminal/output', native: { terminalId: 't1' } } },
+    { kind: 'response', requestId: 'r1', agentPath: [], body: { kind: 'answered', native: { output: 'kiwi\n', exitStatus: { exitCode: 3 } } } },
+  ];
+  const ended = (value: unknown) => frame([{ kind: 'tool_call_ended', callId: 'c1', content: [{ type: 'other', value }], result: 'ok' }]);
+  const result = (id: string, records: any[]) => run(normalizer(id), [callStarted('c1', 'Bash', { command: 'x' }), ...records]).find((event) => event.type === 'tool-result');
+  const kimi = result('kimi', [...terminal, ended({ type: 'terminal', terminalId: 't1' })]);
+  assert.deepEqual([kimi.output, kimi.data], ['kiwi\n', { exitCode: 3 }]);
+  assert.equal(result('codebuddy', [ended({ type: 'text', text: 'kiwi' })]).output, 'kiwi');
+});
+
 test('the ACP call\'s own kind names a tool nobody mapped', () => {
   const events = run(normalizer('devin'), [callStarted('c1', 'quick_thing', { command: 'make' }, 'execute')]);
   assert.equal(events[0].name, 'devin_run_command');
@@ -237,6 +250,36 @@ test('a message written while the harness works is not steered into it', async (
   release();
   await collect(handle);
   await handle.close();
+});
+
+// 2026-12-28: these harnesses never say which message they took up. The next turn waited five seconds for that after its answer, and one sent right after a stop ended with the stopped turn.
+test('the next turn in the same process ends with its answer, and one sent right after a stop is not taken for the stopped one', { timeout: 8_000 }, async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const cwd = await workDirectory(t);
+  let working: () => void = () => {};
+  const started = new Promise<void>((resolve) => { working = resolve; });
+  const { runtime } = scripted(async (turn) => {
+    if (turn.input !== 'long') { turn.say(`answer to ${turn.input}`); return; }
+    working();
+    await new Promise<void>((resolve) => { turn.signal.addEventListener('abort', () => resolve()); });
+  });
+  // As the real ones do: the stop is accepted first, and the turn ends after it.
+  const driver = providerOver({ ...runtime, session: async (installation: any, given: any) => {
+    const session = await runtime.session(installation, given);
+    return { ...session, abort: async () => { setImmediate(() => { void session.abort(); }); return { kind: 'accepted' }; } };
+  } });
+  const options = { cwd, permission: 'danger-full-access' };
+  const first = await driver.start({ ...options, prompt: 'one' });
+  await collect(first);
+  const second = await driver.start({ ...options, prompt: 'two', previous: first, resume: first.nativeSessionId });
+  assert.equal((await collect(second)).at(-1).ok, true);
+  const stopped = await driver.start({ ...options, prompt: 'long', previous: second, resume: first.nativeSessionId });
+  await started;
+  await stopped.interrupt();
+  const next = await driver.start({ ...options, prompt: 'three', previous: stopped, resume: first.nativeSessionId });
+  const events = await collect(next);
+  assert.deepEqual([next.resident === first.resident, events.at(-1).ok, events.find((event) => event.type === 'text-delta')?.text], [true, true, 'answer to three']);
+  await next.close();
 });
 
 test('stopping Antigravity during ACP resume releases the next queued turn', { timeout: 8_000 }, async (t) => {

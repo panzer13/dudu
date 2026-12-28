@@ -1,6 +1,8 @@
 // How each Claude Code tool looks in DSH. The harness runs the tool; DSH only draws it, from the call's
 // input and the result text the harness reported, with the cards DSH already has: terminal, diff, read, search.
 
+import { recordTodos } from './claude-todos.mjs';
+
 const str = (value) => (typeof value === 'string' ? value : '');
 const shorten = (text, limit = 120) => (text.length > limit ? `${text.slice(0, limit - 1)}…` : text);
 const generic = (title, kind = 'other', extra = {}) => ({ card: 'generic', kind, title: shorten(title), ...extra });
@@ -69,8 +71,10 @@ export const CLAUDE_TOOLS = [
   { name: 'Grep', presentCall: (args) => generic(`Search ${str(args.pattern)}${args.path ? ` in ${str(args.path)}` : ''}`, 'search') },
   { name: 'WebFetch', presentCall: (args) => generic(`Fetch ${str(args.url)}`, 'fetch') },
   { name: 'WebSearch', presentCall: (args) => generic(`Search the web: ${str(args.query)}`, 'search') },
+  { ...fallbackSpec('TaskCreate'), onResult: recordTodos('TaskCreate') },
+  { ...fallbackSpec('TaskUpdate'), onResult: recordTodos('TaskUpdate') },
   {
-    name: 'TodoWrite',
+    name: 'TodoWrite', onResult: recordTodos('TodoWrite'),
     presentCall: (args) => generic(`Update the task list (${Array.isArray(args.todos) ? args.todos.length : 0})`, 'other', {
       content: [{ type: 'text', text: (Array.isArray(args.todos) ? args.todos : []).map((todo) => `- [${todo.status === 'completed' ? 'x' : ' '}] ${str(todo.content)}`).join('\n') }],
     }),
@@ -83,7 +87,22 @@ export const CLAUDE_TOOLS = [
   { name: 'AskUserQuestion', presentCall: (args) => generic(`Ask: ${str(args.questions?.[0]?.question)}`, 'other') },
   { name: 'ListMcpResources', presentCall: () => generic('List MCP resources', 'other') },
   { name: 'ReadMcpResource', presentCall: (args) => generic(`Read MCP resource ${str(args.uri)}`, 'read') },
+  // Claude keeps most MCP tools and several of its own aside and loads them with this one.
+  { ...fallbackSpec('ToolSearch'), loads: loadedTools },
+  // How a subagent hands its answer back.
+  fallbackSpec('SubagentHandback'),
 ];
+
+/** The names in ToolSearch's answer: one `tool_reference` a line, as contentText (oar.mjs) writes them. */
+export function loadedTools(output) {
+  return String(output).split('\n').flatMap((line) => {
+    if (!line.includes('"tool_reference"')) return [];
+    try {
+      const part = JSON.parse(line);
+      return part?.type === 'tool_reference' && typeof part.tool_name === 'string' && part.tool_name ? [part.tool_name] : [];
+    } catch { return []; }
+  });
+}
 
 /** The card for a tool the catalog does not know, such as one from an MCP server. */
 export function fallbackSpec(name) {

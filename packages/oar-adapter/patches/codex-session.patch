@@ -68,15 +68,46 @@
 +        },
 +    };
 +}
+--- a/dist/runtimes/codex/options.js
++++ b/dist/runtimes/codex/options.js
+@@ -108,8 +108,18 @@
+     }
+     return false;
+ }
++/** Dudu: the access mode the host gives every start, as its own `-c sandbox_mode="..."`. */
++export function codexHostSandboxMode(launchArgs) {
++    const mode = /sandbox_mode="([^"]+)"/.exec((launchArgs ?? []).join(" "))?.[1];
++    return CODEX_SANDBOX_MODES.has(mode) ? mode : undefined;
++}
+ /** Codex thread/resume and thread/fork restore persisted rollout permissions ahead of CLI `-c sandbox_mode=...` unless the RPC sets `sandbox`. */
+ export function codexResumeSandboxParams(options, sandboxMode) {
++    // Dudu: so the host's mode is said here too, or a conversation made read-only while its process was gone would go on with full access.
++    const hostMode = codexHostSandboxMode(options.launchArgs);
++    if (hostMode !== undefined) {
++        return { sandbox: hostMode };
++    }
+     return (options.approvals !== undefined || options.nativePermissions !== "inherit")
+         && CODEX_SANDBOX_MODES.has(sandboxMode)
+         && !codexLaunchArgsOverrideSandbox(options.launchArgs)
 --- a/dist/runtimes/codex/session.js
 +++ b/dist/runtimes/codex/session.js
-@@ -1,4 +1,5 @@
+@@ -1,5 +1,6 @@
+ import { sessionFileLocator } from "../../shared/native-session-file.js";
  import { codexTaskControl } from "./task-control.js";
 +import { codexBackgroundTasks } from "./background-tasks.js";
  import { manualCompaction } from "../../shared/manual-compaction.js";
  import { codexCompaction, codexCompactionBusy } from "./compaction.js";
  import { appendCleanupFailure } from "../../shared/executable/process-cleanup.js";
-@@ -75,6 +76,7 @@
+@@ -17,7 +18,7 @@
+ import { recordHeldRefusal } from "../../shared/held-input.js";
+ import { createCodexEphemeralQueue } from "./ephemeral-queue.js";
+ import { CODEX_SETTINGS_REPORT_MS, codexLaunchSandboxMode, codexOpenReadback, codexResumeEffortRefusal, codexThreadName, codexThreadOpen } from "./open.js";
+-import { codexEphemeralVersionRefusal } from "./options.js";
++import { codexEphemeralVersionRefusal, codexHostSandboxMode } from "./options.js";
+ import { foldCodexNotification, initialCodexProjection } from "./projection.js";
+ import { prepareCodexOpenParams } from "./open-config.js";
+ import { missingDirectoryError, nameThread, openThread, rpcControl, updateThreadEffort } from "./rpc-control.js";
+@@ -76,12 +77,13 @@
              throw typeof readback.refusal === "string" ? new Error(readback.refusal) : readback.refusal;
          }
          const kernel = credentials.kernel(threadId);
@@ -84,16 +115,14 @@
          const state = {
              active: null,
              spontaneous: false,
-@@ -82,7 +84,7 @@
+             codexTurnId: null,
              queuePausedAfterInterrupt: false,
-             // A resume awaits codex's re-report of the thread's total so far: the
-             // baseline this Session's token totals count from (projection.ts, #169).
 -            projection: initialCodexProjection(threadId, openMethod),
 +            projection: initialCodexProjection(threadId, openMethod, options.observedSubagents),
          };
-         const tasks = codexTaskControl(kernel, client, () => state.projection.subagents);
-         const nativeBusy = () => state.active !== null || state.spontaneous;
-@@ -100,6 +102,7 @@
+         const questions = options.userQuestions === "host" ? createUserQuestions(kernel) : undefined;
+         const approvals = options.approvals === "host" ? createCodexApprovals(kernel) : undefined;
+@@ -114,6 +116,7 @@
          // transport-only turn id and the control decisions (busy, spontaneous).
          const onNotification = (method, params) => {
              tasks.observe(method, params);
@@ -101,14 +130,19 @@
              const isRoot = typeof params.threadId !== "string" || params.threadId === threadId;
              if (isRoot && method === "turn/started") {
                  state.queuePausedAfterInterrupt = false;
-@@ -264,13 +267,32 @@
-             id: kernel.sessionId,
-             ...(options.goals === true ? { goal: codexGoalControl(kernel, client, threadId) } : {}),
-             capabilities,
+@@ -394,8 +397,28 @@
+             queue: ephemeralQueue === null ? via(queuePlan) : ephemeralQueue.queue,
+             ...(ephemeralQueue === null ? {} : { withdraw: ephemeralQueue.withdraw }),
+             abort: via(turnProcesses.aborting(abortPlan)),
+-            stopTask: tasks.stop,
++            stopTask: (taskId) => options.backgroundTasks && backgroundTasks.owns(taskId)
++                ? backgroundTasks.stopTask(taskId) : tasks.stop(taskId),
+             ...(version !== null && semverAtLeast(version, CODEX_CONFIGURE_SINCE) ? { configure: configureControl } : {}),
++            // Dudu: a retained session takes the whole SessionOptions here, the directory and the sandbox included.
 +            ...(options.backgroundTasks ? {
 +                backgroundTasks: () => backgroundTasks.refresh(),
 +                configure: via(next => {
-+                    const sandbox = /sandbox_mode="([^"]+)"/.exec((next.launchArgs ?? []).join(" "))?.[1];
++                    const sandbox = codexHostSandboxMode(next.launchArgs);
 +                    const sandboxPolicy = sandbox === "danger-full-access" ? { type: "dangerFullAccess" }
 +                        : sandbox === "read-only" ? { type: "readOnly" } : { type: "workspaceWrite", writableRoots: [next.cwd] };
 +                    return {
@@ -123,15 +157,6 @@
 +                    };
 +                }),
 +            } : {}),
-             compact: compaction.compact,
-             prompt: via(turnProcesses.prompting(promptPlan)),
-             steer: via(steerPlan),
-             queue: via(queuePlan),
-             // No withdraw: the queue is codex's own, and thread/queue/delete is experimental and not live-verified (docs/runtimes/input-cancellation.md).
-             abort: via(turnProcesses.aborting(abortPlan)),
--            stopTask: tasks.stop,
-+            stopTask: (taskId) => options.backgroundTasks && backgroundTasks.owns(taskId)
-+                ? backgroundTasks.stopTask(taskId) : tasks.stop(taskId),
+             ...(questions === undefined ? {} : { answerQuestion: questions.answer }),
+             ...(approvals === undefined ? {} : { answerApproval: approvals.answer }),
              rawEvents: (observer, cursor) => kernel.rawEvents(observer, cursor),
-             records: () => kernel.records(),
-             graph: () => kernel.graph(),

@@ -1,7 +1,8 @@
 import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHarnessAdapter, HarnessBridge } from './harness-bridge.mjs';
-import { createMirrorTool, createMirrorTools } from './mirror-tools.mjs';
+import { addMirrorTools, createMirrorTool, createMirrorTools } from './mirror-tools.mjs';
+import { calledTools, createToolMemory } from './expected-tools.mjs';
 import { createHarnessInput } from './input.mjs';
 import { registerHarnessCommands } from './commands.mjs';
 import { createHarnessTeams } from './teams.mjs';
@@ -86,6 +87,7 @@ export async function createProviders({ host, providers, folder, log = console }
   await mkdir(folder, { recursive: true, mode: 0o700 });
   const settingsFile = join(folder, 'providers.json');
   const modelCache = createModelCache(join(folder, 'model-lists.json'));
+  const toolMemory = await createToolMemory(join(folder, 'called-tools.json'));
   const inputJournal = createInputJournal(join(folder, 'input-delivery'));
   let settings = await readSettings(settingsFile);
   const status = new Map();         // provider id -> what the settings page shows
@@ -97,7 +99,7 @@ export async function createProviders({ host, providers, folder, log = console }
   });
   const foreground = createForegroundWatch(backgroundOnly);
   const foregroundListeners = new Set();
-  const mirrored = new Map();       // agent id -> { agent, route, bridge, dispose }
+  const mirrored = new Map();       // agent id -> { agent, route, bridge, names, disposers, dispose }
   const closing = new Set();
   let refreshing = Promise.resolve();
   let closed = false;
@@ -125,7 +127,9 @@ export async function createProviders({ host, providers, folder, log = console }
         names.add(name);
       }
       for (const definition of definitions) disposers.push(agent.ctx.tools.register(definition));
-      mirrored.set(agent.id, { agent, route, bridge: wanted, names, dispose });
+      const expected = [...toolMemory.names(wanted.driver.id), ...calledTools(agent.session?.snapshotEvents?.(), { route, tools: wanted.driver.tools })];
+      addMirrorTools({ agent, bridge: wanted, names: expected, known: names, disposers, log });
+      mirrored.set(agent.id, { agent, route, bridge: wanted, names, disposers, dispose });
     } catch (error) {
       dispose();
       log.warn?.(`[dudu] Could not register the ${route} tools for a session: ${error.message}`);
@@ -172,7 +176,7 @@ export async function createProviders({ host, providers, folder, log = console }
       },
       inputOf: createHarnessInput({ attachments: () => host.attachments?.(), folder: join(folder, 'input-images') }),
     });
-    const teams = createHarnessTeams({ host, driver, log });
+    const teams = createHarnessTeams({ host, driver, toolMemory, log });
     bridge.teams = teams;
     // A goal of DSH (/goal) in a session of this harness: the end of a round says whether the goal is done (goal.mjs).
     bridge.onGoalReport = (sessionId, round, report) => reportGoal({ goals: host.goals?.(), agent: host.agents.get(sessionId), round, report, log });
@@ -184,24 +188,15 @@ export async function createProviders({ host, providers, folder, log = console }
       const agent = host.agents.get(sessionId);
       if (agent) syncMirrorTools(agent, driver.route);
     };
-    // A tool the catalog does not list (an MCP tool, say) gets its mirror tool when the harness first calls it.
-    bridge.onUnknownTool = (sessionId, name) => {
+    const addTools = (sessionId, names) => {
       const agent = host.agents.get(sessionId);
       const current = mirrored.get(agent?.id);
-      if (current?.names.has(name)) return;
-      const spec = driver.fallbackTool?.(name);
-      if (!agent || !spec) return;
-      try {
-        const dispose = agent.ctx.tools.register(createMirrorTool({ bridge, spec }));
-        if (current) {
-          current.names.add(name);
-          const before = current.dispose;
-          current.dispose = () => { before(); try { dispose(); } catch { /* the agent is gone */ } };
-        }
-      } catch (error) {
-        log.warn?.(`[dudu] Could not register the ${name} tool: ${error.message}`);
-      }
+      return Boolean(current) && addMirrorTools({ agent, bridge, names, known: current.names, disposers: current.disposers, log });
     };
+    // A tool search of the harness has loaded these: they are there before the step that can call them.
+    bridge.onToolsLoaded = (sessionId, names) => { addTools(sessionId, names); };
+    // A tool nothing announced: too late for this call, in time for the next one, and for the first one of later sessions.
+    bridge.onUnknownTool = (sessionId, name) => { if (addTools(sessionId, [name])) void toolMemory.add(driver.id, name); };
     const dispose = host.llm.registerAdapter([driver.route], createHarnessAdapter(bridge));
     // What reads the harness's own sessions and quota runs it with the same variables as its conversations.
     const environment = () => ({ ...provider.environment?.(), ...envOf(provider) });
@@ -359,6 +354,7 @@ export async function createProviders({ host, providers, folder, log = console }
         for (const provider of providers) unregister(provider);
         await refreshing;
         await Promise.all(closing);
+        await toolMemory.flush();
         await host.sessionTools?.close();
       })();
     },

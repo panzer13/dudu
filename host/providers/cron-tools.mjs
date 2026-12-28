@@ -14,7 +14,7 @@ import { serveMcpTools } from './oar-runtimes.mjs';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { HARNESS_IDS } from './catalog.mjs';
-import { createQuestionTool } from './question-tools.mjs';
+import { createAsker, createQuestionTool, QUESTION_TOOL } from './question-tools.mjs';
 import { readThreadPage, THREAD_READ_DESCRIPTION, THREAD_READ_SCHEMA } from './handoff/thread-read.mjs';
 
 /** The name of the server: Claude sees `mcp__dudu__CronCreate`. */
@@ -172,7 +172,7 @@ export function createSessionTools({ tasks, describe, question, history, serve =
     // before the first native call, rather than added during that stream.
     names(route) {
       if (!routes.includes(route)) return [];
-      return [...(route === 'claude' ? NATIVE : []), ...(question ? ['ask_user_question'] : []), ...(history ? ['thread_read'] : [])]
+      return [...(route === 'claude' ? NATIVE : []), ...(question ? [QUESTION_TOOL] : []), ...(history ? ['thread_read'] : [])]
         .map((name) => `mcp__${SERVER}__${name}`);
     },
     /**
@@ -192,11 +192,9 @@ export function createSessionTools({ tasks, describe, question, history, serve =
         const current = entry;
         entry.ready = Promise.resolve().then(async () => {
           const tools = route === 'claude' ? cronToolsFor(sessionId, route) : [];
-          const ask = question && createQuestionTool({
-            schema: question.schema(run?.agent), ask: (request) => question.ask(request),
-            owner: () => current.run, lifetime: current.lifetime.signal,
-          });
-          if (ask) tools.push(ask);
+          const asking = question && { ask: (request) => question.ask(request), owner: () => current.run, lifetime: current.lifetime.signal };
+          const questionTool = question && createQuestionTool({ schema: question.schema(run?.agent), ...asking });
+          if (questionTool) tools.push(questionTool);
           // T3 Code's t3_thread_read for this conversation: a handed-over agent reads back what the context handoff omitted.
           if (history) tools.push({
             name: 'thread_read', description: THREAD_READ_DESCRIPTION, inputSchema: THREAD_READ_SCHEMA,
@@ -223,6 +221,8 @@ export function createSessionTools({ tasks, describe, question, history, serve =
             // No credential goes in argv or the user's config file.
             options.launchArgs = ['-c', `mcp_servers.${SERVER}={url=${JSON.stringify(set.server.url)},enabled=false,tool_timeout_sec=2147483}`];
           }
+          // For a harness that can ask with its own tool (Claude, Codex): its questions go to the same card (oar-resident.mjs).
+          if (questionTool) Object.assign(options, { ask: createAsker(asking), askTool: `mcp__${SERVER}__${QUESTION_TOOL}` });
           return { ...set, options };
         });
         served.set(sessionId, entry);

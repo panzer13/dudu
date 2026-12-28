@@ -1,6 +1,6 @@
 --- a/dist/runtimes/codex/projection.d.ts
 +++ b/dist/runtimes/codex/projection.d.ts
-@@ -4,6 +4,7 @@ import { type CodexMessages } from "./messages.js";
+@@ -5,6 +5,7 @@
  import { type JsonRecord } from "../../shared/json.js";
  import { type CodexOpenMethod } from "./open.js";
  import { type SubagentThreads } from "./tasks.js";
@@ -8,37 +8,32 @@
  import { type CodexTokenBaseline } from "./token-usage.js";
  export type ProjectionCommand = {
      readonly kind: "frame";
-@@ -42,10 +43,10 @@ export interface CodexProjectionState {
-     readonly tokenBaseline: CodexTokenBaseline;
- }
- /** The projection of a Session opened by `opened`: a resume awaits codex's re-reported token total. */
+@@ -47,7 +48,7 @@
+  * The projection of a Session opened by `opened`: a resume awaits codex's re-reported token total. So does a fork,
+  * whose total includes the source's turns but is not re-reported ([env] 0.169.0), so its totals stay unreported.
+  */
 -export declare function initialCodexProjection(rootThreadId: string, opened?: CodexOpenMethod): CodexProjectionState;
 +export declare function initialCodexProjection(rootThreadId: string, opened?: CodexOpenMethod, observedSubagents?: SessionOptions["observedSubagents"]): CodexProjectionState;
  /** Fold one codex notification into the next state plus commands. */
  export declare function foldCodexNotification(previous: CodexProjectionState, method: string, params: JsonRecord): {
      readonly state: CodexProjectionState;
-     readonly commands: readonly ProjectionCommand[];
- };
--//# sourceMappingURL=projection.d.ts.map
-\ No newline at end of file
-+//# sourceMappingURL=projection.d.ts.map
 --- a/dist/runtimes/codex/projection.js
 +++ b/dist/runtimes/codex/projection.js
-@@ -8,7 +8,7 @@ import { noTokens } from "../../shared/token-totals.js";
- import { codexItemExitCode, codexItemInput, codexToolContent } from "./item-detail.js";
+@@ -9,7 +9,7 @@
+ import { codexItemInput, codexToolEnd } from "./item-detail.js";
  import { codexServiceTierEvents } from "./open.js";
  import { codexReasoningContent } from "./reasoning.js";
--import { aboutOwnChild, codexTaskViews, withStartedChild } from "./tasks.js";
-+import { aboutOwnChild, codexLegacyTaskViews, codexTaskViews, withStartedChild } from "./tasks.js";
+-import { aboutOwnChild, codexReopenedTaskViews, codexTaskViews, nextSubagents } from "./tasks.js";
++import { aboutOwnChild, codexLegacyTaskViews, codexReopenedTaskViews, codexTaskViews, nextSubagents } from "./tasks.js";
  import { baselineTokens, codexUsageViews, initialTokenBaseline, nextTokenBaseline } from "./token-usage.js";
  /**
   * The codex notification → record projection as a PURE FOLD (see
-@@ -26,8 +26,15 @@ import { baselineTokens, codexUsageViews, initialTokenBaseline, nextTokenBaselin
- const TOOL_ITEM_TYPES = new Set(["commandExecution", "fileChange", "mcpToolCall", "webSearch", "sleep", "collabAgentToolCall"]);
- const COLLAB_ITEM_TYPES = new Set(["collabAgentToolCall", "collabToolCall", "subAgentActivity"]);
- /** The projection of a Session opened by `opened`: a resume awaits codex's re-reported token total. */
+@@ -30,8 +30,15 @@
+  * The projection of a Session opened by `opened`: a resume awaits codex's re-reported token total. So does a fork,
+  * whose total includes the source's turns but is not re-reported ([env] 0.169.0), so its totals stay unreported.
+  */
 -export function initialCodexProjection(rootThreadId, opened = "thread/start") {
--    return { inputs: new Map(), messages: new Map(), rootThreadId, lastErrorDetail: null, retries: new Map(), compacting: false, subagents: new Map(), tokenBaseline: initialTokenBaseline(opened === "thread/resume") };
+-    return { inputs: new Map(), messages: new Map(), rootThreadId, quotaReset: emptyCodexQuotaReset, lastErrorDetail: null, retries: new Map(), compacting: false, subagents: new Map(), tokenBaseline: initialTokenBaseline(opened !== "thread/start") };
 +export function initialCodexProjection(rootThreadId, opened = "thread/start", observedSubagents = []) {
 +    const subagents = new Map();
 +    for (const task of observedSubagents) {
@@ -47,11 +42,11 @@
 +            subagents.set(task.childSessionId, { parent: task.sessionId });
 +        }
 +    }
-+    return { inputs: new Map(), messages: new Map(), rootThreadId, lastErrorDetail: null, retries: new Map(), compacting: false, subagents, tokenBaseline: initialTokenBaseline(opened === "thread/resume") };
++    return { inputs: new Map(), messages: new Map(), rootThreadId, quotaReset: emptyCodexQuotaReset, lastErrorDetail: null, retries: new Map(), compacting: false, subagents, tokenBaseline: initialTokenBaseline(opened !== "thread/start") };
  }
  const COMPACTION_ITEM_TYPE = "contextCompaction";
  function isCompactionItem(params) {
-@@ -176,6 +183,10 @@ function viewsFor(state, reporter, method, params) {
+@@ -179,6 +186,10 @@
              if (item?.type === "subAgentActivity") {
                  return aboutOwnChild(state.subagents, state.rootThreadId, reporter, item) ? codexTaskViews(item) : [];
              }
@@ -61,18 +56,19 @@
 +            }
              return toolViews(method, item);
          }
-         case "turn/completed":
-@@ -197,9 +208,16 @@ export function foldCodexNotification(previous, method, params) {
+         case "turn/completed": { // The root turn's id is its SessionOptions.fork.through anchor (`thread/fork { lastTurnId }`, open.ts).
+@@ -206,9 +217,17 @@
      const observed = foldCodexMessages(previous.messages, threadId, method, params);
      const state = { ...previous, tokenBaseline, inputs: input.inputs, messages: observed.messages };
      const spanId = spanIdOf(params);
-+    const childTaskEvents = threadId !== state.rootThreadId && state.subagents.has(threadId)
-+        ? method === "turn/started" ? [{ kind: "task_updated", taskId: threadId, status: "running" }]
++    // The child's own turn is its task's state. An ended child is reopened by codexReopenedTaskViews already.
++    const child = threadId === state.rootThreadId ? undefined : state.subagents.get(threadId);
++    const childTaskEvents = child === undefined ? []
++        : method === "turn/started" && child.ended !== true ? [{ kind: "task_updated", taskId: threadId, status: "running" }]
 +            : method === "turn/completed" ? [{
-+                kind: "task_ended", taskId: threadId,
-+                status: params.turn?.status === "completed" ? "completed" : params.turn?.status === "interrupted" ? "stopped" : "failed",
-+            }] : []
-+        : [];
++                    kind: "task_ended", taskId: threadId,
++                    status: params.turn?.status === "completed" ? "completed" : params.turn?.status === "interrupted" ? "stopped" : "failed",
++                }] : [];
      const event = {
          kind: "frame",
 -        body: { type: method, native: params, events: [...input.events, ...observed.events, ...viewsFor(state, threadId, method, params)] },
@@ -80,34 +76,20 @@
          ...(spanId === undefined ? {} : { spanId }),
          ...(threadId === state.rootThreadId ? {} : { sessionId: threadId }),
      };
-@@ -233,4 +251,4 @@ export function foldCodexNotification(previous, method, params) {
-     }
-     return { state: next, commands: [event, ...links] };
- }
--//# sourceMappingURL=projection.js.map
-\ No newline at end of file
-+//# sourceMappingURL=projection.js.map
 --- a/dist/runtimes/codex/tasks.d.ts
 +++ b/dist/runtimes/codex/tasks.d.ts
-@@ -11,6 +11,8 @@ import type { JsonRecord } from "../../shared/json.js";
-  * root or a sibling reports `interacted` too, and that changes no task.
+@@ -16,6 +16,8 @@
+  * thread's own child: a thread messaging the root or a sibling changes no task.
   */
  export declare function codexTaskViews(item: JsonRecord): TaskEventBody[];
 +/** Native v1 collaboration state, limited to threads the reporter owns. */
 +export declare function codexLegacyTaskViews(item: JsonRecord, owns: (id: string) => boolean): TaskEventBody[];
- /** A subagent thread as its `started` item reported it: the thread that started it, and its canonical path. */
+ /** A subagent thread as its parent reported it: its parent, canonical path, and whether its task ended. */
  export interface SubagentThread {
      readonly parent: string;
-@@ -31,4 +33,4 @@ export declare function withStartedChild(threads: SubagentThreads, reporter: str
-  * taken to be the reporter's.
-  */
- export declare function aboutOwnChild(threads: SubagentThreads, rootThreadId: string, reporter: string, item: JsonRecord): boolean;
--//# sourceMappingURL=tasks.d.ts.map
-\ No newline at end of file
-+//# sourceMappingURL=tasks.d.ts.map
 --- a/dist/runtimes/codex/tasks.js
 +++ b/dist/runtimes/codex/tasks.js
-@@ -35,10 +35,37 @@ export function codexTaskViews(item) {
+@@ -39,6 +39,26 @@
              return [];
      }
  }
@@ -133,8 +115,11 @@
 +}
  /** The root thread's canonical path (0.158.0: gamma's `interacted` naming the root says `/root`). */
  const ROOT_PATH = "/root";
- /** `threads` plus the child a `started` item reported on `reporter`'s thread names. */
- export function withStartedChild(threads, reporter, item) {
+ function withoutEnded(thread) {
+@@ -63,6 +83,13 @@
+  * - `turn/started` on an ended child thread: clear `ended`.
+  */
+ export function nextSubagents(threads, rootThreadId, reporter, method, item) {
 +    if (item?.type === "collabAgentToolCall" && item.tool === "spawnAgent" && item.status === "completed") {
 +        const next = new Map(threads);
 +        for (const id of item.receiverThreadIds ?? []) {
@@ -142,13 +127,6 @@
 +        }
 +        return next;
 +    }
-     const child = item?.type === "subAgentActivity" && item.kind === "started" ? item.agentThreadId : undefined;
-     if (typeof child !== "string" || child.length === 0 || threads.has(child)) {
-         return threads;
-@@ -83,4 +110,4 @@ export function aboutOwnChild(threads, rootThreadId, reporter, item) {
-     }
-     return (typeof item.agentPath === "string" ? childByPath(threads, rootThreadId, reporter, item.agentPath) : null) ?? true;
- }
--//# sourceMappingURL=tasks.js.map
-\ No newline at end of file
-+//# sourceMappingURL=tasks.js.map
+     if (method === "turn/started" && reporter !== rootThreadId) {
+         const existing = threads.get(reporter);
+         return existing?.ended === true ? new Map([...threads, [reporter, withoutEnded(existing)]]) : threads;

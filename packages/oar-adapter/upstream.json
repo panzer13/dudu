@@ -1,10 +1,10 @@
 {
   "upstream": {
     "name": "@botiverse/oar",
-    "version": "0.120.0",
-    "tarball": "https://registry.npmjs.org/@botiverse/oar/-/oar-0.120.0.tgz",
-    "integrity": "sha512-QcYXeNh6EJWJ48aR8hZLnrrANinodI5h1I6HNSbXaEfOiEzitsTC4XWQr6sRYGUWATtzhDKItferbYeeifGVOA==",
-    "treeSha256": "c2b1c162f5a7b11a0850da9d03a4c0089972088e86c6683329d5e252ab4fafd4"
+    "version": "0.159.1",
+    "tarball": "https://registry.npmjs.org/@botiverse/oar/-/oar-0.159.1.tgz",
+    "integrity": "sha512-K9hp472X4EinYFmSOAC6eWVCw7VfR9XspUBnwSWauFkzdrhk7Sm2JXothH/aU3CkWA/wT9CQzq5tAeOkiCrekA==",
+    "treeSha256": "5e6dbc9a7957ce26524797498415451fd151c4c08d4b439e473cabfa8722f492"
   },
   "patches": [
     {
@@ -12,24 +12,20 @@
       "purpose": "Optional controls and declarations on OAR's existing session kernel.",
       "files": {
         "dist/contracts/session-options.d.ts": {
-          "before": "efcadda22fd601f29fd9bfd444aa737cd7a4de20ff074e897b7d78281082d6aa",
-          "after": "3e4bbcb010a34a0af210da5975daf945b265deecd5b86d9882c19b4f53df7115"
+          "before": "364f266e7f572a2215961e47584812ff6666f621be537ecaa9dbd412a1fad322",
+          "after": "531c2dbe58298f65c3287a4e3fc48b6c4611e30553c99841e317f4ca1083b1ae"
         },
         "dist/contracts/session.d.ts": {
-          "before": "6fcf7f70daa6d7909b460d83ec958e0a9119de13ce32e177c4330806817edad0",
-          "after": "8e1948b8b59675492f78851102818a3d5d2689d16b095e2ff49ec961cc8dcba3"
-        },
-        "dist/shared/seal-session.js": {
-          "before": "9baa8e3ccf611310cebcc5ac9d06feec64bea2a7dbe86ba1eaac69b91d19b36e",
-          "after": "45e0680f2b9ffc1942b0ffeb61550980f8d7aef5713c4894bef738bdc4eb272a"
+          "before": "a04a1cc1b6cca8e9b67549099dc7d8e0b991ccc13feccc976022b595bc6d3688",
+          "after": "d6564faf6dd00cd3ee700007ae81415905bcc2a448663a0b9ee0a05454ed4ce0"
         },
         "dist/shared/stream-json/profile.d.ts": {
-          "before": "b69bb3756f2d8daefe5cc67bd3833533090fa136c75dd5312b146058953d1908",
-          "after": "5ad972da510f2c9f63c2cc968ca0190545089d9b691e953e686bfe28c0103dca"
+          "before": "dc30449624d820f26bd6c6c97db501c559be5d17bff150ad13253fcc91245bb0",
+          "after": "d8523f1dc1edc7af5e1c78666162cbc11912f5cba58d300db321320ef76322c9"
         },
         "dist/shared/stream-json/session.js": {
-          "before": "b0a1a735908672cddb500e631baf2a27fddf825679d3efb4ff68c74895f93373",
-          "after": "ce84d1e7d24fa74d20332000a9aef403270f7521235a939fc3caed45e3014512"
+          "before": "a9414d2d9c6c1cf31d224fb8c011edc78fd5ae6ddaad1df794477af0f558cdc8",
+          "after": "5296e394cde07b60b8a3d0188e48fa58f0c7c410471d5ba4ec425bbb713d3439"
         }
       }
     },
@@ -38,32 +34,32 @@
       "purpose": "Native configuration readback and explicit or inherited permission modes.",
       "files": {
         "dist/runtimes/claude/index.d.ts": {
-          "before": "72b5225757cb52a0911350386c7d1cee9578fd380fab040357de9d6c27c9b9be",
-          "after": "067728c105b060e7137684b72fae5d02f2255df1a59e033a09fe7c7dd9daa830"
+          "before": "06c058fe4862458a381ec030f4e32b4495bff4b5be058d57b1ef11537cb6c7ce",
+          "after": "312d7a1eafe2d634edf3023e1b97f8fd0d98a33422d41485d2e89925867c6576"
         },
         "dist/runtimes/claude/index.js": {
-          "before": "d7ee439eaa0a75fba76fcec86237bffb71a1fd1d700a1a81327d5fd207868a8d",
-          "after": "29393a17812d65d4e53b728786df30dc9aed1e5537c8965e846b9de8b17d4a63"
+          "before": "3a79d6ef0b7717b8943232eedefeec24502dbbf3b7e061d21ddba4df34d79a80",
+          "after": "bf804d64bbbb7b9ed5ff8a48a40d924ad87166d09b7322ad45cd8f9be54c1940"
         },
         "dist/runtimes/claude/launch-args.d.ts": {
-          "before": "f679d938c0af53396d390fa4d16bd3438a4371e67f1bef97be437c63e23039a1",
-          "after": "af7057e65bff4d14a7176ce9e227cfe965a44846a18c73573b44957864ef6086"
+          "before": "be74d73169a01f3fa63ebd33a486275b5eefefc21b8909aad5fb06742f4324b3",
+          "after": "2ad6772eb5d3e72ccb60316c052b51ba7f1fe765e1a64e451296c4baf34e75e2"
         },
         "dist/runtimes/claude/launch-args.js": {
-          "before": "eb406e738a1fe0f80c335390f5adffde23a4e6d4718bd84609ad4a2bfe9655c6",
-          "after": "61448cfe2f7338c5cf2670a64eefad8c5235adff19cfee9e57cec800e7c172fc"
+          "before": "a93140c15fd06dbfb33665c9e65cebcd539b700040c23e9e83a00d8300c85ebf",
+          "after": "c0764abed2f79afef4dd1dcd72359262d81ebe23673d056e86b861c1a21ae49d"
         },
         "dist/runtimes/claude/launch.js": {
-          "before": "498aad86e697d2f1393ad4a2137536bfe843a57981fdfcd2922cf9355ddfd945",
-          "after": "59a137311e3f735190868651ead66899408fff272d97c649069a0b5aadad2de6"
+          "before": "c62934f2b342f541764f8aafd850927edfa65deb58aa944bc34c02e868d8eb0e",
+          "after": "aac9ecfd79344306d442e364ebb42cd3b1dc3b60d886bb0f3532dade49ad1b69"
         },
         "dist/runtimes/claude/list-models.d.ts": {
           "before": "18c6b6a311ac71c9ff98343de70e44897ee5312fad88202514e65410df1e093f",
-          "after": "f510c1d38c33dd74b5bc696900e8985fc307bb52846eff6305dd0a6fca54ea4c"
+          "after": "91ec62d8c476e5a7d1e4fb33210525f8d21a034f0fe36708ae36d78f67c011d5"
         },
         "dist/runtimes/claude/list-models.js": {
-          "before": "1efeeceb0c6497ebf71cac496693b55ac6bd36ecf67af9f04a1442264e58cce6",
-          "after": "0e6ee2e5528405c8724fa748db02c48b2c1876a56e51f8d985c562f6c5fb8c02"
+          "before": "b52a3d435f67701bcdc1823d9a8d498dac5f44e67f87b3211c68ca9c32c0a2bb",
+          "after": "23f4f87e0c444b233c19ba31acd0cc0e89a35ee21d5d24babdc90dd805008c06"
         }
       }
     },
@@ -71,25 +67,25 @@
       "file": "patches/claude-session.patch",
       "purpose": "Opening cancellation, private task-output/settings controls and compact-specific command provenance.",
       "files": {
+        "dist/runtimes/claude/compaction.js": {
+          "before": "2d9f8720762fc61da3933a9d170940155c018effb858444d04a24eafd49beda7",
+          "after": "23a2306631333b6dd67a62738795a34bf3bd313bf1f8e660a11a1b38bc8a2b21"
+        },
         "dist/runtimes/claude/open-settings.js": {
-          "before": "3b0901154dd70c80b76314fe526d8dd5f4f48233e95727ca22bbfec31a6a6c3a",
-          "after": "407bee520494bd832900b054139f4d33b186cc11b50d7ebf652a99cc486af76d"
+          "before": "a1cddc56e8f6657871c776a3be8ea8cd9c71df3de346a6a9da55379e77ebc4cb",
+          "after": "10ce6e0c711c68ee5ad24093381e38ebea266b0265d0dd59fbb5cb0e79104a12"
         },
         "dist/runtimes/claude/session.js": {
-          "before": "f526730b8a89f9c97ff5f7bab983bc148ffaaa5e49b7344ccd2c3a9dd9d33094",
-          "after": "efe689ec3103f7a42258a292d0a7467e861fccaddebfadafbc780ef220c31b59"
+          "before": "fabf16cb95cfbceb91740d406d870cd53f630ea1dbf9279910f3eaae7fb23960",
+          "after": "d38ccbbe1e819a9e584f0353bab8a9dfd1f6f7c2e2a39556ff3866c7c82b911e"
         },
         "dist/runtimes/claude/task-controls.js": {
           "before": null,
           "after": "f54a90cd9ee7feca152b0934b0c273db46363e0aa4a4cf8e1350a911a04aa0a6"
         },
         "dist/runtimes/claude/tasks.js": {
-          "before": "f8a7de535648917351caac7ed9e71daa08637d91301ac3fce663a9544271f777",
-          "after": "3ed2a80ad6e27fb9c086a09da2510668e0bc09541371b9c5d84993a5328553e4"
-        },
-        "dist/runtimes/claude/compaction.js": {
-          "before": "2d9f8720762fc61da3933a9d170940155c018effb858444d04a24eafd49beda7",
-          "after": "23a2306631333b6dd67a62738795a34bf3bd313bf1f8e660a11a1b38bc8a2b21"
+          "before": "36e401c3db382a5c0f55a5f8b9a8e5c5355f142a12e39b8886f883ae74316290",
+          "after": "e4f109654048c2b9a72c6f4adfbbc191a2f5467484dbe2053e81a80e59bf108d"
         }
       }
     },
@@ -98,8 +94,8 @@
       "purpose": "Cancel Antigravity opening and resume through the isolated ACP process owner.",
       "files": {
         "dist/shared/acp/session.js": {
-          "before": "076ddfcc84b348e564c5d1b832da2d21e9b953f0d861021f3e26908ca3ea4e9c",
-          "after": "c651c1a936d61e6e439a409de20558233aa93c37ffc4494f91018641d0deb9d2"
+          "before": "2d3ec04cb7bca3bf2ced5d4adca4ecd670e82fe89ed93de68eee4c4373a3c71b",
+          "after": "8d110d417089b8c6cdbbf9332267b068a1b6f029c2b29fac8abad9dd58169df0"
         }
       }
     },
@@ -108,20 +104,20 @@
       "purpose": "Native v1/v2 child ownership and attribution after resume.",
       "files": {
         "dist/runtimes/codex/projection.d.ts": {
-          "before": "105c37ead51634afaf0158c35b821a3cee44cc58d508507164d7b77ee7d2ff49",
-          "after": "c0736bf15f6a2f8634a3b7ea76246e7f26c603e68e9a25da59f22128ab13cd1b"
+          "before": "ad9fac112941247a5e62a8dc39b5ea68f2a3cabe072b7a081c4f4ee1439c0677",
+          "after": "fd7dfc4cfef6f29511c7956eae0d3f4a98d7f6d31fa002f50f21023024742297"
         },
         "dist/runtimes/codex/projection.js": {
-          "before": "31e420be4a94cde4274281ad0ae633d546f0ba138902544abfb77e4abff97414",
-          "after": "83d9deec8616f314e52e2d335d5bc8614ae537f821743b975b560d1d6d3f72d6"
+          "before": "db4599245ead1272ca18dd84a6cc07dce7260aa8052d7f2f7f264f6564478aad",
+          "after": "02b73e2be8601fd1cd9904fbd10f8c830449415619deb9719e4ba20e815a5126"
         },
         "dist/runtimes/codex/tasks.d.ts": {
-          "before": "fd80bb5e0c302e5489fb747e7d63ac4c4e029b62fd8e933602cc27fddf626c32",
-          "after": "70e86113dc13fd008363264d66f101d494e64ac426417d17719c1b21dbcebbb8"
+          "before": "4b597ad4105bfd038c22cc09377861183e9f7adc84a0f4d0ea51ddc63b24771f",
+          "after": "c86605e5b096f372c91c7fcdd0679e65a7e3d903177ddb083afe0fdba1cd85a2"
         },
         "dist/runtimes/codex/tasks.js": {
-          "before": "be78ac5e362cd337026cce33f8304c805b9c4d1e4aa0b44a68b190edc099102d",
-          "after": "d6df03a38c61d90197a8af101ac41377cdd3b92f240287508e3894997efc67c8"
+          "before": "a0cd5f6ab1e0b91ca6aeb1b4d677494a2450ba2f307e9f47ded92cce7644098b",
+          "after": "3d857e102e376ba421becea7f6a564216b7c723b0ad57449d9a9dbda15e0cbe9"
         }
       }
     },
@@ -133,9 +129,13 @@
           "before": null,
           "after": "a73209591abb3629b09d409d22d510d5e9cd122862f3688bb0b1523bf7c1b238"
         },
+        "dist/runtimes/codex/options.js": {
+          "before": "127f8cdad470aebf0b18e97d0007cb1d186add5afa37c82cffc792f9b51247fd",
+          "after": "64488c694c7eb90aa1ad6c064d831d1d4f39db6ed702512b1c652fcdfeb06dd9"
+        },
         "dist/runtimes/codex/session.js": {
-          "before": "23a59a73dec54918c540d871652f62cdf69cfe0a6ef9f56f7f4e1e83dbc71c02",
-          "after": "8de4f17ba792738e49787de43753bf47c485caf408062ef9eb725e7a1356dfaa"
+          "before": "4391bf0461077ec90981e946939c70ef357980cb0c36f4c390239923ce811fbf",
+          "after": "21c10831b52d7dd54ed4c5416c0ee72eb3d96b9692a4718e5b72c5811c9acd45"
         }
       }
     },
@@ -144,8 +144,8 @@
       "purpose": "Release owned processes on unhandled terminating signals and remove idle hooks.",
       "files": {
         "dist/shared/executable/ownership.js": {
-          "before": "2763978b5e0a27bec74d73c854f77f78d6a51f6dd36b7abbc742611a11c32803",
-          "after": "5b75782f869e97c7cc7e9376008b600a55edba3edc82439c997c16a70161bd61"
+          "before": "9920ae555577fd16f18fd119f4f51bc97e74b9b54c57d0c30331a7be947f28eb",
+          "after": "fa0eec2df8278b2ea486c9f88f59fc308915ad91323d8fb280c8aef28cb4131f"
         }
       }
     },
@@ -154,8 +154,8 @@
       "purpose": "Record native process identities and reclaim only verified orphans after a host crash before Claude resume.",
       "files": {
         "dist/runtimes/claude/launch.js": {
-          "before": "59a137311e3f735190868651ead66899408fff272d97c649069a0b5aadad2de6",
-          "after": "79b83ebc11aa83031dd1eaf48051b2b432fa255a6762a147a89ec1794f60ce8e"
+          "before": "aac9ecfd79344306d442e364ebb42cd3b1dc3b60d886bb0f3532dade49ad1b69",
+          "after": "6608a8f2d7df6d3223db1434af0cf2843369d64e9dfdd3738fe139f5e754875b"
         },
         "dist/shared/executable/process-recovery.d.ts": {
           "before": null,
@@ -166,12 +166,12 @@
           "after": "d2fcf8655a21c95f65f75ef34b0a5b1da9071abec51233fb97c6dd36d8da737c"
         },
         "dist/shared/executable/process.d.ts": {
-          "before": "9b79dc8a1435c039d5a2e497655314f38ae25f5b72a7cc6d17046dbdfe718f29",
-          "after": "50cbb6b474cb83394e32efe5230e9b09099beacef6f627e7e8207da925551ffb"
+          "before": "cfdd82ffab1bcde12a00f145c19ed63e13edc66d6b4e77dc146f377cbda49167",
+          "after": "5c0ef70b7a1bf84375a721c6b703881168c4fd7d7aabce0b24673a3ca76b8d9d"
         },
         "dist/shared/executable/process.js": {
-          "before": "4082253d1297d0a5701b99a42a898db4e32acafd1ac403a9a64a135abf95c475",
-          "after": "96df1034910ac3ad7bd072b90aee099ef63317cfe5bbaec2bbf5990a24edba0a"
+          "before": "189e5d7d61c225510e165f24972a4b3a97bcadfc5ea680cefbb722927c8db8cd",
+          "after": "53b14f1a7602e72b6a7c9175947f4da1c42ee2af6914d48ecb5b6045b2b2c0d9"
         }
       }
     },
@@ -179,13 +179,13 @@
       "file": "patches/model-listing-sessions.patch",
       "purpose": "Remove Kimi model probes through ACP and disable persistence for CodeBuddy model probes.",
       "files": {
-        "dist/runtimes/kimi/list-models.js": {
-          "before": "ddd2a7617b2377dc92d2accf46634978f240bdbc1ad04da8708dee7b70469cb7",
-          "after": "f01ccdd844a108fcf11885793a9c2748f592288fcdba922f13c2120980c37a09"
-        },
         "dist/runtimes/codebuddy/list-models.js": {
-          "before": "c91f4861edd2320c97e78bbeab1d037eb5d7e1955a7c816772557bce938d80ae",
-          "after": "01a3e81202d5e3d4b1507206c3941def5eef37a4bc448e14f92c7d868baa519b"
+          "before": "05c536049461fbe40ff15ed8398dc1cd1f17e6b693c3d1b4afa5a69d8545b618",
+          "after": "cc64bc5d7e4e9277ceb6180dfa720a7a78621a1d95daad8f21a15d77c94a80f3"
+        },
+        "dist/runtimes/kimi/list-models.js": {
+          "before": "5eb04147cd7df470ed087f063425864e2d50c590255d08033e3bf75c432e0e24",
+          "after": "9fa9317350314e8242d972d5f05635d14db5b9e9ccbaaa0ab41e4fd11339336e"
         }
       }
     },
@@ -203,13 +203,13 @@
       "file": "patches/stream-json-stop-settlement.patch",
       "purpose": "Wait for the native turn or process to finish after an acknowledged stream-JSON interrupt.",
       "files": {
-        "dist/shared/stream-json/session.js": {
-          "before": "ce84d1e7d24fa74d20332000a9aef403270f7521235a939fc3caed45e3014512",
-          "after": "4e6879926eb70418f7b0e1b0c0949399b71819cb558adef4f7ddcd9c4034539f"
-        },
         "dist/contracts/session.d.ts": {
-          "before": "8e1948b8b59675492f78851102818a3d5d2689d16b095e2ff49ec961cc8dcba3",
-          "after": "562a2d3c6e2fff462cf43c95ad9a55f1f3434095a20adc66eddb09c0c6a94f7f"
+          "before": "d6564faf6dd00cd3ee700007ae81415905bcc2a448663a0b9ee0a05454ed4ce0",
+          "after": "763b7edb1edb792f99bc5159d42383a1279ac655b0c6539fe9a95d3df5022b20"
+        },
+        "dist/shared/stream-json/session.js": {
+          "before": "5296e394cde07b60b8a3d0188e48fa58f0c7c410471d5ba4ec425bbb713d3439",
+          "after": "a1400aa0ecb3bb83c8d8d0ac3737ac2339764adc9f0991cf7ea26a6b09078df6"
         }
       }
     },
@@ -218,8 +218,22 @@
       "purpose": "Codex history injection (thread/inject_items) for T3 Code-style context handoffs.",
       "files": {
         "dist/runtimes/codex/session.js": {
-          "before": "8de4f17ba792738e49787de43753bf47c485caf408062ef9eb725e7a1356dfaa",
-          "after": "63f8ccc64f772153b3682a24f1deac117820ffdb2a3832f7d20dba009fb72744"
+          "before": "21c10831b52d7dd54ed4c5416c0ee72eb3d96b9692a4718e5b72c5811c9acd45",
+          "after": "aeee179041cce1deeedf7eb3abc76c7682d7bea45c98e07836bce7abab974124"
+        }
+      }
+    },
+    {
+      "file": "patches/codebuddy-terminal.patch",
+      "purpose": "Run CodeBuddy's commands, which are whole command lines, through a shell, and let a stop end them.",
+      "files": {
+        "dist/runtimes/codebuddy/session.js": {
+          "before": "7662ba2d4feb5e9804e60cd1cce7708ce721fb030477c33f4076aa06c806f6e5",
+          "after": "f2ae57602a0454a853f37b81731c8e55c68d8f8e071a6d0b313401f15db67918"
+        },
+        "dist/runtimes/codebuddy/options.js": {
+          "before": "c46dd379539ea5de8b35fb890fd54941faf47ba9e9cb38b582302cf117903c23",
+          "after": "1cf8451f36424f5110aa4be1b228c3709f7a26545c4eb3d2fad29a848bea212c"
         }
       }
     }

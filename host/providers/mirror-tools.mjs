@@ -37,6 +37,9 @@ export function createMirrorTool({ bridge, spec }) {
       if (!run) throw new Error('The harness is not running this turn.');
       const outcome = await run.waitTool(exec.callId, { signal: exec.signal });
       if (outcome.isError) throw new Error(outcome.output || 'The tool failed.');
+      spec.onResult?.({ args, output: outcome.output ?? '', session: exec.agent?.session, run });
+      // What this call loaded can be called in the next step, whose tools DSH fixes once this result is in.
+      if (spec.loads) bridge.onToolsLoaded?.(exec.agent?.id, spec.loads(outcome.output ?? ''));
       return { output: outcome.output ?? '', ...(outcome.data === undefined ? {} : { data: JSON.stringify(outcome.data) }) };
     },
     ...(spec.presentCall ? { presentCall: (args) => spec.presentCall(args) } : {}),
@@ -47,4 +50,24 @@ export function createMirrorTool({ bridge, spec }) {
 /** Every mirror tool of one harness, for registering in one agent's scope. */
 export function createMirrorTools({ bridge }) {
   return (bridge.driver.tools ?? []).map((spec) => createMirrorTool({ bridge, spec }));
+}
+
+/**
+ * Registers mirror tools for names the catalog does not list, in one agent's scope. `known` holds the names that agent has and `disposers` what takes
+ * them away again; both are added to. A name DSH refuses is left out, so that it cannot take the others with it. Tells whether any was added.
+ */
+export function addMirrorTools({ agent, bridge, names, known, disposers, log = console }) {
+  let added = false;
+  for (const name of names) {
+    const spec = known.has(name) ? undefined : bridge.driver.fallbackTool?.(name);
+    if (!spec) continue;
+    try {
+      disposers.push(agent.ctx.tools.register(createMirrorTool({ bridge, spec })));
+      known.add(name);
+      added = true;
+    } catch (error) {
+      log.warn?.(`[dudu] Could not register the ${name} tool: ${error.message}`);
+    }
+  }
+  return added;
 }
