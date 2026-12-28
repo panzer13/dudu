@@ -57,7 +57,11 @@ enum DuduLog {
         // 2026-12-14: where the row is in the list (from the start, from the end, of how many), how many rows reach below their cells, and the seconds (in ms) a `chat.layout.after` look came after it.
         "overlapPoints", "rowFromStart", "rowFromEnd", "rowCount", "overflowRows", "afterMs",
         // How many of the App's Keychain items there are and how many of them can be read after the first unlock (2026-11-22): numbers only.
-        "keychainItems", "keychainAfterFirstUnlock"
+        "keychainItems", "keychainAfterFirstUnlock",
+        // How many rows an older page held the reader by, and how many frames it took to settle (`chat.prepend.*`, 2026-12-22): numbers only.
+        "anchorCount", "prependFrames",
+        // In how many frames the history was drawn at its top after it was thrown there (`chat.teleport.shown`, 2026-12-26): 0 when it was put back before a frame was drawn.
+        "framesAtTop"
     ]
     private static let allowedGeometryKeys: Set<String> = [
         "bottomY", "viewportHeight", "lastRowHeight", "contentHeight", "contentOffset", "topInset", "bottomInset",
@@ -66,6 +70,8 @@ enum DuduLog {
         "rowCellHeight", "rowContentHeight", "rowContentTop", "rowPaddingTop", "rowPaddingBottom",
         // Where the history's offset was and where it landed when SwiftUI's List threw it to the top (`chat.scroll.teleport`, 2026-11-24).
         "offsetFrom", "offsetTo",
+        // How far the row the reader was looking at ended from where it was when an older page had settled (`chat.prepend.end`, 2026-12-22).
+        "readerShift",
         "longestFrameMs", "firstFrameMs", "longestFrameAtMs", "maxReverseProgress", "finalProgress",
         "viewportWidth", "contentWidth", "contentOffsetX",
         "boardX", "chatX", "boardWidth", "chatWidth", "boardProgress", "pageProgress",
