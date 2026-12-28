@@ -217,7 +217,7 @@ test('every Pi tool is drawn, a failing command is an error, steps and tokens ar
   for (const message of messages) assert.deepEqual([message.data.usage.inputTokens, message.data.usage.outputTokens, message.data.usage.totalTokens], [20, 5, 25], 'each model request is counted once');
   assert.deepEqual(turn.at(-1).data.reason, { kind: 'completed' });
   assert.deepEqual((await probe({ action: 'jobs', sessionId })).jobs, [], 'Pi has no background tasks, and a foreground command is no job');
-  assert.equal(JSON.stringify((await probe({ action: 'commands', sessionId })).names), JSON.stringify(['compact', 'export', 'feedback', 'goal', 'permission', 'plan']));
+  assert.equal(JSON.stringify((await probe({ action: 'commands', sessionId })).names), JSON.stringify(['compact', 'export', 'feedback', 'goal', 'permission']), '/plan is DSH\'s own loop\'s: a harness is not offered it');
 });
 
 test('the thinking level chosen in DSH reaches Pi\'s model', async () => {
