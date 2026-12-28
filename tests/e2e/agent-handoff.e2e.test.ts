@@ -53,6 +53,8 @@ async function switchTo(page: Page, id: number, agent: string) {
   await model.click();
   const effort = picker.getByRole('menuitemradio').first();
   if (await effort.count()) await effort.click();
+  // a conversation that already ran is handed over only after the person confirms it
+  await page.getByRole('dialog', { name: 'Switch agent', exact: true }).getByRole('button', { name: 'Confirm', exact: true }).click();
   await toast(page, `Assigned to ${agent}`).waitFor();
 }
 async function say(id: number, text: string, api: string | undefined) {

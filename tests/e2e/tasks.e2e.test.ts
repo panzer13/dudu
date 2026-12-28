@@ -43,7 +43,7 @@ test('scheduled tasks can be created from presets, edited, paused and reopened w
   await dialog.locator('aside button').filter({ hasText: 'Daily project digest' }).waitFor();
   await dialog.getByRole('textbox', { name: 'Automation task name', exact: true }).fill('Updated project digest');
   const updated = response('update');
-  await dialog.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Confirm', exact: true }).click();
   assert.equal((await (await updated).json()).task.title, 'Updated project digest');
   await page.reload();
   await page.getByRole('button', { name: 'Dudu', exact: true }).first().click();

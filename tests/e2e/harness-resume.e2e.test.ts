@@ -47,7 +47,7 @@ export function apply(ctx) {
       const agent = ctx.agents.get(sessionId);
       return Response.json({
         events: inspected.events, options: agent?.options,
-        tools: agent?.ctx.tools.schemas(agent).map(tool => tool.name),
+        tools: agent?.ctx.tools.getAll(agent).map(tool => tool.name),
         permissions: agent && ctx.sessionProjections.stateOf(agent.session, 'permissions'),
       });
     },
