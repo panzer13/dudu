@@ -20,6 +20,7 @@ before(async () => {
   await writeFile(join(plugin, 'package.json'), JSON.stringify({ name: 'dudu-pi-probe', version: '1.0.0', type: 'module', main: 'index.mjs', dsh: { bundle: { patch: './cordis.patch.yml' } } }));
   await writeFile(join(plugin, 'cordis.patch.yml'), '- insert:\n    - id: dudu-pi-probe\n      name: dudu-pi-probe\n');
   await writeFile(join(plugin, 'index.mjs'), `
+import { dshModelCatalog } from ${JSON.stringify(new URL('../../host/dudu-plugin/dsh-compat.mjs', import.meta.url).href)};
 import { readSessionHistory } from ${JSON.stringify(new URL('../../host/dudu-plugin/dist/dsh-session-history.mjs', import.meta.url).href)};
 export const name = 'dudu-pi-probe';
 export const inject = ['connection', 'sessionController', 'sessionQuery', 'workspaceRegistry', 'agents', 'jobs', 'commands'];
@@ -31,13 +32,13 @@ export function apply(ctx) {
       const { action, sessionId } = body;
       const agent = () => ctx.agents.get(sessionId);
       if (action === 'catalog') {
-        const catalog = await ctx.sessionController.modelCatalog();
+        const catalog = await dshModelCatalog(ctx);
         return Response.json({ groups: catalog.groups.map((g) => ({ id: g.id, name: g.name, models: g.models.map((m) => ({ id: m.id, name: m.name, efforts: m.reasoning?.efforts?.map((e) => e.id) })) })) });
       }
       if (action === 'create') {
         const workspace = await ctx.workspaceRegistry.create(body.cwd);
         const created = await ctx.sessionController.create({ workspaceId: workspace.id });
-        const catalog = await ctx.sessionController.modelCatalog();
+        const catalog = await dshModelCatalog(ctx);
         const model = body.model ?? catalog.groups.find((g) => g.id === body.provider)?.models[0]?.id;
         if (!model) throw new Error('no model for ' + body.provider);
         await ctx.sessionController.selectModel({ sessionId: created.sessionId, provider: body.provider, model, ...(body.effort ? { reasoningEffort: body.effort } : {}) });
@@ -216,7 +217,7 @@ test('every Pi tool is drawn, a failing command is an error, steps and tokens ar
   for (const message of messages) assert.deepEqual([message.data.usage.inputTokens, message.data.usage.outputTokens, message.data.usage.totalTokens], [20, 5, 25], 'each model request is counted once');
   assert.deepEqual(turn.at(-1).data.reason, { kind: 'completed' });
   assert.deepEqual((await probe({ action: 'jobs', sessionId })).jobs, [], 'Pi has no background tasks, and a foreground command is no job');
-  assert.equal(JSON.stringify((await probe({ action: 'commands', sessionId })).names), JSON.stringify(['compact', 'export', 'feedback', 'goal', 'permission', 'plan']));
+  assert.equal(JSON.stringify((await probe({ action: 'commands', sessionId })).names), JSON.stringify(['compact', 'export', 'feedback', 'goal', 'permission']), '/plan is DSH\'s own loop\'s: a harness is not offered it');
 });
 
 test('the thinking level chosen in DSH reaches Pi\'s model', async () => {

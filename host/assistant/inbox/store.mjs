@@ -29,6 +29,7 @@
 //                                          mark off: a deleted row is back where it was, a handled one is waiting again, and a row shared or made into
 //                                          an issue by mistake is unlinked and waiting again too (the issue's own note of it is untouched)
 //   link(id, { issueId, verdict })         the owner made an issue of the row (verdict 'issue') or shared it to one (verdict 'note')
+//   probeState(connector, command) / keepProbe(connector, command, { hash, output }) / dropProbe(connector)   what a collector's pre-check command said at its last collection (collectors/probe.mjs)
 //   lastMe(connector)                      who the owner is on that source, as the latest collection that said so named them: { name, id } | null
 //   startRun / finishRun / lastRun / lastFinished / lastGood / lastStarted   collect_runs: one row per collection of a connector
 //
@@ -94,6 +95,20 @@ export function migrateInbox(db) {
   );
   CREATE INDEX IF NOT EXISTS collect_runs_connector ON collect_runs(connector, id);
   `);
+}
+
+/** The pre-check of a collector (collectors/probe.mjs): what its command said when the collector last collected, and `skipped`, a run it made unnecessary. Not a numbered step (issues/schema.mjs `migrate`). */
+export const hasInboxProbes = (db) => Boolean(db.prepare("SELECT 1 FROM pragma_table_info('collect_runs') WHERE name = 'skipped'").get()
+  && db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'probe_state'").get());
+
+export function addInboxProbes(db) {
+  db.exec(`CREATE TABLE IF NOT EXISTS probe_state (
+    connector TEXT PRIMARY KEY,
+    command TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    output TEXT NOT NULL
+  )`);
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('collect_runs') WHERE name = 'skipped'").get()) db.exec('ALTER TABLE collect_runs ADD COLUMN skipped INTEGER NOT NULL DEFAULT 0');
 }
 
 /** The owner's marks on a record. Safe to run twice (ALTER TABLE is not). */
@@ -544,15 +559,25 @@ export function createInbox(db, { now = Date.now } = {}) {
       return value && typeof value === 'object' && (value.name || value.id) ? { name: String(value.name ?? ''), id: String(value.id ?? '') } : null;
     } catch { return null; }
   };
-  const finishRun = (runId, { ok, added = 0, seen = 0, rejected = 0, created = 0, error = null, notesChanged = false, me = null }) => {
-    sql('UPDATE collect_runs SET finished_at = ?, ok = ?, added = ?, seen = ?, rejected = ?, created = ?, error = ?, notes_changed = ?, me = ? WHERE id = ?')
-      .run(now(), ok ? 1 : 0, added, seen, rejected, created, error ? String(error).slice(0, 500) : null, notesChanged ? 1 : 0, me ? JSON.stringify(me) : null, runId);
+  const finishRun = (runId, { ok, added = 0, seen = 0, rejected = 0, created = 0, error = null, notesChanged = false, me = null, skipped = false }) => {
+    sql('UPDATE collect_runs SET finished_at = ?, ok = ?, added = ?, seen = ?, rejected = ?, created = ?, error = ?, notes_changed = ?, me = ?, skipped = ? WHERE id = ?')
+      .run(now(), ok ? 1 : 0, added, seen, rejected, created, error ? String(error).slice(0, 500) : null, notesChanged ? 1 : 0, me ? JSON.stringify(me) : null, skipped ? 1 : 0, runId);
   };
-  const runView = (row) => row ? ({ id: row.id, connector: row.connector, startedAt: row.started_at, finishedAt: row.finished_at, ok: row.ok === null ? null : Boolean(row.ok), added: row.added, seen: row.seen, rejected: row.rejected, created: row.created, error: row.error, notesChanged: Boolean(row.notes_changed), me: meOf(row.me) }) : null;
+  const runView = (row) => row ? ({ id: row.id, connector: row.connector, startedAt: row.started_at, finishedAt: row.finished_at, ok: row.ok === null ? null : Boolean(row.ok), added: row.added, seen: row.seen, rejected: row.rejected, created: row.created, error: row.error, notesChanged: Boolean(row.notes_changed), me: meOf(row.me), skipped: Boolean(row.skipped) }) : null;
   const lastRun = (connector) => runView(sql('SELECT * FROM collect_runs WHERE connector = ? ORDER BY id DESC LIMIT 1').get(connector));
   const lastFinished = (connector) => runView(sql('SELECT * FROM collect_runs WHERE connector = ? AND finished_at IS NOT NULL ORDER BY id DESC LIMIT 1').get(connector));
-  /** The last collection of the connector that finished well: where `since` comes from. */
-  const lastGood = (connector) => runView(sql('SELECT * FROM collect_runs WHERE connector = ? AND ok = 1 ORDER BY id DESC LIMIT 1').get(connector));
+  /** The last collection of the connector that finished well: where `since` comes from. A run that the pre-check skipped collected nothing, so it is not one. */
+  const lastGood = (connector) => runView(sql('SELECT * FROM collect_runs WHERE connector = ? AND ok = 1 AND skipped = 0 ORDER BY id DESC LIMIT 1').get(connector));
+  /** What the pre-check command of the connector said at its last successful collection, when it was that command: { hash, output } | null. */
+  const probeState = (connector, command) => {
+    const row = sql('SELECT command, hash, output FROM probe_state WHERE connector = ?').get(connector);
+    return row && row.command === command ? { hash: row.hash, output: row.output } : null;
+  };
+  const keepProbe = (connector, command, { hash, output }) => {
+    sql('INSERT INTO probe_state (connector, command, hash, output) VALUES (?, ?, ?, ?) ON CONFLICT(connector) DO UPDATE SET command = excluded.command, hash = excluded.hash, output = excluded.output')
+      .run(connector, command, hash, output);
+  };
+  const dropProbe = (connector) => { sql('DELETE FROM probe_state WHERE connector = ?').run(connector); };
   /** Who the owner is on this source, from the latest collection that named them. */
   const lastMe = (connector) => meOf(sql("SELECT me FROM collect_runs WHERE connector = ? AND me IS NOT NULL ORDER BY id DESC LIMIT 1").get(connector)?.me);
   const lastStarted = (connector) => sql('SELECT MAX(started_at) AS at FROM collect_runs WHERE connector = ?').get(connector)?.at ?? null;
@@ -569,6 +594,6 @@ export function createInbox(db, { now = Date.now } = {}) {
     prune: track(prune, (result) => result.deleted > 0), dropUntouched: track(dropUntouched),
     done: track(done), remove: track(remove), restore: track(restore), link: track(link),
     addContext, pending, waiting, issueFor, list, search, countMatches, get, forIssue, unreadCount, tabCount, browse,
-    startRun, finishRun, lastRun, lastFinished, lastGood, lastStarted, lastMe,
+    startRun, finishRun, lastRun, lastFinished, lastGood, lastStarted, lastMe, probeState, keepProbe, dropProbe,
   };
 }

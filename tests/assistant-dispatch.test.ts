@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createCollectors } from '../host/assistant/collectors/index.mjs';
 import { createConnectors } from '../host/assistant/connectors/index.mjs';
+import { decide as decideProbe } from '../host/assistant/collectors/probe.mjs';
 import { createDispatch } from '../host/assistant/dispatch/index.mjs';
 import { createHandOut } from '../host/assistant/dispatch/hand-out.mjs';
 import { allowedAccess, grantAccess, sessionOptions, tablePriority, urgentAllowed } from '../host/assistant/dispatch/rules.mjs';
@@ -466,3 +467,39 @@ test('matching owner rules supply the session folder and model; examples and con
     assert.deepEqual([['danger-full-access', 'read-only'], ['read-only', 'workspace-write'], [undefined, 'workspace-write'], ['root', 'read-only'], ['workspace-write', 'danger-full-access']].map(([asked, allowed]) => grantAccess(asked, allowed as string)),
       ['read-only', 'read-only', 'workspace-write', 'read-only', 'workspace-write']);
   });
+
+test('a scheduled collection is skipped while its pre-check command says the same, a change is told to the collection, and what the command said is kept only after a collection succeeded', async (t) => {
+  let said = 'a\nb';
+  const ran: string[] = [];
+  const probe = (args: any) => decideProbe({ ...args, run: async () => { ran.push(said); return { code: 0, stdout: said, stderr: '', timedOut: false, truncated: false, failed: null }; } });
+  const w = world(t, { probe });
+  w.sources.dudu.update('mail', { probe: 'node check' });
+  w.records.set('mail', [rec('m1')]);
+  const scheduled = () => w.dispatch.intake({ only: ['mail'], scheduled: true });
+
+  assert.equal(firstOp(await scheduled()).added, 1, 'the first time the collection runs');
+  assert.equal(w.collected.length, 1);
+  const quiet = await scheduled();
+  assert.equal(w.collected.length, 1, 'the same output: no collection and no model');
+  assert.equal(firstOp(quiet).status, 'unchanged');
+  assert.equal(w.issues.inbox.lastRun('mail').skipped, true);
+  assert.equal(w.issues.inbox.lastGood('mail').skipped, false, '`since` still comes from the last real collection');
+
+  await w.dispatch.intake({ only: ['mail'] });
+  assert.equal(w.collected.length, 2, 'a collection someone asked for always runs');
+
+  said = 'a\nc';
+  w.records.set('mail', new Error('the service is down'));
+  const failed = await scheduled();
+  assert.equal(w.collected.length, 3);
+  assert.match(w.collected[2].changed, /- b\n\+ c/, 'the model is told what changed');
+  assert.equal(failed.collectors[0].ok, false);
+  await scheduled();
+  assert.equal(w.collected.length, 4, 'a collection that failed is tried again although the command said the same');
+
+  w.records.set('mail', [rec('m2')]);
+  await scheduled();
+  assert.equal(w.collected.length, 5);
+  await scheduled();
+  assert.equal(w.collected.length, 5, 'and once it succeeded the new output is the one to compare with');
+});

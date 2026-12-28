@@ -22,6 +22,16 @@ final class ChatReadingTeleportTests: XCTestCase {
         XCTAssertNil(policy.layout(geometry, interacting: true, row: { _ in nil }, topRow: { nil }), "once")
     }
 
+    /// 2026-12-26: a new page of two short messages replaced the saved history, stood at the top of the screen and dropped to its bottom 0.2 s later, when the earlier messages came.
+    func testAFollowedHistoryThatDoesNotFillTheScreenStandsAtItsEndOnlyWhileEarlierMessagesAreToCome() {
+        let short = ChatReadingGeometry(offsetY: -112, contentHeight: 652, viewportHeight: 912, insetTop: 112, insetBottom: 0)
+        var policy = ChatReadingPolicy()
+        XCTAssertNil(policy.layout(short, interacting: false, row: { _ in nil }, topRow: { nil }))
+        policy.hasEarlier = true
+        XCTAssertEqual(policy.layout(short, interacting: false, row: { _ in nil }, topRow: { nil }), ChatReadingWrite(y: -260, reason: .follow))
+        XCTAssertNil(policy.layout(short, interacting: true, row: { _ in nil }, topRow: { nil }), "the reader's finger owns the offset")
+    }
+
     func testNothingElseIsTakenForAThrow() {
         for (old, new) in [(3984.0, 3800.0), (300.0, -126.0), (-126.0, 3000.0), (3984.0, 2000.0)] {
             var policy = reading()

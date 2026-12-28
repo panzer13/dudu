@@ -1,4 +1,5 @@
 import { providerFamily } from '../catalog.mjs';
+import { QUESTION_CALL } from '../drivers/codex-tools.mjs';
 import { buildSessionEvents } from './session-events.mjs';
 import { canReadSessionHistory, readSessionHistory, scanSessionHistory } from '../../dsh-session-history.mjs';
 import { IMAGE_MARKER, userContent } from './images.mjs';
@@ -11,6 +12,9 @@ const SYNC_EVENTS = new Set(['user/message', 'assistant/message', 'turn/start', 
 const SYNC_PAGE_EVENTS = 128;
 const SYNC_LOOKBACK_EVENTS = 8192;
 
+// A question of Codex's own tool: DSH has the call, Codex's store does not, so the two sides are compared without it.
+const unstored = (block) => block.type === 'tool-call' && block.name === QUESTION_CALL;
+
 function reconciliationEvent(event) {
   if (event.type === 'user/message' && Array.isArray(event.data.content)) {
     const content = event.data.content.map((block) => block.type === 'text' ? { type: 'text', text: block.text } : { type: block.type });
@@ -18,7 +22,7 @@ function reconciliationEvent(event) {
   }
   if (event.type !== 'assistant/message') return event;
   const { content, source } = event.data.message;
-  const blocks = content.map((block) => {
+  const blocks = content.filter((block) => !unstored(block)).map((block) => {
     if (block.type === 'tool-call') return { type: block.type, id: block.id };
     if (block.type === 'text') return { type: block.type, text: block.text };
     return { type: block.type };
@@ -85,7 +89,7 @@ const supported = (block) => ['text', 'reasoning', 'tool-call'].includes(block.t
 // before adding the rest. A different branch or a source behind DSH is left alone.
 function remainingSteps(turn, events, known) {
   const seen = events.flatMap((event) => event.type === 'assistant/message'
-    ? event.data.message.content.filter(supported).map((block) => ({ ...block }))
+    ? event.data.message.content.filter((block) => supported(block) && !unstored(block)).map((block) => ({ ...block }))
     : []);
   const steps = [];
   for (const step of turn.steps) {

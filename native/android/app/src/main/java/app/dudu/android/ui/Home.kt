@@ -338,7 +338,8 @@ private fun FeatureSheet(route: Route, state: UiState, model: DuduViewModel) {
             "preferences", "task", "record" -> 760.dp
             else -> 660.dp
         }
-        CompositionLocalProvider(LocalSheetHeight provides { measured = it }) {
+        val folds = remember { mutableStateOf(emptySet<String>()) }
+        CompositionLocalProvider(LocalSheetHeight provides { measured = it }, LocalSheetFolds provides folds) {
             Box(Modifier.fillMaxWidth().height(height)) { FeatureScreen(route, state, model) }
         }
     }

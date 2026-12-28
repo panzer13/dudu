@@ -154,7 +154,7 @@ test('only a phone that declared a capability is given what needs it', () => {
   assert.equal(understands(cleanClient({}, 'ios'), 'settings-ui-2'), false, 'an app that said nothing is the baseline');
   assert.equal(understands(undefined, 'settings-ui-2'), false);
   assert.deepEqual(cleanClient({ app: { platform: 'beos', version: '<script>', build: 'x' }, capabilities: new Array(100).fill('a') }, 'android'), { platform: 'android', capabilities: ['a'] });
-  assert.equal(cleanClient({ capabilities: Array.from({ length: 100 }, (_, index) => `c${index}`) }).capabilities.length, 32);
+  assert.equal(cleanClient({ capabilities: Array.from({ length: 100 }, (_, index) => `c${index}`) }).capabilities.length, 100);
 });
 
 test('native API uses authenticated HTTP only and limits the public probe to a metadata-free proof', async (t) => {

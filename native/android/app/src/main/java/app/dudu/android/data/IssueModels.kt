@@ -30,17 +30,19 @@ data class IssueModelChoice(val id: String, val provider: String, val model: Str
     val group: String? = null, val badge: IssueModelBadge? = null) {
     val selection get() = IssueModelSelection(provider, model, defaultEffort)
     fun matches(selection: IssueModelSelection?) = selection != null && provider == selection.provider && model == selection.model
+
+    companion object {
+        fun parse(item: JSONObject) = IssueModelChoice(item.getString("id"), item.getString("provider"), item.getString("model"), item.getString("name"),
+            item.rows("efforts").map { it.getString("id") to it.getString("name") }, item.nullableString("defaultEffort"),
+            item.nullableString("group"),
+            IssueModelBadge.parse(item.optJSONObject("badge")))
+    }
 }
 
 data class IssueModelOptions(val models: List<IssueModelChoice>, val selection: IssueModelSelection?) {
     companion object {
         fun parse(value: JSONObject) = IssueModelOptions(
-            value.getJSONArray("models").objects().map { item ->
-                IssueModelChoice(item.getString("id"), item.getString("provider"), item.getString("model"), item.getString("name"),
-                    item.rows("efforts").map { it.getString("id") to it.getString("name") }, item.nullableString("defaultEffort"),
-                    item.nullableString("group"),
-                    IssueModelBadge.parse(item.optJSONObject("badge")))
-            },
+            value.getJSONArray("models").objects().map(IssueModelChoice::parse),
             value.optJSONObject("selection")?.let(IssueModelSelection::parse),
         )
     }

@@ -78,12 +78,13 @@ function CollectorForm({ collector, connectors, busy, problem, onSave, onCancel 
   const [name, setName] = useState(collector?.name ?? '');
   const [connector, setConnector] = useState(collector?.connector ?? connectors[0]?.id ?? '');
   const [frequency, setFrequency] = useState(collector?.frequency ?? '');
+  const [probe, setProbe] = useState(collector?.probe ?? '');
   const [prompt, setPrompt] = useState(collector?.prompt ?? '');
   const options = connectors.map((entry) => ({ value: entry.id, label: entry.name, hint: T.settings.connectors.kind[entry.kind] }));
   const changed = !collector || name.trim() !== collector.name || connector !== collector.connector || prompt.trim() !== collector.prompt.trim()
-    || frequency.trim() !== (collector.frequency ?? '');
+    || frequency.trim() !== (collector.frequency ?? '') || probe.trim() !== (collector.probe ?? '');
   const ready = Boolean(name.trim() && connector && prompt.trim() && changed && !busy);
-  const submit = () => { if (ready) onSave({ name: name.trim(), connector, frequency: frequency.trim(), prompt: prompt.trim() }); };
+  const submit = () => { if (ready) onSave({ name: name.trim(), connector, frequency: frequency.trim(), probe: probe.trim(), prompt: prompt.trim() }); };
   return (
     <form
       ref={form} data-inline-form="" className="flex flex-col gap-3"
@@ -96,6 +97,7 @@ function CollectorForm({ collector, connectors, busy, problem, onSave, onCancel 
       <Field aria-label={C.name} placeholder={C.name} maxLength={100} autoFocus required value={name} disabled={busy} onChange={(event) => setName(event.target.value)} />
       <Choice label={C.connector} value={connector} options={options} disabled={busy} onChange={setConnector} />
       <FrequencyField value={frequency} disabled={busy} onChange={setFrequency} />
+      <Field aria-label={C.probe} placeholder={C.probe} maxLength={2000} spellCheck={false} className={probe ? 'font-mono text-[13px]' : undefined} value={probe} disabled={busy} onChange={(event) => setProbe(event.target.value)} />
       <TextField aria-label={C.prompt} placeholder={C.prompt} rows={3} maxLength={20_000} required value={prompt} disabled={busy} spellCheck={false}
         className="min-h-[88px] resize-y" onChange={(event) => setPrompt(event.target.value)} />
       <Problem>{problem}</Problem>

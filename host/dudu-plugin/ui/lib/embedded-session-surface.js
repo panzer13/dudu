@@ -1,5 +1,5 @@
 /**
- * DSH 0.2.2's sidebar commands require the native main Session surface.
+ * DSH's sidebar commands require the native main Session surface.
  * Embedded conversation.content alone has no sidebar surface. Route a command
  * through the owning Session and wait for its native header's committed mount.
  */

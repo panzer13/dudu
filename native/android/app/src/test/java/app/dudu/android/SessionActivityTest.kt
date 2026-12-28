@@ -25,6 +25,16 @@ class SessionActivityTest {
         assertTrue(member.subagentCompleted())
     }
 
+    @Test fun onlyWhatRunsOrWaitsForAnAnswerStaysUnfolded() {
+        fun current(state: String, activity: String) = json("state" to state, "activity" to activity).subagentCurrent()
+        assertTrue(current("working", "running"))
+        assertTrue(current("blocked", "idle"))
+        assertFalse(current("completed", "completed"))
+        assertFalse(current("failed", "idle"))
+        assertFalse(current("idle", "idle"))
+        assertFalse(current("working", "completed"))
+    }
+
     @Test fun dependenciesOnlyBlockPendingTasks() {
         val task = json("status" to "pending", "ready" to false)
         assertTrue(task.sharedTaskBlocked())

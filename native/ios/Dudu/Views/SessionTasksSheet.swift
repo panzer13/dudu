@@ -205,32 +205,11 @@ struct SessionTasksSheet: View {
         }
     }
 
-    /// The finished ones in one row that opens the list, as the team sheet folds its finished members.
+    /// The finished ones in one row that opens the list, as 子智能体 and 后台任务 fold theirs.
     private var finishedRow: some View {
-        Button {
-            withAnimation(.easeInOut(duration: 0.2)) { finishedOpen = !finishedIsOpen }
-        } label: {
-            HStack(spacing: 12) {
-                DuduIcon(.check, size: 18).foregroundStyle(DuduStyle.muted)
-                    .frame(width: 20, height: 20)
-                Text(L10n.text("已结束"))
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(DuduStyle.ink)
-                Spacer(minLength: 8)
-                Text("\(finished.count)")
-                    .font(.system(size: 14))
-                    .foregroundStyle(DuduStyle.muted)
-                    .monospacedDigit()
-                DuduIcon(finishedIsOpen ? .down : .right, size: 16)
-                    .foregroundStyle(DuduStyle.muted)
-            }
-            .padding(.horizontal, 16)
-            .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
-            .contentShape(Rectangle())
+        SheetFoldRow(icon: .check, title: L10n.text("已结束"), count: finished.count, isOpen: finishedIsOpen) {
+            finishedOpen = !finishedIsOpen
         }
-        .buttonStyle(DuduRowButtonStyle())
-        .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
     }
 
     /// A tap puts away the swipe actions that are showing; otherwise it opens the task.

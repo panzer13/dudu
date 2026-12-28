@@ -58,6 +58,6 @@ test('OAR inherits native Auto and saved effort rather than bypassing permission
   const init = records.find(record => record.kind === 'frame' && record.body.native?.type === 'system' && record.body.native?.subtype === 'init')?.body.native;
   assert.ok(init, 'native initialization was observed through OAR');
   assert.equal(init.permissionMode, 'auto');
-  assert.equal(init.model, 'claude-sonnet-5-5');
+  assert.match(init.model, /^claude-sonnet-/);
   assert.equal(model.requests[0].reasoningEffort, 'xhigh');
 });

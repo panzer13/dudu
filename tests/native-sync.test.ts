@@ -28,6 +28,17 @@ test('Codex updates after turns already continued in DSH do not repeat either si
   assert.deepEqual(nativeUpdates({ events: [...events, ...added], history: update, route: 'codex', sessionId: 'dsh-1' }), []);
 });
 
+// Codex's store keeps no item for a question of its own tool, and DSH has the call: the difference once stopped everything a terminal added afterwards.
+test('a question that only DSH recorded does not stop what a terminal adds to the Codex conversation', () => {
+  const asked = { prompt: 'choose', steps: [
+    { blocks: [{ type: 'text', text: 'Which one?' }, { type: 'tool-call', id: 'call-1', name: 'request_user_input', arguments: '{}' }], calls: [{ id: 'call-1', name: 'request_user_input' }] },
+    { blocks: [{ type: 'text', text: 'Blue it is.' }], calls: [] },
+  ], results: new Map([['call-1', { output: '{}', isError: false }]]) };
+  const stored = { ...asked, steps: [{ blocks: [{ type: 'text', text: 'Which one?' }], calls: [] }, asked.steps[1]], results: new Map() };
+  const added = nativeUpdates({ events: initial([asked], 'codex'), history: history([stored, turn('next', 'done')]), route: 'codex', sessionId: 'dsh-1' });
+  assert.deepEqual(added.filter((event: any) => event.type === 'user/message').map((event: any) => event.data.content[0].text), ['next']);
+});
+
 // A long conversation is read from its end (`partial`): its first prompt must not be matched with an earlier one that says the same.
 test('a history that is only the end of a long conversation is matched against the end of what DSH has', () => {
   const events = initial([turn('x', 'one'), turn('go on', 'two'), turn('y', 'three'), turn('go on', 'four')], 'codex');

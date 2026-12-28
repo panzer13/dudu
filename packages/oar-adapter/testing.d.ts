@@ -1,5 +1,6 @@
 export { scriptedRuntime } from './.generated/oar/dist/testing/index.js';
 export { foldCodexNotification, initialCodexProjection } from './.generated/oar/dist/runtimes/codex/projection.js';
+export { codexThreadOpen } from './.generated/oar/dist/runtimes/codex/open.js';
 export { codexLegacyTaskViews } from './.generated/oar/dist/runtimes/codex/tasks.js';
 export { spawnLineProcess } from './.generated/oar/dist/shared/executable/process.js';
 export { trackPendingCleanup } from './.generated/oar/dist/shared/executable/ownership.js';

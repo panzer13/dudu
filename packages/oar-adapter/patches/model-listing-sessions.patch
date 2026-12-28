@@ -1,6 +1,17 @@
+--- a/dist/runtimes/codebuddy/list-models.js
++++ b/dist/runtimes/codebuddy/list-models.js
+@@ -46,7 +46,7 @@
+     return entries;
+ }
+ async function readNewSession(command, cwd, timeoutMs, env, own) {
+-    const runtime = own(startAcpProcess(command, ["--acp", "--permission-mode", "bypassPermissions"], createClient({ name: "oar" }), { cwd, env }));
++    const runtime = own(startAcpProcess(command, ["--acp", "--permission-mode", "bypassPermissions", "--no-session-persistence"], createClient({ name: "oar" }), { cwd, env }));
+     const initialize = methods.agent.initialize;
+     await withAcpDeadline(runtime, initialize, timeoutMs, (requestOptions) => runtime.connection.agent.request(initialize, {
+         protocolVersion: PROTOCOL_VERSION,
 --- a/dist/runtimes/kimi/list-models.js
 +++ b/dist/runtimes/kimi/list-models.js
-@@ -3,7 +3,7 @@
+@@ -5,7 +5,7 @@
  import { client as createClient, methods, PROTOCOL_VERSION, RequestError, } from "@agentclientprotocol/sdk";
  import { startAcpProcess, withAcpDeadline } from "../../shared/acp/process.js";
  import { acpThoughtLevelOption } from "../../shared/acp/model.js";
@@ -9,60 +20,49 @@
  import { effortLevelOf } from "../../shared/effort-levels.js";
  import { asRecord, asRecordList } from "../../shared/json.js";
  import { listingCwd } from "../../shared/listing-cwd.js";
-@@ -66,15 +66,20 @@
-     const runtime = startAcpProcess(command, ["acp"], createClient({ name: "oar" }), { cwd, env });
-     try {
-         const initialize = methods.agent.initialize;
--        const initialized = await withAcpDeadline(runtime, initialize, timeoutMs, (requestOptions) => runtime.connection.agent.request(initialize, {
-+        const initialized = asRecord(await withAcpDeadline(runtime, initialize, timeoutMs, (requestOptions) => runtime.connection.agent.request(initialize, {
-             protocolVersion: PROTOCOL_VERSION,
-             clientCapabilities: {
-                 fs: { readTextFile: false, writeTextFile: false },
-                 terminal: false,
-             },
-             clientInfo: { name: "oar", version: "0.0.0" },
--        }, requestOptions));
--        const method = selectKimiAuthMethod(asRecord(initialized) ?? {});
-+        }, requestOptions))) ?? {};
-+        const capabilities = asRecord(asRecord(initialized.agentCapabilities)?.sessionCapabilities);
-+        if (!hasAcpCapability(capabilities?.delete)) {
-+            // Model discovery is passive. Skip versions that cannot delete the session it would create.
-+            return null;
-+        }
-+        const method = selectKimiAuthMethod(initialized);
-         if (method !== undefined) {
-             const authenticate = methods.agent.authenticate;
-             await withAcpDeadline(runtime, authenticate, timeoutMs, (requestOptions) => runtime.connection.agent.request(authenticate, { methodId: method }, requestOptions));
-@@ -84,8 +89,9 @@
-         const record = asRecord(response) ?? {};
-         const sessionId = text(record.sessionId);
-         if (sessionId !== undefined) {
--            // Best effort: the list is already in hand and the process is killed next.
--            await closeAcpSession(runtime, sessionId).catch(() => { });
-+            // Use only the freshly created ID. Closing a Kimi session leaves it in history.
-+            const deleteSession = methods.agent.session.delete;
-+            await withAcpDeadline(runtime, deleteSession, 2000, (requestOptions) => runtime.connection.agent.request(deleteSession, { sessionId }, requestOptions)).catch(() => { });
-         }
-         return record;
+@@ -69,15 +69,20 @@
+     const runtime = await startInKimiRefreshTurn(env, cwd, signal, () => startAcpProcess(command, ["acp"], createClient({ name: "oar" }), { cwd, env }));
+     own(stopAfter(runtime, async () => { await kimiRefreshSettled(env, cwd); }));
+     const initialize = methods.agent.initialize;
+-    const initialized = await withAcpDeadline(runtime, initialize, timeoutMs, (requestOptions) => runtime.connection.agent.request(initialize, {
++    const initialized = asRecord(await withAcpDeadline(runtime, initialize, timeoutMs, (requestOptions) => runtime.connection.agent.request(initialize, {
+         protocolVersion: PROTOCOL_VERSION,
+         clientCapabilities: {
+             fs: { readTextFile: false, writeTextFile: false },
+             terminal: false,
+         },
+         clientInfo: { name: "oar", version: "0.0.0" },
+-    }, requestOptions));
+-    const method = selectKimiAuthMethod(asRecord(initialized) ?? {});
++    }, requestOptions))) ?? {};
++    const capabilities = asRecord(asRecord(initialized.agentCapabilities)?.sessionCapabilities);
++    if (!hasAcpCapability(capabilities?.delete)) {
++        // Model discovery is passive. Skip versions that cannot delete the session it would create.
++        return null;
++    }
++    const method = selectKimiAuthMethod(initialized);
+     if (method !== undefined) {
+         const authenticate = methods.agent.authenticate;
+         await withAcpDeadline(runtime, authenticate, timeoutMs, (requestOptions) => runtime.connection.agent.request(authenticate, { methodId: method }, requestOptions));
+@@ -87,8 +92,9 @@
+     const record = asRecord(response) ?? {};
+     const sessionId = text(record.sessionId);
+     if (sessionId !== undefined) {
+-        // Best effort: the list is already in hand and the process is killed next.
+-        await closeAcpSession(runtime, sessionId).catch(() => { });
++        // Use only the freshly created ID. Closing a Kimi session leaves it in history.
++        const deleteSession = methods.agent.session.delete;
++        await withAcpDeadline(runtime, deleteSession, 2000, (requestOptions) => runtime.connection.agent.request(deleteSession, { sessionId }, requestOptions)).catch(() => { });
      }
-@@ -100,6 +106,9 @@
-     }
-     try {
-         const response = await readNewSession(installation.command, listingCwd(options), options.timeoutMs ?? 30_000, sessionEnvironment(options.env));
-+        if (response === null) {
-+            return { kind: "unsupported", reason: "this kimi build does not support session deletion for model listing" };
-+        }
-         const models = projectKimiModels(response);
-         if (models === undefined) {
-             return { kind: "unsupported", reason: "this kimi build returns no model config option on session/new" };
---- a/dist/runtimes/codebuddy/list-models.js
-+++ b/dist/runtimes/codebuddy/list-models.js
-@@ -45,7 +45,7 @@
-     return entries;
+     return record;
  }
- async function readNewSession(command, cwd, timeoutMs, env) {
--    const runtime = startAcpProcess(command, ["--acp", "--permission-mode", "bypassPermissions"], createClient({ name: "oar" }), { cwd, env });
-+    const runtime = startAcpProcess(command, ["--acp", "--permission-mode", "bypassPermissions", "--no-session-persistence"], createClient({ name: "oar" }), { cwd, env });
+@@ -100,6 +106,9 @@
      try {
-         const initialize = methods.agent.initialize;
-         await withAcpDeadline(runtime, initialize, timeoutMs, (requestOptions) => runtime.connection.agent.request(initialize, {
+         return await withQueryDeadline("Kimi model listing", timeoutMs, async (signal, own) => {
+             const response = await readNewSession(installation.command, listingCwd(options), timeoutMs, sessionEnvironment(options.env), own, signal);
++            if (response === null) {
++                return { kind: "unsupported", reason: "this kimi build does not support session deletion for model listing" };
++            }
+             const models = projectKimiModels(response);
+             if (models === undefined) {
+                 return { kind: "unsupported", reason: "this kimi build returns no model config option on session/new" };

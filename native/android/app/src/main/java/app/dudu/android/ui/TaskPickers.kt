@@ -11,11 +11,22 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.dudu.android.R
+import app.dudu.android.data.*
 
 internal enum class TaskPicker { Provider, Model, Workspace, Target, Session, Timezone }
 
 internal data class TaskChoice(val id: String, val title: String, val subtitle: String? = null,
     val agent: String? = null, val icon: Int? = null, val enabled: Boolean = true)
+
+/** 模型 of a task from a plugin that sends the levels: the new issue's list with 默认模型 first, then the levels of the model that was tapped. `changed` is told null for 默认模型. */
+@Composable
+internal fun TaskModelPage(models: List<IssueModelChoice>, selection: IssueModelSelection?, back: () -> Unit, changed: (IssueModelSelection?) -> Unit) {
+    var opened by remember { mutableStateOf<String?>(null) }
+    val current = models.find { it.id == opened }
+    Page(current?.name ?: w("模型"), { if (opened != null) opened = null else back() }, nested = true, background = MaterialTheme.colorScheme.background) {
+        IssueModelChoices(models, selection, current, changed, openEfforts = { opened = it }, finish = back, chooseDefault = { changed(null); back() })
+    }
+}
 
 @Composable
 internal fun TaskChoicePage(picker: TaskPicker, choices: List<TaskChoice>, selected: String,

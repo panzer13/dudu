@@ -55,6 +55,7 @@ import { allowedAccess, grantAccess, sameKind, sessionOptions } from './rules.mj
 import { basename } from 'node:path';
 import { homedir } from 'node:os';
 import { createIntakeState } from './state.mjs';
+import { decide as decideProbe } from '../collectors/probe.mjs';
 import { WORDS as W } from './words.mjs';
 
 export const LIMITS = Object.freeze({ collectionsPerRun: 5, modelMs: 60_000, collectMs: 600_000, history: 30, historyScan: 200 });
@@ -70,7 +71,7 @@ const isFinished = (status) => status === 'done' || status === 'canceled';
 class ModelError extends Error {}
 class Stopped extends Error {}
 
-export function createDispatch({ issues, collectors = null, collect = null, onCollected = null, acknowledge = null, rules = null, llm = null, agents = null, now = Date.now, file, limits = {} } = {}) {
+export function createDispatch({ issues, collectors = null, collect = null, onCollected = null, acknowledge = null, rules = null, llm = null, agents = null, now = Date.now, file, limits = {}, probe = decideProbe } = {}) {
   if (!issues || typeof issues.add !== 'function' || !issues.inbox) throw new TypeError('createDispatch needs the issues store, with its inbox.');
   const { inbox } = issues;
   if (typeof file !== 'string' || !file) throw new TypeError('createDispatch needs the file to keep the intake state in (intake.json).');
@@ -216,6 +217,16 @@ export function createDispatch({ issues, collectors = null, collect = null, onCo
 
     const runId = inbox.startRun(view.id, run.at);
     const end = (fields) => inbox.finishRun(runId, fields);
+    // The collector's pre-check command (collectors/probe.mjs) is run first, with no model. Its output the same as at the last collection: a scheduled run is skipped; someone who asked for
+    // the collection always gets it. What it said is kept once the collection has succeeded, and a change is told to the model.
+    let checked = null;
+    if (view.probe) {
+      try { checked = await probe({ probe: view.probe, last: inbox.probeState(view.id, view.probe), signal: stop.signal }); } catch { checked = null; }
+      if (run.scheduled && checked && !checked.run) {
+        end({ ok: true, skipped: true });
+        return { op: { ...op, status: 'unchanged', added: 0, seen: 0, skipped: 'probe' }, items: 0, added: 0 };
+      }
+    }
     let read;
     // A collection is a session that works with the owner's own tools (a command-line client, a skill), a step at a time: it is given ten minutes.
     const timeout = AbortSignal.timeout(cap.collectMs);
@@ -225,7 +236,7 @@ export function createDispatch({ issues, collectors = null, collect = null, onCo
       if (!collect) throw new Error('The DSH collection service is unavailable.');
       if (!view.via && view.via !== undefined) throw new Error(W.noConnector);
       run.collections++;
-      read = await collect(view, { signal, since: inbox.lastGood(view.id)?.startedAt ?? null, submit: submission.submit });
+      read = await collect(view, { signal, since: inbox.lastGood(view.id)?.startedAt ?? null, submit: submission.submit, ...(checked?.diff ? { changed: checked.diff } : {}) });
     } catch (error) {
       read = { outcome: 'error', message: timeout.aborted ? W.collectTimeout(Math.round(cap.collectMs / 60_000)) : error?.message };
     } finally {
@@ -249,6 +260,7 @@ export function createDispatch({ issues, collectors = null, collect = null, onCo
       return { ...failed(W.readFailed), items: counts.added ?? 0, added: counts.added ?? 0 };
     }
 
+    if (checked?.hash) { try { inbox.keepProbe(view.id, view.probe, checked); } catch { /* the next collection runs whatever the command says */ } }
     const { stored } = saved;
     // A conversation that went on in a row that was waiting is something new as much as a row that is added, and so is a row the collector changed (`update`: an alert that is over).
     const fresh = stored.added.length + stored.updated.length;
@@ -352,7 +364,7 @@ export function createDispatch({ issues, collectors = null, collect = null, onCo
     if (running) return noOp(W.busy);
     const only = input?.only == null ? null : new Set([].concat(input.only).map(String));
     running = true;
-    const run = { at: now(), collections: 0, attempted: 0, added: 0, waiting: { outputs: 0 } };
+    const run = { at: now(), collections: 0, attempted: 0, added: 0, waiting: { outputs: 0 }, scheduled: input?.scheduled === true };
     const job = runIntake(only, run).catch((error) => {
       if (error instanceof Stopped) return noOp(W.disposed);
       // What was done before the failure stays done, and is said.

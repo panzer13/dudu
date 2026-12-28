@@ -9,6 +9,10 @@ fun JSONObject.subagentRunning(): Boolean =
 fun JSONObject.subagentCompleted(): Boolean =
     nullableString("activity")?.let { it == "completed" } ?: (optString("state") == "completed")
 
+/** What the sheet lists at once: it runs, or it waits for an answer. The others are folded into 已结束. */
+fun JSONObject.subagentCurrent(): Boolean =
+    subagentRunning() || (optString("state") == "blocked" && !subagentCompleted())
+
 fun JSONObject.subagentElapsed(now: Long): Long? {
     val timing = optJSONObject("timing") ?: return null
     val settled = timing.optDouble("settledMs", Double.NaN)

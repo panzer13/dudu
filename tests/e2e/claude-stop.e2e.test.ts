@@ -20,6 +20,7 @@ before(async () => {
   }));
   await writeFile(join(plugin, 'cordis.patch.yml'), '- insert:\n    - id: dudu-claude-stop-probe\n      name: dudu-claude-stop-probe\n');
   await writeFile(join(plugin, 'index.mjs'), `
+import { dshModelCatalog } from ${JSON.stringify(new URL('../../host/dudu-plugin/dsh-compat.mjs', import.meta.url).href)};
 import { readSessionHistory } from ${JSON.stringify(new URL('../../host/dudu-plugin/dist/dsh-session-history.mjs', import.meta.url).href)};
 export const name = 'dudu-claude-stop-probe';
 export const inject = ['connection', 'sessionController', 'sessionQuery', 'workspaceRegistry'];
@@ -31,7 +32,7 @@ export function apply(ctx) {
       if (action === 'create') {
         const workspace = await ctx.workspaceRegistry.create(cwd);
         const created = await ctx.sessionController.create({ workspaceId: workspace.id });
-        const catalog = await ctx.sessionController.modelCatalog();
+        const catalog = await dshModelCatalog(ctx);
         const model = catalog.groups.find(group => group.id === 'claude')?.models[0]?.id;
         if (!model) throw new Error('Claude is unavailable in the isolated catalog.');
         await ctx.sessionController.selectModel({ sessionId: created.sessionId, provider: 'claude', model });

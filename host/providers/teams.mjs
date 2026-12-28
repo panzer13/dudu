@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { AsyncQueue } from './async.mjs';
 import { createHarnessAdapter, HarnessBridge, harnessError } from './harness-bridge.mjs';
-import { createMirrorTool, createMirrorTools } from './mirror-tools.mjs';
+import { addMirrorTools, createMirrorTools } from './mirror-tools.mjs';
+import { calledTools } from './expected-tools.mjs';
 import { inclusiveUsage, usageDelta } from './usage.mjs';
 
 const hash = (value) => createHash('sha256').update(value).digest('hex').slice(0, 24);
@@ -17,7 +18,7 @@ async function* drain(queue) {
 }
 
 /** Read-only DSH children observe the native CLI's agents; no second orchestrator or native prompt is started. */
-export function createHarnessTeams({ host, driver, log = console }) {
+export function createHarnessTeams({ host, driver, toolMemory, log = console }) {
   if (!host.agents.create || !host.agents.resume || !host.flushSession || !driver.normalizer) return undefined;
   const route = `dudu-${driver.id}-child`;
   const children = new Map();
@@ -42,14 +43,10 @@ export function createHarnessTeams({ host, driver, log = console }) {
     agentOf: (id) => host.agents.get(id), eventsOf: host.eventsOf,
   });
   bridge.isPrompt = (message) => message.role === 'user' && message.source?.kind === 'dudu-native-subagent';
-  bridge.onUnknownTool = (id, name) => {
-    const child = children.get(id);
-    const spec = driver.fallbackTool?.(name);
-    if (child?.handle && spec && !child.tools.has(name)) {
-      child.disposers.push(child.handle.agent.ctx.tools.register(createMirrorTool({ bridge, spec })));
-      child.tools.add(name);
-    }
-  };
+  const addTools = (child, names) => Boolean(child?.handle)
+    && addMirrorTools({ agent: child.handle.agent, bridge, names, known: child.tools, disposers: child.disposers, log });
+  bridge.onToolsLoaded = (id, names) => { addTools(children.get(id), names); };
+  bridge.onUnknownTool = (id, name) => { if (addTools(children.get(id), [name])) void toolMemory?.add(driver.id, name); };
   const unregister = host.llm.registerAdapter([route], createHarnessAdapter(bridge));
   const observers = new Set();
 
@@ -143,8 +140,6 @@ export function createHarnessTeams({ host, driver, log = console }) {
           // Never replace a published child's missing history with a fresh session.
           if (published && !stored) throw harnessError('The harness is no longer running this turn. Send the message again.', 'HARNESS_LOST');
           const options = {
-            // The old registry owned children through this option. New DSH owns its subagent tree separately.
-            ...(typeof host.agents.isOwnedBy === 'function' ? { parentAgent: parent } : {}),
             agentOptions: { provider: route, model: child.model },
           };
           child.handle = stored
@@ -159,6 +154,7 @@ export function createHarnessTeams({ host, driver, log = console }) {
             child.tools.add(definition.name);
             return dispose;
           });
+          addTools(child, [...toolMemory?.names(driver.id) ?? [], ...calledTools(child.handle.agent.session.snapshotEvents(), { route, tools: driver.tools })]);
           if (!catalogFor(child.id)) {
             // Catalog v0 remains the host's valid local one-shot shape; v3 names only continuable/external children.
             parent.session.append('subagent/catalog', {

@@ -3,7 +3,7 @@ const object = (properties = {}, required = []) => ({ type: 'object', properties
 const id = object({ id: text }, ['id']);
 const model = object({ provider: text, model: text, reasoningEffort: text }, ['provider', 'model']);
 const collector = {
-  name: text, connector: text, prompt: text, frequency: { type: ['string', 'null'] }, notify: { type: 'boolean' },
+  name: text, connector: text, prompt: text, frequency: { type: ['string', 'null'] }, probe: { type: ['string', 'null'] }, notify: { type: 'boolean' },
 };
 const customConnector = { text, name: text, token: text, env: { type: 'object', additionalProperties: text } };
 

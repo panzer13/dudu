@@ -6,6 +6,12 @@
 // - a jump of the offset to the top that no scroll of the reader's makes is put back, also while the reader's finger is down (`restore`, `offsetJumped`): SwiftUI's List does it inside its own
 //   batch update when a turn ends (owner, 2026-11-24: the list went to the top while he read).
 // - older history uses the idle gate and multiple visible anchors from OpenClaw 95e793359bbd, with Dudu's row padding and index lookup.
+// - an older page's arrival is logged (`chat.prepend.begin`, `.step`, `.write`, `.end`: numbers only, 2026-12-22), diagnostics only: the phone's log showed the list thrown to the top by a page and no write back.
+//   Since 2026-12-23 every other throw to the top is followed for 0.6 s as well (`chat.teleport.step`, `.write`, `.end`).
+// - the List's layout is changed when the position attaches (`ConversationListLayout`, 2026-12-26: the cause of those throws).
+// - a layout pass writes up to eight times until the rows have sized themselves, not three (`reconcile`, 2026-12-26).
+// - `chat.teleport.shown` says in how many frames of the 0.6 s after a throw the list was drawn at its top (2026-12-26): most throws are undone before the frame is drawn.
+// - a followed history that is shorter than the screen and has earlier messages to come stands at the end of the screen, where those leave it (`hasEarlier`, 2026-12-26).
 // - rows drawn over each other for more than 0.6 s once the finger and the fling are done are logged (`chat.layout.overlap`: which row, how many points, where in the list, cell and content heights, the blank given to the row, then `chat.layout.after` 1 s and 5 s later), diagnostics only (owner, 2026-11-24: an agent's message and his own drawn on top of each other; 2026-12-14: the cause is still unknown, so the log says which row and how it was sized).
 
 import CoreGraphics
@@ -42,7 +48,12 @@ struct ChatReadingGeometry: Equatable {
     }
 
     var bottomOffset: CGFloat {
-        max(self.topOffset, self.contentHeight - self.viewportHeight + self.insetBottom)
+        max(self.topOffset, self.endOffset)
+    }
+
+    /// Where the last row stands on the bottom edge, also when the rows do not fill the screen.
+    var endOffset: CGFloat {
+        self.contentHeight - self.viewportHeight + self.insetBottom
     }
 
     var visibleMinY: CGFloat {
@@ -138,6 +149,13 @@ struct ChatReadingPolicy {
     private(set) var prepend: Prepend?
     /// Where the list was before it was thrown to the top (`offsetJumped`); put back by the next `layout`.
     private(set) var restore: CGFloat?
+    /// Dudu: earlier messages will be put in above. Too few rows to fill the screen are then followed on its bottom edge: at the top they would drop to the bottom when those arrive
+    /// (the owner's phone, 2026-12-26 15:51:47: 0.2 s at the top).
+    var hasEarlier = false
+
+    private func latestOffset(_ geometry: ChatReadingGeometry) -> CGFloat {
+        self.hasEarlier ? geometry.endOffset : geometry.bottomOffset
+    }
 
     var needsNextPass: Bool {
         self.prepend != nil
@@ -210,7 +228,7 @@ struct ChatReadingPolicy {
     mutating func jumpToLatest(_ geometry: ChatReadingGeometry) -> ChatReadingWrite? {
         self.restore = nil
         self.setMode(.latest)
-        return Self.write(geometry.bottomOffset, .jump, from: geometry)
+        return Self.write(self.latestOffset(geometry), .jump, from: geometry)
     }
 
     /// SwiftUI's List writes the offset to the top inside its own batch update when a turn ends (the live reply is replaced by its answer: -106 from 5847 in one step; it is written
@@ -243,7 +261,7 @@ struct ChatReadingPolicy {
                 return self.holdPrepend(geometry, row: row, restoring: true)
             }
             if self.mode == .latest, !interacting {
-                return Self.write(geometry.bottomOffset, .follow, from: geometry)
+                return Self.write(self.latestOffset(geometry), .follow, from: geometry)
             }
             if geometry.offsetY <= geometry.topOffset + (interacting ? Self.offsetJumpThreshold : 1),
                let write = Self.write(geometry.clamped(y), .restore, from: geometry) { return write }
@@ -251,7 +269,7 @@ struct ChatReadingPolicy {
         switch self.mode {
         case .latest:
             guard !interacting else { return nil }
-            return Self.write(geometry.bottomOffset, .follow, from: geometry)
+            return Self.write(self.latestOffset(geometry), .follow, from: geometry)
         case let .turn(id):
             guard !interacting, let turn = row(.cell(id)) else { return nil }
             let viewport = geometry.viewportHeight - geometry.insetTop - geometry.insetBottom
@@ -379,6 +397,7 @@ struct ChatReadingPolicy {
 @MainActor
 final class ChatReadingPosition {
     private var policy = ChatReadingPolicy()
+    private static let passes = 8
     /// Reader-scroll state between SwiftUI's interacting and idle phases.
     weak var follow: ChatScrollFollowState?
     private weak var scroller: UICollectionView?
@@ -393,6 +412,17 @@ final class ChatReadingPosition {
     private var lastLayoutLogAt: CFTimeInterval = 0
     private var lastRowRemeasureAt: CFTimeInterval = 0
     private var prependSignpost = ChatScrollSignpostInterval("OlderPagePrepend")
+    /// The diagnostics of one older page's arrival (`chat.prepend.*`): when it began, how many more lines it may write, how many frames it took, and where the reader's row was on the screen.
+    private struct PrependLog {
+        /// `prepend` for an older page, `teleport` for a list thrown to the top by anything else (a send, a turn ending, opening): the lines are `chat.<kind>.*`.
+        let kind: String
+        let started: TimeInterval
+        var budget = 24
+        var frames = 0
+        let watch: (key: ChatReadingRowKey, screenY: CGFloat)?
+    }
+    private var prependLog: PrependLog?
+    private var shownAtTop: ShownAtTop?
     private let prependFrame = PagePresentationFrame()
     struct PageRow: Equatable {
         let key: ChatReadingRowKey
@@ -403,6 +433,15 @@ final class ChatReadingPosition {
 
     var pageRow: PageRow? {
         didSet { if self.policy.prepend != nil { self.sentinel?.setNeedsLayout() } }
+    }
+
+    var hasEarlier: Bool {
+        get { self.policy.hasEarlier }
+        set {
+            guard newValue != self.policy.hasEarlier else { return }
+            self.policy.hasEarlier = newValue
+            self.sentinel?.setNeedsLayout()
+        }
     }
 
     var pageAnchorKeys: [ChatReadingRowKey] { self.policy.prepend?.anchors.map(\.key) ?? [] }
@@ -459,6 +498,7 @@ final class ChatReadingPosition {
             return row
         }.sorted { $0.frame.minY < $1.frame.minY }
         self.policy.olderPageWillPrepend(geometry, topRow: primary, neighbors: neighbors)
+        self.recordPrependBegin(geometry, visible: neighbors.count + (primary == nil ? 0 : 1))
         guard self.policy.prepend != nil else { return }
         self.prependSignpost.begin()
         self.schedulePrependFrame()
@@ -468,8 +508,10 @@ final class ChatReadingPosition {
     private func schedulePrependFrame() {
         self.prependFrame.afterLayout { [weak self] in
             guard let self else { return }
+            self.prependLog?.frames += 1
             self.policy.prependFrameEnded()
             guard self.policy.needsNextPass else {
+                self.recordPrependEnd()
                 self.pageRow = nil
                 self.prependSignpost.end()
                 return
@@ -493,10 +535,13 @@ final class ChatReadingPosition {
     }
 
     func reset() {
+        let hasEarlier = self.policy.hasEarlier
         self.policy = ChatReadingPolicy()
+        self.policy.hasEarlier = hasEarlier
         self.pageRow = nil
         self.prependFrame.cancel()
         self.prependSignpost.end()
+        self.prependLog = nil
         self.sentinel?.setNeedsLayout()
     }
 
@@ -620,6 +665,7 @@ final class ChatReadingPosition {
         }
         guard let collection = parent as? UICollectionView, collection !== self.scroller else { return }
         ChatScrollWriter.watch(collection)
+        ConversationListLayout.adopt(collection)
         self.scroller = collection
         self.scrollerObserver?(collection)
         // SwiftUI updates the constraints of hosted message rows as their content changes. Have
@@ -654,6 +700,11 @@ final class ChatReadingPosition {
             collection.observe(\.contentOffset, options: [.old, .new]) { [weak self] scroll, change in
                 guard let old = change.oldValue?.y, let new = change.newValue?.y, old - new > ChatReadingPolicy.offsetJumpThreshold else { return }
                 MainActor.assumeIsolated { self?.offsetChanged(scroll, from: old, to: new) }
+            },
+            // While an older page arrives every step of more than 20 pt is written down (`chat.prepend.step`); outside that this returns at once.
+            collection.observe(\.contentOffset, options: [.old, .new]) { [weak self] scroll, change in
+                guard let old = change.oldValue?.y, let new = change.newValue?.y, abs(old - new) > 20 else { return }
+                MainActor.assumeIsolated { self?.prependOffsetStep(scroll, from: old, to: new) }
             },
         ]
         sentinel.setNeedsLayout()
@@ -769,10 +820,8 @@ final class ChatReadingPosition {
         guard let index = found.index,
               index < collection.numberOfItems(inSection: 0),
               !collection.isTracking, !collection.isDragging, !collection.isDecelerating else { return }
-        let path = IndexPath(item: index, section: 0)
-        let context = UICollectionViewLayoutInvalidationContext()
-        context.invalidateItems(at: [path])
-        collection.collectionViewLayout.invalidateLayout(with: context)
+        // Never `invalidateLayout(with:)` for its index path: that forgets the height of every row and throws the list to its top (`ConversationListLayout`).
+        collection.cellForItem(at: IndexPath(item: index, section: 0))?.invalidateIntrinsicContentSize()
         collection.layoutIfNeeded()
         self.sentinel?.setNeedsLayout()
     }
@@ -802,6 +851,100 @@ final class ChatReadingPosition {
         DuduLog.record(event, counts: counts, geometry: geometry, state: found.map { String("\($0.how).\($0.kind)".prefix(32)) } ?? "gone")
     }
 
+    // MARK: Older page diagnostics (`chat.prepend.*`, 2026-12-22)
+
+    // The phone's log (17:49:02) showed the list thrown to the top when an older page arrived, with no write back to be seen; in the simulator the same page is written to a wrong place by SwiftUI and put
+    // back 30 to 130 ms later. These lines say which of the two happened: whether the page was armed at all, every step of the offset and every write of ours until the page settled, and how far the
+    // row the reader was looking at ended from where it was. Numbers and the kind of write only: no id, no word of a message. At most 26 lines for a page.
+
+    private func recordPrependBegin(_ geometry: ChatReadingGeometry, visible: Int) {
+        let state: String
+        if self.policy.prepend != nil { state = "armed" }
+        else if case .latest? = self.policy.mode { state = "skipped.following" }
+        else if self.policy.mode == nil { state = "skipped.reading" }
+        else { state = "skipped.held" }
+        let anchor = self.policy.prepend?.anchors.first
+        self.prependLog = self.policy.prepend == nil ? nil : PrependLog(
+            kind: "prepend", started: ProcessInfo.processInfo.systemUptime, watch: anchor.map { ($0.key, $0.top - $0.offsetY) })
+        DuduLog.record(
+            "chat.prepend.begin",
+            counts: ["anchorCount": self.policy.prepend?.anchors.count ?? 0, "visibleCount": visible],
+            geometry: Self.prependGeometry(geometry), state: state)
+    }
+
+    private func prependOffsetStep(_ scroll: UIScrollView, from old: CGFloat, to new: CGFloat) {
+        guard var log = self.prependLog, log.budget > 0, !self.applying else { return }
+        log.budget -= 1
+        self.prependLog = log
+        let finger = scroll.isTracking || scroll.isDragging || scroll.isDecelerating
+        DuduLog.record(
+            "chat.\(log.kind).step", elapsedMs: (ProcessInfo.processInfo.systemUptime - log.started) * 1_000,
+            geometry: ["offsetFrom": Double(old), "offsetTo": Double(new), "contentHeight": Double(scroll.contentSize.height)],
+            state: finger ? "finger" : "system")
+    }
+
+    private func recordPrependWrite(_ write: ChatReadingWrite, scroll: UIScrollView) {
+        guard var log = self.prependLog, log.budget > 0 else { return }
+        log.budget -= 1
+        self.prependLog = log
+        let reason: String
+        switch write.reason {
+        case .follow: reason = "follow"
+        case .turn: reason = "turn"
+        case .anchor: reason = "anchor"
+        case .prepend: reason = "prepend"
+        case .jump: reason = "jump"
+        case .restore: reason = "restore"
+        }
+        DuduLog.record(
+            "chat.\(log.kind).write", elapsedMs: (ProcessInfo.processInfo.systemUptime - log.started) * 1_000,
+            geometry: ["offsetFrom": Double(scroll.contentOffset.y), "offsetTo": Double(write.y), "contentHeight": Double(scroll.contentSize.height)],
+            state: reason)
+    }
+
+    private func recordPrependEnd() {
+        guard let log = self.prependLog, log.kind == "prepend" else { return }
+        self.prependLog = nil
+        guard let collection = self.scroller, let geometry = Self.geometry(collection) else { return }
+        var numbers = Self.prependGeometry(geometry)
+        var state = "settled"
+        if let watch = log.watch {
+            if let marker = self.rows[watch.key]?.marker, let row = Self.row(of: marker, key: watch.key, in: collection) {
+                numbers["readerShift"] = Double(row.frame.minY + row.paddingTop - geometry.offsetY - watch.screenY)
+            } else {
+                state = "settled.gone"
+            }
+        }
+        DuduLog.record(
+            "chat.prepend.end", elapsedMs: (ProcessInfo.processInfo.systemUptime - log.started) * 1_000,
+            counts: ["prependFrames": log.frames], geometry: numbers, state: state)
+    }
+
+    /// A list thrown to the top by something other than an older page (`chat.teleport.*`, 2026-12-23): the writes of ours and the steps of the offset for the next 0.6 s, then where the list is and in which mode.
+    private func beginTeleportLog() {
+        guard self.prependLog == nil else { return }
+        let started = ProcessInfo.processInfo.systemUptime
+        self.prependLog = PrependLog(kind: "teleport", started: started, budget: 12, watch: nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            guard let self, let log = self.prependLog, log.kind == "teleport", log.started == started else { return }
+            self.prependLog = nil
+            guard let collection = self.scroller, let geometry = Self.geometry(collection) else { return }
+            let mode: String
+            if case .latest? = self.policy.mode { mode = "following" } else if self.policy.mode == nil { mode = "reading" } else { mode = "held" }
+            let place = geometry.offsetY <= geometry.topOffset + 1 ? "top" : "away"
+            DuduLog.record(
+                "chat.teleport.end", elapsedMs: (ProcessInfo.processInfo.systemUptime - started) * 1_000,
+                geometry: Self.prependGeometry(geometry), state: "\(mode).\(place)")
+        }
+    }
+
+    private static func prependGeometry(_ geometry: ChatReadingGeometry) -> [String: Double] {
+        [
+            "contentOffset": Double(geometry.offsetY), "contentHeight": Double(geometry.contentHeight),
+            "viewportHeight": Double(geometry.viewportHeight), "topInset": Double(geometry.insetTop), "bottomInset": Double(geometry.insetBottom)
+        ]
+    }
+
     /// A big step of the offset that is not ours: the policy decides whether it was the list being thrown to the top.
     private func offsetChanged(_ scroll: UIScrollView, from old: CGFloat, to new: CGFloat) {
         guard !self.applying, let geometry = Self.geometry(scroll) else { return }
@@ -815,7 +958,34 @@ final class ChatReadingPosition {
                 "contentHeight": Double(geometry.contentHeight), "viewportHeight": Double(geometry.viewportHeight)
             ],
             state: scroll.isTracking || scroll.isDragging || scroll.isDecelerating ? "interacting" : "idle")
+        self.beginTeleportLog()
+        if self.shownAtTop?.isRunning != true { self.shownAtTop = ShownAtTop(scroll) }
         self.sentinel?.setNeedsLayout()
+    }
+
+    /// Counts the frames that were drawn with the list at its top after a throw: what the reader can have seen of it. The offset alone says less, because it is mostly put back before the frame is drawn.
+    private final class ShownAtTop: NSObject {
+        private weak var scroll: UIScrollView?
+        private let started = CACurrentMediaTime()
+        private var frames = 0
+        private var link: CADisplayLink?
+        var isRunning: Bool { self.link != nil }
+
+        init(_ scroll: UIScrollView) {
+            self.scroll = scroll
+            super.init()
+            let link = CADisplayLink(target: self, selector: #selector(self.look))
+            self.link = link
+            link.add(to: .main, forMode: .common)
+        }
+
+        @objc private func look() {
+            if let scroll, let drawn = scroll.layer.presentation()?.bounds.origin.y, abs(drawn + scroll.adjustedContentInset.top) <= 1 { self.frames += 1 }
+            guard CACurrentMediaTime() - self.started > 0.6 else { return }
+            self.link?.invalidate()
+            self.link = nil
+            DuduLog.record("chat.teleport.shown", counts: ["framesAtTop": self.frames])
+        }
     }
 
     private static func geometry(_ scroll: UIScrollView) -> ChatReadingGeometry? {
@@ -839,8 +1009,9 @@ final class ChatReadingPosition {
             }
             self.scheduleLayoutCheck(collection)
         }
-        // A write re-lays out the cells, which can resize them again; converge within this pass.
-        for _ in 0..<3 {
+        // A write re-lays out the cells, which can resize them again; converge within this pass. Three times (OpenClaw's) were not enough when a whole history is replaced: the list then
+        // stayed up to 3000 pt from its end until something changed again (2026-12-26). It stops as soon as nothing is left to write.
+        for _ in 0..<Self.passes {
             guard let geometry = Self.geometry(collection) else { return }
             let scrolling = !self.canPublishOlderHistory
             if scrolling, let prepend = self.policy.prepend, prepend.frames > 0 {
@@ -861,6 +1032,7 @@ final class ChatReadingPosition {
 
     private func apply(_ write: ChatReadingWrite?, to scroll: UIScrollView) {
         guard let write else { return }
+        self.recordPrependWrite(write, scroll: scroll)
         self.applying = true
         defer { self.applying = false }
         let point = CGPoint(x: scroll.contentOffset.x, y: write.y)

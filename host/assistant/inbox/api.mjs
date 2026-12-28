@@ -32,7 +32,7 @@ import { brandOf } from '../connectors/brands.mjs';
 import { loadCatalog } from '../connectors/catalog.mjs';
 import { WORDS as W } from '../dispatch/words.mjs';
 import { segment } from '../segment.mjs';
-import { parseMessages } from './records.mjs';
+import { messagesOf, parseMessages } from './records.mjs';
 import { INBOX_REQUESTS } from './contract.mjs';
 
 const NO_STORE = { 'cache-control': 'no-store' };
@@ -49,8 +49,8 @@ const KEEP_ERROR_MS = 10 * 60_000;
 
 const needs = (message, code) => ({ outcome: 'needs_clarification', ...(code ? { code } : {}), message });
 const MAX_IDS = 200;
+const NEWEST_MESSAGES = 3; // How many messages of a conversation a share carries (owner, 2026-12-23).
 const MESSAGE_LIMIT = INBOX_REQUESTS.share.properties.note.maxLength;
-const MESSAGE_CHARS = 19_000; // Budget for record text, with room for source headings.
 
 const pad = (n) => String(n).padStart(2, '0');
 /** A time as the message says it: the owner's local date and minute. */
@@ -59,7 +59,6 @@ const stamp = (ms) => {
   const date = new Date(ms);
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 };
-const cut = (text, max) => { const chars = [...String(text ?? '')]; return chars.length > max ? `${chars.slice(0, Math.max(0, max - 1)).join('')}…` : chars.join(''); };
 
 /**
  * The line of a record's text that a search result shows under its title: about a hundred characters around the first of the query's words that the text holds, cut where the text is cut with
@@ -80,23 +79,28 @@ export function snippetOf(text, title, words) {
 
 /**
  * What an agent is told of records the owner shares into its session: for each one, where it came from, who sent it and when, its link, its words
- * and the messages around it; several are separated by a line. The text is cut to fit a message, each record getting its share.
- * `records` are whole records (inbox.get), `name` says which collector brought one.
+ * and the messages around it; several are separated by a line. Nothing is cut (owner, 2026-12-23: 「不能截短」): a record that holds a conversation sends its newest three messages, each whole and as it
+ * is written in the record, with the sender and the time of the newest; any other record sends its text as it is. `records` are whole records (inbox.get), `name` says which collector brought one.
+ * The caller refuses a message that is longer than the session takes.
  */
-export function sessionMessage(records, name, budget = MESSAGE_CHARS) {
-  const share = Math.max(400, Math.floor(budget / Math.max(1, records.length)) - 400);
+export function sessionMessage(records, name) {
   return records.map((record) => {
-    const head = [`收集到的信息：${record.ref ?? `r${record.id}`} · ${cut(record.title, 300)}`];
-    if (record.from) head.push(`发送人：${cut(record.from, 100)}`);
-    const at = stamp(record.at ?? record.collectedAt);
+    const talk = String(record.sourceId ?? '').startsWith('thread:') ? parseMessages(record.text) : null;
+    const newest = talk?.at(-1) ?? null;
+    const head = [`收集到的信息：${record.ref ?? `r${record.id}`} · ${record.title}`];
+    const from = newest?.from ?? record.from;
+    if (from) head.push(`发送人：${from}`);
+    // A message of a conversation carries its day and time without the year: the year is the record's.
+    const stampedAt = stamp(record.at ?? record.collectedAt);
+    const at = newest ? `${stampedAt ? `${stampedAt.slice(0, 4)}-` : ''}${newest.at}` : stampedAt;
     if (at) head.push(`时间：${at}`);
     head.push(`来源：${[name(record), record.sourceId].filter(Boolean).join(' · ')}`);
     const parts = [head.join('\n')];
-    if (record.text) parts.push(cut(record.text, Math.floor(share * 0.7)));
+    const said = newest ? messagesOf(record.text).slice(-NEWEST_MESSAGES).join('\n') : record.text;
+    if (said) parts.push(said);
     const around = (record.context ?? []).filter((entry) => entry?.text);
     if (around.length) {
-      const each = Math.max(80, Math.floor((share * 0.3) / around.length));
-      parts.push(`上下文：\n${around.map((entry) => `- ${entry.from || '-'}${stamp(entry.at) ? `（${stamp(entry.at)}）` : ''}：${cut(entry.text, each).replace(/\s*\n\s*/g, ' ')}`).join('\n')}`);
+      parts.push(`上下文：\n${around.map((entry) => `- ${entry.from || '-'}${stamp(entry.at) ? `（${stamp(entry.at)}）` : ''}：${String(entry.text).replace(/\s*\n\s*/g, ' ')}`).join('\n')}`);
     }
     return parts.join('\n\n');
   }).join('\n\n---\n\n');
@@ -285,9 +289,8 @@ export function createInboxApi({ issues, collectors = () => null, forward = null
     const known = directory();
     const called = names(known);
     const prefix = note ? `${note}\n\n` : '';
-    const budget = Math.min(MESSAGE_CHARS, MESSAGE_LIMIT - prefix.length);
-    const text = prefix + sessionMessage(records, (record) => called.get(record.connector) ?? record.connector, budget);
-    if (note && text.length > MESSAGE_LIMIT) return needs('The forwarding note and records exceed the session message limit.', 'invalid_message');
+    const text = prefix + sessionMessage(records, (record) => called.get(record.connector) ?? record.connector);
+    if (text.length > MESSAGE_LIMIT) return needs('The forwarding note and records exceed the session message limit.', 'invalid_message');
     let sent;
     try { sent = await forward(issue.id, text, { sourceRecords: records.map((record) => record.id) }); } catch { sent = null; }
     if (!sent || !['success', 'no_op'].includes(sent.outcome)) return { outcome: 'error', code: sent?.code ?? 'delivery_failed', message: 'The message could not be sent to the session.' };

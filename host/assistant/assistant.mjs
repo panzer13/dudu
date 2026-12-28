@@ -190,8 +190,8 @@ export function openAssistant({ dshHome, stateFolder, env = process.env, llm = n
       const known = new Map((connectors?.owner.list().connectors ?? []).map((entry) => [entry.id, entry]));
       return { ...listed, collectors: listed.collectors.map((entry) => ({ ...entry, connectorName: known.get(entry.connector)?.name ?? '', connectorKind: known.get(entry.connector)?.kind ?? '' })) };
     },
-    'collectors/add': ({ name, connector, prompt, frequency, notify }) => need(collectors) ?? collectors.owner.add({ name, connector, prompt, ...(frequency ? { frequency } : {}), ...(notify !== undefined ? { notify } : {}) }),
-    'collectors/update': ({ id, name, connector, prompt, frequency, notify }) => need(collectors) ?? collectors.owner.update(id, { name, connector, prompt, ...(frequency !== undefined ? { frequency } : {}), ...(notify !== undefined ? { notify } : {}) }),
+    'collectors/add': ({ name, connector, prompt, frequency, probe, notify }) => need(collectors) ?? collectors.owner.add({ name, connector, prompt, ...(frequency ? { frequency } : {}), ...(probe ? { probe } : {}), ...(notify !== undefined ? { notify } : {}) }),
+    'collectors/update': ({ id, name, connector, prompt, frequency, probe, notify }) => need(collectors) ?? collectors.owner.update(id, { name, connector, prompt, ...(frequency !== undefined ? { frequency } : {}), ...(probe !== undefined ? { probe } : {}), ...(notify !== undefined ? { notify } : {}) }),
     'collectors/remove': ({ id }) => need(collectors) ?? collectors.owner.remove(id),
   };
 

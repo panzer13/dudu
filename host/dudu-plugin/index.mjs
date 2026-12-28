@@ -83,7 +83,7 @@ import { sessionInfo } from './dist/providers/native/session-info.mjs';
 import { createSourceCollector } from './dist/assistant/home/source-collector.mjs';
 import { createOAuth } from './dist/assistant/connectors/mcp.mjs';
 import { createSessionCleanup } from './dist/assistant/home/session-cleanup.mjs';
-import { activityReaderOf, foldSessionActivity, sessionActivityProjection } from './dist/assistant/sessions/activity-projection.mjs';
+import { foldSessionActivity, sessionActivityProjection } from './dist/assistant/sessions/activity-projection.mjs';
 import { createReadReceipts, validReadPosition } from './dist/assistant/sessions/read-receipts.mjs';
 import { createSessionActivity } from './dist/assistant/sessions/session-activity.mjs';
 import { withAbort } from './dist/providers/async.mjs';
@@ -91,7 +91,8 @@ import { LONG_POLL_MS } from './dist/long-poll.mjs';
 import { codexServiceTier, codexSpeedProjection, sessionSpeed } from './dist/providers/codex-speed.mjs';
 import { harnessTimingProjection } from './dist/providers/stats.mjs';
 import { canReadSessionHistory, readSessionHistory } from './dist/dsh-session-history.mjs';
-import { dshModelCatalog, dshRootContext, dshSessionProjection, dshSessionRecordWriter } from './dsh-compat.mjs';
+import { createRestingProjections } from './dist/dsh-resting-projections.mjs';
+import { dshModelCatalog, dshRootContext, dshSessionProjection, dshSessionRecordWriter, dshWorkspacePath } from './dsh-compat.mjs';
 
 // How long an agent whose turn has ended must be left alone to be in deep sleep: half an hour. A test that cannot wait that long says how long in
 // DUDU_DEEP_SLEEP_MS (milliseconds).
@@ -140,8 +141,8 @@ async function runRoute(action, body) {
 
 export const name = 'dudu';
 // Every service named here is waited for, `false` or not (docs/dsh-session-control.md, 试错记录 7): a DSH that lacks one does not start the plugin. These are services every
-// DSH from 0.2.0 has; what only some DSHs have is read with `ctx.get` or `ctx.inject` and is not named here (`modelController` is DSH 0.3's: naming it kept
-// 0.5.1 and 0.5.3 from starting on DSH 0.2.x, `tests/dsh-compatibility.test.ts` pins this list).
+// supported DSH has; what only some DSHs have is read with `ctx.get` or `ctx.inject` and is not named here (`modelController`, new in DSH 0.3, was named once and kept
+// 0.5.1 and 0.5.3 from starting on DSH 0.2, supported then; `tests/dsh-compatibility.test.ts` pins this list).
 export const inject = {
   connection: true, typertGateway: true, clientModules: true, webServer: true, llm: true, agents: true, sessions: true,
   sessionProjections: false, sessionPersistence: false, workspaceRegistry: false,
@@ -194,7 +195,7 @@ async function startProviders(ctx, folder, assignment) {
     describe: (sessionId) => {
       let workspace;
       try { workspace = ctx.workspaceRegistry?.list().find((item) => item.sessionIds.includes(sessionId)); } catch { workspace = undefined; }
-      return workspace ? { project: { id: workspace.id, name: workspace.title, path: workspace.path } } : null;
+      return workspace ? { project: { id: workspace.id, name: workspace.title, path: dshWorkspacePath(ctx.workspaceRegistry, workspace) } } : null;
     },
   });
   const providers = await step('providers.create', () => createProviders({
@@ -500,7 +501,7 @@ async function startIssues(ctx, folder, assignment = {}) {
 async function startAssignment(ctx, folder, assignment) {
   if (!assignment.issues) throw new Error('there are no issues');
   let closing = false;
-  const activityProjection = activityReaderOf(await step('assignment.projection.activity', () => ctx.sessionProjections?.register(sessionActivityProjection)), ctx.sessionProjections);
+  const activityProjection = await step('assignment.projection.activity', () => ctx.sessionProjections?.register(sessionActivityProjection));
   const readReceipts = createReadReceipts({ file: join(folder, 'assistant', 'session-reads.db') });
   await step('assignment.projection.timing', () => ctx.sessionProjections?.register(harnessTimingProjection));
   const dsh = createDshSessions(ctx, {
@@ -835,6 +836,7 @@ async function startAssistant(ctx, dshHome, folder, assignment = {}) {
     // A collector that is removed takes with it what it brought and the owner never dealt with (owner, 2026-11-10); what they marked or made an issue of stays.
     onCollectorRemoved: (id) => {
       assignment.issues?.inbox.dropUntouched(id);
+      assignment.issues?.inbox.dropProbe(id);
       assignment.collectSource?.forget?.(id);
     },
     state: () => ({ conversation: assignment.conversation?.state() ?? null, lastIssueTidy: assignment.issueTidy?.state() ?? null, counts: assignment.issues?.counts() ?? null }),
@@ -901,7 +903,7 @@ async function startDispatch(ctx, folder, assignment) {
   assignment.issueTidy = tidy;
 
   // One collection: the collector is read and what it brought is kept in the inbox, and nothing else (owner, 2026-11-05: 嘟嘟 makes no issue from it). The scheduler queues them.
-  const collectOne = (id) => dispatch.intake({ only: [id] });
+  const collectOne = (id, options) => dispatch.intake({ only: [id], scheduled: options?.scheduled === true });
   const scheduler = createScheduler({
     list: () => assignment.assistant?.collectors?.dudu.list().collectors?.map((entry) => ({ id: entry.id, frequency: entry.frequency })) ?? [],
     lastStarted: (id) => assignment.issues.inbox.lastStarted(id),
@@ -1104,6 +1106,10 @@ async function startConversation(ctx, folder, assignment) {
   assignment.conversationOperations = conversationOperations;
   // The scoped assistant can use the same finite session controls as the native interface.
   // This peer is local to the plugin, never a phone RPC pass-through.
+  assignment.restingProjections = createRestingProjections({
+    isLoaded: (id) => Boolean(ctx.sessions?.get(id) ?? ctx.agents?.get(id)),
+    persistence: () => ctx.get('sessionPersistence'), projections: () => ctx.sessionProjections,
+  });
   let sessionPeer;
   let sessionOperations;
   assignment.sessionOperations = {
@@ -1113,7 +1119,7 @@ async function startConversation(ctx, folder, assignment) {
         sessionPeer = ctx.connection.createPeer({ principal: { kind: 'owner' } });
         sessionOperations = createAssistantSessionOperations({
           rpc: createTypertRpcAdapter({ gateway: ctx.typertGateway, peer: sessionPeer }),
-          dsh, controller: ctx.sessionController, questionBridge: assignment.questionBridge,
+          dsh, controller: ctx.sessionController, questionBridge: assignment.questionBridge, restingProjections: assignment.restingProjections,
           modelCatalog: () => dshModelCatalog(ctx),
         });
       }
@@ -1169,7 +1175,7 @@ async function startConversation(ctx, folder, assignment) {
     await sessionPeer?.dispose();
     await dsh.close();
     delete assignment.conversation; delete assignment.cards; delete assignment.group; delete assignment.latest;
-    delete assignment.conversationOperations; delete assignment.sessionOperations;
+    delete assignment.conversationOperations; delete assignment.sessionOperations; delete assignment.restingProjections;
   };
 }
 
@@ -1225,10 +1231,9 @@ function startChatHome(ctx, folder, assignment) {
 async function startPhoneControl(ctx, config, dshHome, folder, assignment) {
   const diagnostics = createNativeDiagnostics(folder);
   const peer = ctx.connection.createPeer({ principal: { kind: 'owner' } });
-  // DSH 0.2.2's HMR marks its transaction with this AsyncLocalStorage. A server
+  // DSH's HMR marks its transaction with this AsyncLocalStorage. A server
   // started during a reload inherits that mark in future HTTP requests. Leave
   // only that scope at ingress, as HMR itself does for its config watcher.
-  // Older hosts without this transaction scope need no detachment.
   const reloadTransaction = ctx.get('hmr')?.executing;
   let control;
   const questionBridge = assignment.questionBridge;
@@ -1294,6 +1299,7 @@ async function startPhoneControl(ctx, config, dshHome, folder, assignment) {
       foreground: { backgroundOnly: (id) => assignment.providers?.backgroundOnly?.(id) === true, onChange: (listener) => assignment.providers?.onForeground?.(listener) },
       handoffs: contextHandoffs,
       pendingHandoff: (sessionId) => assignment.pendingHandoff?.(sessionId) ?? null,
+      restingProjections: (id) => assignment.restingProjections?.(id),
       // A message from the phone goes in the way DSH's own composer sends a plain one: queued for a conversation that does not run, as the owner chose (Settings: queue or steer) for one that does.
       // A conversation held open for background work runs for DSH, so with steer the message is taken in at once instead of waiting behind the command (native-submit-mode.mjs).
       submission: createSubmitMode({
@@ -1469,15 +1475,11 @@ export async function apply(ctx, config = {}) {
   try { keep('home', await timed('home', async () => startChatHome(ctx, folder, assignment))); }
   catch (error) { console.error(`[dudu] Conversation home did not start: ${error.message}`); }
 
-  if (typeof ctx.connection.createPeer === 'function') {
-    try { keep('phone', await timed('phone', () => startPhoneControl(ctx, config, dshHome, folder, assignment))); }
-    catch (error) {
-      // The providers keep working; DSH shows why the phone control did not start.
-      if (stops.length === 0) throw error;
-      console.error(`[dudu] Phone control did not start: ${error.message}`);
-    }
-  } else {
-    console.warn('[dudu] Phone control needs a newer DSH (this one has no connection.createPeer); providers still work.');
+  try { keep('phone', await timed('phone', () => startPhoneControl(ctx, config, dshHome, folder, assignment))); }
+  catch (error) {
+    // The providers keep working; DSH shows why the phone control did not start.
+    if (stops.length === 0) throw error;
+    console.error(`[dudu] Phone control did not start: ${error.message}`);
   }
 
   startup.ready();

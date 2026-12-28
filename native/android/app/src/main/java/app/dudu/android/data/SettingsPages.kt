@@ -522,6 +522,7 @@ internal class SettingsLayout(private val words: SettingsWords, private val data
         if (kind == "edit" || kind == "add") {
             val collector = if (kind == "edit") list.firstOrNull { it.str("id") == subject } else null
             val frequencyTitle = w("频率，如 30m、2h、1d，或 cron")
+            val probeTitle = w("预检命令，输出不变则跳过")
             return obj("title" to (collector?.str("name") ?: w("添加收集器")),
                 "save" to obj("title" to w("保存"), "act" to act("save", if (collector != null) obj("id" to collector.raw("id")) else obj())),
                 "sections" to arr(listOfNotNull(
@@ -535,6 +536,7 @@ internal class SettingsLayout(private val words: SettingsWords, private val data
                         field("frequency", frequencyTitle, collector?.str("frequency") ?: "", "placeholder" to frequencyTitle, "mono" to true),
                         obj("id" to "common", "kind" to "choice", "key" to "common", "title" to w("常用频率"), "selected" to "",
                             "options" to arr(listOf(obj("id" to "", "title" to "—")) + PRESETS.map { obj("id" to it, "title" to presetWords(it), "subtitle" to it) })),
+                        field("probe", probeTitle, collector?.str("probe") ?: "", "placeholder" to probeTitle, "mono" to true),
                         field("prompt", w("收集什么"), collector?.str("prompt") ?: "", "placeholder" to w("收集什么"), "multiline" to true)))),
                     // The delete is on the page of the collector too, not only a long press away.
                     collector?.let {

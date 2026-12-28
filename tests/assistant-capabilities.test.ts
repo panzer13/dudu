@@ -226,7 +226,7 @@ test('session controls use the native UI request contracts and validate actual c
   const models = { groups: [{ id: 'configured', models: [{ id: 'model', reasoning: { efforts: [{ id: 'high' }] } }] }] };
   const session = createAssistantSessionOperations({
     dsh: { selectModel: async (...args: any[]) => { calls.push(['model', ...args]); } },
-    controller: { modelCatalog: async () => models },
+    modelCatalog: async () => models,
     rpc: { async call(path: string, endpoint: string, ...args: any[]) {
       assert.equal(path, '/api');
       calls.push([endpoint, ...args]);

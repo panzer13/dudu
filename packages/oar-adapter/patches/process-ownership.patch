@@ -1,6 +1,6 @@
 --- a/dist/shared/executable/ownership.js
 +++ b/dist/shared/executable/ownership.js
-@@ -1,14 +1,16 @@
+@@ -1,15 +1,16 @@
  import { execFileSync } from "node:child_process";
  import { writeSync } from "node:fs";
 +import { onExit } from "signal-exit";
@@ -12,14 +12,14 @@
  const pendingCleanups = new Set();
  /** Keep captured identities owned after the root and its pipes have closed. */
  export function trackPendingCleanup(finish) {
+     installExitHook();
      pendingCleanups.add(finish);
 -    return () => { pendingCleanups.delete(finish); };
-+    installExitHook();
 +    return () => { pendingCleanups.delete(finish); releaseExitHook(); };
  }
  function warn(reason) {
      if (reason === undefined) {
-@@ -59,12 +61,16 @@ function killOwnedProcess(child, table) {
+@@ -94,12 +95,16 @@
   * covers sessions, probes, updaters, logins and ACP terminals when a host
   * calls process.exit without disposing them; on POSIX it also SIGKILLs the
   * descendants of a child still running that left its group, and their groups
@@ -39,31 +39,24 @@
      child.once("close", forget);
      child.once("error", () => {
          // Other errors (e.g. a failed kill) do not prove the process is gone.
-@@ -72,9 +78,17 @@ export function trackOwnedProcess(child) {
-             forget();
-         }
+@@ -109,12 +114,17 @@
      });
--    if (!exitHookInstalled) {
--        exitHookInstalled = true;
--        process.once("exit", () => {
-+    installExitHook();
-+}
+     installExitHook();
+ }
 +function releaseExitHook() {
 +    if (ownedChildren.size === 0 && pendingCleanups.size === 0) {
 +        removeExitHook?.();
 +        removeExitHook = undefined;
 +    }
 +}
-+function installExitHook() {
-+    if (removeExitHook === undefined) {
-+        removeExitHook = onExit(() => {
-             // One read of the process table serves every child.
-             let observation = null;
-             const observe = () => {
-@@ -105,4 +119,4 @@ export function trackOwnedProcess(child) {
-         });
+ function installExitHook() {
+-    if (exitHookInstalled) {
++    if (removeExitHook !== undefined) {
+         return;
      }
- }
--//# sourceMappingURL=ownership.js.map
-\ No newline at end of file
-+//# sourceMappingURL=ownership.js.map
+-    exitHookInstalled = true;
+-    process.once("exit", () => {
++    removeExitHook = onExit(() => {
+         // One read of the process table serves every child.
+         let observation = null;
+         const observe = () => {

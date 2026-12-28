@@ -730,12 +730,14 @@ enum SettingsLayouts {
             let options = available.map { SettingsOption(id: $0["id"]?.stringValue ?? "", title: $0["name"]?.stringValue ?? "", subtitle: collectorKind($0["kind"]?.stringValue)) }
             let common = [SettingsOption(id: "", title: "—")] + presets.map { SettingsOption(id: $0, title: presetWords($0) ?? $0, subtitle: $0) }
             let frequency = L10n.text("频率，如 30m、2h、1d，或 cron")
+            let probe = L10n.text("预检命令，输出不变则跳过")
             var sections = [SettingsSection(rows: [
                 SettingsItem(rawID: "name", kind: "field", title: L10n.text("名称"), key: "name", value: collector?["name"]?.stringValue ?? "", placeholder: L10n.text("名称")),
                 SettingsItem(rawID: "connector", kind: "choice", title: L10n.text("连接器"), options: options,
                              selected: collector?["connector"]?.stringValue ?? available.first?["id"]?.stringValue ?? "", key: "connector"),
                 SettingsItem(rawID: "frequency", kind: "field", title: frequency, mono: true, key: "frequency", value: collector?["frequency"]?.stringValue ?? "", placeholder: frequency),
                 SettingsItem(rawID: "common", kind: "choice", title: L10n.text("常用频率"), options: common, selected: "", key: "common"),
+                SettingsItem(rawID: "probe", kind: "field", title: probe, mono: true, key: "probe", value: collector?["probe"]?.stringValue ?? "", placeholder: probe),
                 SettingsItem(rawID: "prompt", kind: "field", title: L10n.text("收集什么"), key: "prompt", value: collector?["prompt"]?.stringValue ?? "",
                              placeholder: L10n.text("收集什么"), multiline: true),
             ])]

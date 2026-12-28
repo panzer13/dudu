@@ -38,6 +38,7 @@ export { installChatAutoHistory } from './lib/auto-chat-history.js';
 export { installSessionHistoryCache, retainIssuePreview } from './lib/session-history-cache.js';
 export { createConversationFinder } from './lib/conversation-find.js';
 export { installEmbeddedSessionSurface } from './lib/embedded-session-surface.js';
+export { keepPageWhenArchived } from './lib/keep-page.js';
 export { createSessionExpansion, installSessionReturnEscape, sessionReturnBlocked } from './lib/session-expansion.js';
 export { SessionReturnIcon } from './lib/session-return.jsx';
 export { installSessionReadReceipts } from './lib/session-read-receipts.js';

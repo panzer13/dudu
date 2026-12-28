@@ -3,6 +3,9 @@
 const str = (value) => (typeof value === 'string' ? value : '');
 const shorten = (text, limit = 120) => (text.length > limit ? `${text.slice(0, limit - 1)}…` : text);
 
+/** Codex's own question tool. Its store keeps no item for a call of it (native/sync.mjs). */
+export const QUESTION_CALL = 'request_user_input';
+
 const PRESENT = { add: 'Add', delete: 'Delete', update: 'Edit' };
 const PAST = { add: 'Added', delete: 'Deleted', update: 'Edited' };
 
@@ -41,6 +44,7 @@ export const CODEX_TOOLS = [
     },
   },
   { name: 'web_search', presentCall: (args) => ({ card: 'generic', kind: 'search', title: shorten(`Search the web: ${str(args.query)}`) }) },
+  { name: QUESTION_CALL, presentCall: (args) => ({ card: 'generic', kind: 'other', title: shorten(`Ask: ${str(args.questions?.[0]?.question)}`) }) },
   { name: 'update_plan', presentCall: () => ({ card: 'generic', kind: 'other', title: 'Update the plan' }) },
 ];
 

@@ -5,6 +5,8 @@ struct IssueCreationModelPicker: View {
     @Binding var selection: IssueModelSelection?
     let chooseEffort: () -> Void
     let finish: () -> Void
+    /// A first card with 默认模型 (a task may name no model); `selection` is nil then.
+    var offersDefault = false
     @State private var query = ""
 
     private var shown: [IssueModelChoice] {
@@ -23,7 +25,14 @@ struct IssueCreationModelPicker: View {
 
     var body: some View {
         let sections = groups
+        let showsDefault = offersDefault && (query.isEmpty || L10n.text("默认模型").localizedCaseInsensitiveContains(query))
         IssueChoiceList(title: L10n.text("模型"), card: false) {
+            if showsDefault {
+                defaultRow
+                    .frame(maxWidth: .infinity)
+                    .background(.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+            }
             ForEach(sections, id: \.name) { section in
                 VStack(alignment: .leading, spacing: 8) {
                     if sections.count > 1 {
@@ -40,13 +49,31 @@ struct IssueCreationModelPicker: View {
                     .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
                 }
             }
-            if shown.isEmpty {
+            if shown.isEmpty, !showsDefault {
                 Text(L10n.text("没有匹配的内容")).font(.system(size: 15)).foregroundStyle(DuduStyle.muted).padding(20)
                     .frame(maxWidth: .infinity)
                     .background(.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
             }
         }
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: L10n.text("搜索"))
+    }
+
+    private var defaultRow: some View {
+        Button {
+            selection = nil
+            finish()
+        } label: {
+            HStack(spacing: 8) {
+                Text(L10n.text("默认模型")).font(.system(size: 15))
+                Spacer(minLength: 4)
+                if selection == nil { DuduIcon(.check, size: 18) }
+            }
+            .foregroundStyle(DuduStyle.ink)
+            .padding(.horizontal, 16).padding(.vertical, 12)
+            .frame(minHeight: 48).contentShape(Rectangle())
+        }
+        .buttonStyle(DuduRowButtonStyle())
+        .accessibilityAddTraits(selection == nil ? .isSelected : [])
     }
 
     private func row(_ model: IssueModelChoice) -> some View {

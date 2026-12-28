@@ -91,7 +91,7 @@ struct IssueModelBadge: Codable, Equatable, Sendable {
     var label: String { L10n.language == "zh-Hans" ? (zh ?? text) : text }
 }
 
-struct IssueModelChoice: Decodable, Identifiable, Sendable {
+struct IssueModelChoice: Codable, Identifiable, Equatable, Sendable {
     var id: String
     var provider: String
     var model: String

@@ -1,9 +1,9 @@
 --- a/dist/contracts/session-options.d.ts
 +++ b/dist/contracts/session-options.d.ts
-@@ -31,6 +31,18 @@ export type McpServer = {
-  * (docs/spec/runtime-matrix.md#refused-session-options).
-  */
- export interface SessionOptions {
+@@ -57,6 +57,18 @@
+     readonly resumeCwdPageTimeoutMs?: number;
+     /** Keep the latest provider request attributed to this session's root agent. Capture is off by default. */
+     readonly modelRequests?: "latest";
 +    /** Earlier observed Codex child identities: attribution only, no assertion of current activity. */
 +    readonly observedSubagents?: readonly {
 +        readonly sessionId: string;
@@ -19,80 +19,47 @@
      /**
       * Bound what this process retains for records(), the query folds and cursor
       * replay. Past this many bytes, the oldest frames lose `native` and tool
-@@ -104,6 +116,8 @@ export interface SessionOptions {
-      * `Session.effort()` is the runtime's report, where it gives one.
-      */
+@@ -148,6 +160,8 @@
      readonly effort?: string;
+     /** `"lower"` allows an open where the runtime explicitly reports a valid lower reasoning-effort level on its scale (for example a Claude `maxEffortLevel` or model clamp); `"any"` accepts any valid level on the runtime's scale (lower or higher than requested). Requires `effort`. Null/dropped effort, unknown levels, absent reports and read-back errors still fail. Refused by runtimes that do not support effort fallback. */
+     readonly effortFallback?: "lower" | "any";
 +    /** Dudu Claude extension. Omit to retain OAR's legacy bypass; inherit loads native settings. Prompts without a host are denied. */
 +    readonly permissionMode?: "inherit" | "auto" | "default" | "manual" | "acceptEdits" | "plan" | "dontAsk" | "bypassPermissions";
-     /**
-      * Runtime-native service tier, one of the model's `ModelEntry.serviceTiers`,
-      * or `default` to explicitly disable a special tier. `default` is an
-@@ -154,6 +168,8 @@ export interface SessionOptions {
-      * UnsupportedOptionError. See docs/spec/runtime-matrix.md#missing-resume-targets.
+     /** Runtime-native service tier (`ModelEntry.serviceTiers` or `default` opt-out); applied at open. Codex and Claude verify the applied tier at open (unless `serviceTierFallback` is set) and fold native reports into `Session.serviceTier()`; Cursor validates against the live catalog and sends `params.fast` explicitly, keeps `Session.serviceTier()` as `null`, and refuses `serviceTierFallback`. */
+     readonly serviceTier?: string;
+     /** `"default"` allows an open where the runtime explicitly reports standard service (Codex `serviceTier: null`, Claude `off`/`cooldown` for `fast`); requires `serviceTier`. Aliases, other substitutions, absent reports and errors still fail. Refused by runtimes without server-side applied-tier readback (Cursor). */
+@@ -207,6 +221,8 @@
+      * docs/spec/runtime-matrix.md#forking-a-session.
       */
-     readonly resume?: string;
+     readonly fork?: SessionFork;
 +    /** Dudu extension: this host owns per-task stop controls and retains the native process for background work. */
 +    readonly backgroundTasks?: boolean;
      /** Environment changes for the processes THIS session spawns: a string sets the variable (including an empty string); null removes it from the inherited environment. The host environment is never changed. Subprocess runtimes: the runtime process itself (tools inherit). In-process runtimes: only the agent's tool subprocesses; provider config needs the runtime's native channel there. CAVEAT for PATH-like entries: a runtime that runs tools through a login shell (codex: zsh/bash -lc) lets profile scripts reorder or rebuild PATH (probed: codex demotes injected entries on Linux and macOS path_helper/.zprofile can drop them). Injected CLIs should be invoked by ABSOLUTE path. Pi refuses removals combined with stdio mcpServers because its MCP transport re-inherits the host environment. Refused when non-empty by cursor in its default in-process mode, whose tools run in the host process with no environment of their own (its subprocess mode applies it to the session's child): `session()` rejects with `UnsupportedOptionError` (`Runtime.refusedSessionOptions`, docs/spec/runtime-matrix.md#refused-session-options).
       *
       * Credential-like names with non-path values of at least eight characters,
-@@ -266,4 +282,4 @@ export interface SessionOptions {
-      */
-     readonly launchArgs?: readonly string[];
- }
--//# sourceMappingURL=session-options.d.ts.map
-\ No newline at end of file
-+//# sourceMappingURL=session-options.d.ts.map
 --- a/dist/contracts/session.d.ts
 +++ b/dist/contracts/session.d.ts
-@@ -155,6 +155,10 @@ export interface AdapterSession {
+@@ -161,6 +161,9 @@
      withdraw?(inputId: string): Promise<ControlResult>;
      /** Stop one native task without aborting its parent or peers. Accepted is only the native acknowledgement, never a task-ended fact. Absent without native single-task control. */
      stopTask?(taskId: string): Promise<ControlResult>;
 +    /** Dudu extensions over native query/settings controls; none submits a model prompt. */
 +    backgroundTasks?(): Promise<void>;
 +    taskOutput?(taskId: string): Promise<{ text: string; total: number; truncated: boolean }>;
-+    configure?(options: SessionOptions): Promise<ControlResult>;
      abort(): Promise<ControlResult>;
      rawEvents(observer: RawEventObserver, cursor?: Cursor): Unsubscribe;
      records(): readonly RawEvent[];
-@@ -184,6 +188,7 @@ export interface Session extends AdapterSession {
-     /** Present only where OAR holds the queue and can remove an entry before it is sent: a host offers withdraw, edit (withdraw, then `queue`) and send now (withdraw, then `deliver`) only where it exists. */
-     withdraw?(inputId: string): Promise<ControlOutcome>;
-     stopTask?(taskId: string): Promise<ControlOutcome>;
-+    configure?(options: SessionOptions): Promise<ControlOutcome>;
-     abort(): Promise<ControlOutcome>;
-     /**
-      * The consumer face of the stream: every fact oar read, flat and attributed
---- a/dist/shared/seal-session.js
-+++ b/dist/shared/seal-session.js
-@@ -91,6 +91,7 @@ export function sealSession(adapterSession) {
-         queue,
-         ...(withdraw === undefined ? {} : { withdraw }),
-         ...(stopTask === undefined ? {} : { stopTask }),
-+        ...(adapterSession.configure === undefined ? {} : { configure: async (options) => controlOutcomeOf(await adapterSession.configure(options)) }),
-         abort,
-         events: (observer, options = {}) => {
-             const coalesce = options.coalesceText ?? false;
-@@ -113,4 +114,4 @@ export function sealSession(adapterSession) {
-     };
-     return sealed;
- }
--//# sourceMappingURL=seal-session.js.map
-\ No newline at end of file
-+//# sourceMappingURL=seal-session.js.map
 --- a/dist/shared/stream-json/profile.d.ts
 +++ b/dist/shared/stream-json/profile.d.ts
-@@ -4,6 +4,7 @@
- import type { LoadedImage } from "../input-images.js";
+@@ -7,6 +7,7 @@
  import type { JsonRecord } from "../json.js";
  import type { StreamJsonProjectionState } from "./state.js";
+ import type { StreamJsonApprovalFactory } from "./approvals.js";
 +import type { AdapterSession } from "../../contracts/session.js";
  export interface StreamJsonUpdate<S> {
      readonly state: S;
      readonly events: readonly RuntimeEventBody[];
-@@ -36,6 +37,8 @@
+@@ -55,6 +56,8 @@
  }
  /** Process-specific startup and capabilities; line framing and process ownership use LineProcess. */
  export interface StreamJsonSessionProfile<S extends StreamJsonProjectionState> {
@@ -101,35 +68,22 @@
      readonly projection: StreamJsonProjectionProfile<S>;
      readonly initial: S;
      readonly capabilities: SessionCapabilities;
-@@ -68,4 +71,4 @@
-     /** A native allow response, already in the runtime's own wire shape; null leaves the request unanswered. */
-     readonly permissionResponse?: (requestId: string, request: JsonRecord) => JsonRecord | null;
- }
--//# sourceMappingURL=profile.d.ts.map
-\ No newline at end of file
-+//# sourceMappingURL=profile.d.ts.map
 --- a/dist/shared/stream-json/session.js
 +++ b/dist/shared/stream-json/session.js
-@@ -11,6 +11,7 @@ import { streamJsonAbortRequested } from "./state.js";
- /** Shared line protocol driver. A runtime launches its own process and supplies its own readbacks. */
- export async function streamJsonSession(child, sessionId, credentials, profile) {
-     const kernel = credentials.kernel(sessionId);
+@@ -27,6 +27,7 @@
+             answeredAppRequestIds.add(record.requestId);
+         }
+     });
 +    const controls = profile.controls?.(kernel) ?? {};
      const tasks = profile.stopTask === undefined ? undefined : streamJsonTaskControl(kernel, child, profile.stopTask);
+     const questions = profile.questionReply === undefined ? undefined : createUserQuestions(kernel);
      const userMessage = profile.userMessage ?? streamJsonUserMessage;
-     const state = { child, active: null, spontaneous: false, projection: profile.initial, disposed: false };
-@@ -200,6 +201,7 @@ export async function streamJsonSession(child, sessionId, credentials, profile)
-     let interruptCounter = 0;
-     const capabilities = profile.capabilities;
-     const session = credentials.seal({
+@@ -424,6 +425,8 @@
+         ...(profile.lastModelRequest === undefined ? {} : { lastModelRequest: profile.lastModelRequest }),
+         ...(profile.contextBreakdown === undefined ? {} : { contextBreakdown: profile.contextBreakdown }),
+         ...configure,
++        // Dudu: the host's native controls (with backgroundTasks) come last, so their configure() guards the launch options.
 +        ...controls,
-         id: kernel.sessionId,
-         capabilities,
-         ...(compaction === null ? {} : { compact: compaction.compact }),
-@@ -356,4 +358,4 @@ export async function streamJsonSession(child, sessionId, credentials, profile)
-     });
-     return session;
- }
--//# sourceMappingURL=session.js.map
-\ No newline at end of file
-+//# sourceMappingURL=session.js.map
+         dispose: async () => {
+             await kernel.dispose(async () => {
+                 approvals?.clear();

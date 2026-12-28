@@ -12501,6 +12501,57 @@
         }
       }
     },
+    "预检命令，输出不变则跳过": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "预检命令，输出不变则跳过"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pre-check command; skipped when its output is unchanged"
+          }
+        }
+      }
+    },
+    "预检命令无法运行。": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "预检命令无法运行。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The pre-check command cannot run."
+          }
+        }
+      }
+    },
+    "预检命令中的引号未闭合。": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "预检命令中的引号未闭合。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The pre-check command has a quote that is not closed."
+          }
+        }
+      }
+    },
     "收集什么": {
       "extractionState": "manual",
       "localizations": {

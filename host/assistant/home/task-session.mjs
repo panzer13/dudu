@@ -16,7 +16,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { mountNativeTools } from '../../dsh-tools.mjs';
 import { availableModel, duduCatalog, pickModel } from '../dispatch/dsh-llm.mjs';
-import { modelFor } from './agent-sessions.mjs';
+import { modelFor, shownNames } from './agent-sessions.mjs';
 import { taskLine } from './group.mjs';
 import { admitsConversationTool, conversationToolNames } from './native-tools.mjs';
 import { isHarness } from '../../providers/catalog.mjs';
@@ -74,7 +74,10 @@ export function createTaskSessions({ ctx, assistant, tools, context, say, file =
 
   /** The model of a run: the task's own (a model of a conversation route, never Claude Code or Codex), else the one 嘟嘟's conversation has chosen in the settings, else DSH's own. */
   function chosen(catalog, task) {
-    if (task.model) return availableModel(catalog, modelFor('deepseek', catalog, task.model));
+    if (task.model) {
+      const model = modelFor('deepseek', catalog, task.model, task.modelProvider);
+      return availableModel(catalog, model && { ...model, reasoningEffort: task.reasoningEffort ?? undefined });
+    }
     return pickModel(catalog, assistant.settings.value('conversation').model);
   }
   const permissionOf = () => {
@@ -238,7 +241,8 @@ export function createTaskSessions({ ctx, assistant, tools, context, say, file =
     },
     async validate(task) {
       if (task.target?.mode === 'existing') reject('invalid_session');
-      if (!chosen(await duduCatalog(ctx), task)) reject('provider_unavailable');
+      const catalog = await duduCatalog(ctx);
+      return { catalog, model: chosen(catalog, task) ?? reject('provider_unavailable') };
     },
     /** The engine's `deliver` for a task of 嘟嘟 (tasks/host.mjs): resolves once the prompt is accepted; the rest happens in the background (`follow`). */
     async deliver(task, run, checkpoint) {
@@ -248,9 +252,10 @@ export function createTaskSessions({ ctx, assistant, tools, context, say, file =
       if (closed) reject('unavailable');
       let opened = null;
       try {
-        const model = chosen(await duduCatalog(ctx), task) ?? reject('provider_unavailable');
+        const catalog = await duduCatalog(ctx);
+        const model = chosen(catalog, task) ?? reject('provider_unavailable');
         opened = await open(task, run, model);
-        await checkpoint(opened.sessionId, { provider: model.provider, model: model.model, ...(opened.created && permissionOf() ? { access: permissionOf() } : {}) });
+        await checkpoint(opened.sessionId, { provider: model.provider, model: model.model, ...shownNames(catalog, model), ...(opened.created && permissionOf() ? { access: permissionOf() } : {}) });
       } catch (error) {
         if (opened) {
           await opened.handle.dispose().catch(() => {});

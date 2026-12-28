@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { createProviders } from '../host/providers/index.mjs';
 import { AsyncQueue } from '../host/providers/async.mjs';
 import { CodexNormalizer } from '../host/providers/drivers/codex.mjs';
+import { loadedTools } from '../host/providers/drivers/claude-tools.mjs';
 import { startOarRun } from '../host/providers/oar.mjs';
 import { sessionActivityProjection as projection } from '../host/assistant/sessions/activity-projection.mjs';
 
@@ -227,6 +228,53 @@ test('host-served MCP tools are executable before the first step and follow the 
   assert.ok(late.tools.has(name), 'an initial provider applied after agent creation needs no model/selection event');
   host.emit('session/event', { id: agent.id }, { type: 'model/selection', data: { provider: 'deepseek-official' } });
   assert.equal(agent.tools.has(name), false);
+});
+
+// DSH fixes a step's tools before the model answers: a tool registered when it is called is stored as `unknown tool`.
+test('the tools a harness loads, called before or always has are there before the step that calls them', async (t) => {
+  const { host, provider, providers, folder } = await setup(t);
+  const prepare = (driver: any) => Object.assign(driver, {
+    tools: [{ name: 'ToolSearch', loads: loadedTools }], fallbackTool: (name: string) => ({ name }), knowsTool: (name: string) => name === 'ToolSearch',
+  });
+  const driver = prepare(provider.created[0]);
+  const native = new AsyncQueue();
+  driver.start = async () => ({ nativeSessionId: 'native', events: { async *[Symbol.asyncIterator]() { for (;;) { const next = await native.next(); if (next.done) return; yield next.value; } } }, async close() { native.close(); } });
+  const agent = host.addAgent('s1', 'fake');
+  host.emit('agent/created', { agent });
+  const user = { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'work' }] };
+  const step = (messages: any[]) => Array.fromAsync(host.adapters.get('fake').stream({ sessionId: 's1', messages }) as AsyncIterable<unknown>);
+  const call = (id: string, name: string) => { native.push({ type: 'tool-call', id, name, input: {} }); native.push({ type: 'step-end', reason: 'tool-calls' }); };
+
+  call('c1', 'ToolSearch');
+  await step([user]);
+  const found = '{"type":"tool_reference","tool_name":"mcp__a__read"}\n{"type":"tool_reference","tool_name":"mcp__a__write"}';
+  native.push({ type: 'tool-result', id: 'c1', output: found });
+  await agent.tools.get('ToolSearch').execute({}, { callId: 'c1', agent });
+  assert.deepEqual([...agent.tools.keys()], ['ToolSearch', 'mcp__a__read', 'mcp__a__write'], 'what a search loaded is there when its result is');
+
+  const said = (provider: string, id: string, name: string) => ({ type: 'assistant/message', data: { message: { role: 'assistant', source: { provider }, content: [{ type: 'tool-call', id, name, arguments: '{}' }] } } });
+  call('c2', 'mcp__b__start');
+  await step([user, { role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' }, content: [{ type: 'tool-call', id: 'c1', name: 'ToolSearch', arguments: '{}' }] }, { role: 'tool', source: { kind: 'tool', callId: 'c1' }, content: [{ type: 'text', text: found }] }]);
+  assert.ok(agent.tools.has('mcp__b__start'), 'one that nothing announced is there from the next call on');
+  await providers.close();
+  assert.equal(agent.tools.size, 0);
+
+  const later = fakeHost();
+  const again = fakeProvider();
+  const create = again.create.bind(again);
+  again.create = (options: any) => prepare(create(options));
+  const restarted = await createProviders({ host: later, providers: [again], folder, log: { warn() {} } });
+  t.after(() => restarted.close());
+  const fresh = later.addAgent('s2', 'fake');
+  later.emit('agent/created', { agent: fresh });
+  assert.deepEqual([...fresh.tools.keys()], ['ToolSearch', 'mcp__b__start'], 'and in a new session after a restart');
+  const restored = later.addAgent('s1', 'fake');
+  restored.session.snapshotEvents = () => [
+    said('fake', 'c1', 'ToolSearch'), { type: 'tool/result', data: { message: { toolCallId: 'c1', isError: false, content: [{ type: 'text', text: found }] } } },
+    said('fake', 'c3', 'mcp__c__used'), said('deepseek-official', 'c4', 'bash'),
+  ] as any;
+  later.emit('agent/created', { agent: restored });
+  assert.deepEqual([...restored.tools.keys()].sort(), ['ToolSearch', 'mcp__a__read', 'mcp__a__write', 'mcp__b__start', 'mcp__c__used'], 'a restored session has what this harness used, not what another provider did');
 });
 
 test('only a harness agent shadows compact, and changing its provider removes the scoped command', async (t) => {

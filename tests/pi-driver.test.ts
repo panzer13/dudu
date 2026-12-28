@@ -41,22 +41,23 @@ test('Pi is looked for where npm, Homebrew, Bun, Volta, pnpm and every nvm Node 
   assert.ok(found.indexOf('/Users/me/.nvm/versions/node/v22.3.0/bin/pi') < found.indexOf('/Users/me/.nvm/versions/node/v20.1.0/bin/pi'), 'the newest Node first');
 });
 
-// OAR's Pi runtime refuses any installation that is not its bundled SDK, whatever executable it is told to launch.
-test('the Pi runtime is opened on first use, launches the executable that was found and is handed OAR\'s own installation', async () => {
+// OAR's Pi runtime for a command refuses any installation but an executable one (since 0.159; before, any but its bundled SDK).
+test('the Pi runtime is opened on first use, launches the executable that was found and is handed that installation', async () => {
   const calls: any[] = [];
   let created = 0;
   const load = async () => ({ createPiRuntime: (options: any) => { created += 1; calls.push(['create', options]); return {
     listModels: async (installation: any, options: any) => { calls.push(['listModels', installation, options.cwd]); return { kind: 'ok', models: [] }; },
     session: async (installation: any, options: any) => { calls.push(['session', installation, options.cwd]); return { id: 's1' }; },
   }; } });
-  const runtime = piRuntimeFor({ kind: 'available', via: 'executable', command: '/Users/me/.npm-global/bin/pi' } as any, load as any);
+  const found = { kind: 'available', via: 'executable', command: '/Users/me/.npm-global/bin/pi' };
+  const runtime = piRuntimeFor(found as any, load as any);
   assert.equal(created, 0, 'nothing is loaded for a Pi that is only found');
   await runtime.listModels({ kind: 'available', via: 'executable' } as any, { cwd: '/w' } as any);
   await runtime.session({ kind: 'available', via: 'executable' } as any, { cwd: '/w' } as any);
   assert.equal(created, 1);
   assert.deepEqual(calls[0], ['create', { execution: 'subprocess', command: '/Users/me/.npm-global/bin/pi' }]);
-  assert.deepEqual(calls[1].slice(0, 2), ['listModels', { kind: 'available', via: 'bundled' }]);
-  assert.deepEqual(calls[2].slice(0, 2), ['session', { kind: 'available', via: 'bundled' }]);
+  assert.deepEqual(calls[1].slice(0, 2), ['listModels', found]);
+  assert.deepEqual(calls[2].slice(0, 2), ['session', found]);
 });
 
 test('a read-only Pi session has no tool that writes; other modes change nothing', () => {

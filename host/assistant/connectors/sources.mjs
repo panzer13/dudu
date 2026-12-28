@@ -40,7 +40,10 @@ export function parseSources(text) {
     if (ids.has(id)) { diagnostics.push({ line: heading.start + 1, reason: 'Duplicate source id.' }); continue; }
     ids.add(id);
     // Previous launch specifications are reference data; none of their configuration is executed.
-    let description = body.replace(/<!--[^]*?-->/g, '').replace(/(^|\n) {0,3}(`{3,}|~{3,})json[^\n]*\n[^]*?\n {0,3}\2[ \t]*(?=\n|$)/gi, '$1').trim();
+    // A collector's pre-check command is a fenced block marked `probe` (a command line may hold `|` or `-->`, which a header comment cannot): it is no part of what to collect.
+    const PROBE = /(^|\n) {0,3}(`{3,}|~{3,})probe[^\n]*\n([^]*?)\n {0,3}\2[ \t]*(?=\n|$)/i;
+    const probe = PROBE.exec(body)?.[3]?.trim() || null;
+    let description = body.replace(/<!--[^]*?-->/g, '').replace(new RegExp(PROBE.source, 'gi'), '$1').replace(/(^|\n) {0,3}(`{3,}|~{3,})json[^\n]*\n[^]*?\n {0,3}\2[ \t]*(?=\n|$)/gi, '$1').trim();
     if (!description) {
       const old = /```json\s*\n([^]*?)\n\s*```/i.exec(body);
       try {
@@ -72,7 +75,7 @@ export function parseSources(text) {
       notify: pairs.get('notify') === 'true',
       kinded: pairs.has('kind'), kind: pairs.get('kind') === 'mcp' ? 'mcp' : 'prompt', server: pairs.get('server') ?? '', connector: pairs.get('connector') ?? '',
       via: pairs.get('via') ?? '', spec,
-      start: heading.start, end, line: heading.start + 1,
+      probe, start: heading.start, end, line: heading.start + 1,
     });
   }
   return { eol, lines, entries, diagnostics };

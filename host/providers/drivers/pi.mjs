@@ -19,7 +19,6 @@ export const PI_WRITING_TOOLS = ['bash', 'edit', 'write'];
 export const PI_MINIMUM_VERSION = '1.4.0';
 
 const text = (value) => (typeof value === 'string' ? value : '');
-const BUNDLED = Object.freeze({ kind: 'available', via: 'bundled' });
 
 /** [major, minor, patch] of a plain `1.4.0`; nothing for anything else (a pre-release is not covered by what OAR verified). */
 const versionParts = (version) => /^(\d+)\.(\d+)\.(\d+)$/.exec(text(version).trim())?.slice(1).map(Number);
@@ -60,16 +59,15 @@ export function createPiInstallation({ probe = executableInstallation('OAR_PI_BI
 }
 
 /**
- * The runtime OAR drives the found executable with. Opened on first use from the Pi bundle; every call hands OAR the one installation
- * its Pi runtime accepts (its own SDK catalog), while the command it starts is the one found on this computer.
+ * The runtime OAR drives the found executable with, opened on first use from the Pi bundle. It is made for that one command, and accepts no other installation.
  */
 export function piRuntimeFor(installation, load = () => import('../oar-pi.mjs')) {
   let loaded;
   const runtime = () => (loaded ??= load().then(({ createPiRuntime }) => createPiRuntime({ execution: 'subprocess', command: installation.command })));
   return {
     id: 'pi',
-    listModels: async (_installation, options) => (await runtime()).listModels(BUNDLED, options),
-    session: async (_installation, options) => (await runtime()).session(BUNDLED, options),
+    listModels: async (_installation, options) => (await runtime()).listModels(installation, options),
+    session: async (_installation, options) => (await runtime()).session(installation, options),
   };
 }
 

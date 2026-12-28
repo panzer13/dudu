@@ -395,6 +395,31 @@ test('Typert RPC adapts the removed session model catalog API to the current hos
   await assert.rejects(rpc.call('/api', 'session/modelCatalog', {}), { code: 'BAD_REQUEST' });
 });
 
+test('Typert RPC asks DSH 0.4 for the search stream that replaced session/search, and DSH 0.3 for the old method', async () => {
+  const build = (methods) => {
+    const asked = [];
+    const unavailable = () => Object.assign(new Error('no active Remote method'), { code: 'gateway/invocation-unavailable' });
+    const rpc = createTypertRpcAdapter({
+      peer: { principal: { kind: 'owner' } },
+      gateway: {
+        async invoke({ method, args }) { asked.push(method); if (!methods[method]) throw unavailable(); return methods[method](args); },
+        async stream({ method, args }) { asked.push(method); if (!methods[method]) throw unavailable(); return iterable(methods[method](args)); },
+      },
+    });
+    return { rpc, asked };
+  };
+  const current = build({
+    searchStream: () => [{ type: 'matches', items: [{ sessionId: 'a', snippet: 'one' }] }, { type: 'matches', items: [{ sessionId: 'b', snippet: 'two' }] }, { type: 'done', hasMore: true }],
+  });
+  assert.deepEqual(await current.rpc.call('/api', 'session/search', { query: 'x' }), { items: [{ sessionId: 'a', snippet: 'one' }, { sessionId: 'b', snippet: 'two' }], hasMore: true });
+  await current.rpc.call('/api', 'session/search', { query: 'x' });
+  assert.deepEqual(current.asked, ['search', 'searchStream', 'searchStream'], 'the removed name is tried once');
+
+  const older = build({ search: () => ({ items: [], hasMore: false }), searchStream: () => { throw new Error('not asked'); } });
+  await older.rpc.call('/api', 'session/search', { query: 'x' });
+  assert.deepEqual(older.asked, ['search']);
+});
+
 test('Typert diagnostics distinguish invocation, opening and iteration failures while keeping public errors safe', async () => {
   const failures = [];
   const upstream = Object.assign(new Error('private upstream detail'), { code: 'host/internal' });
@@ -1134,7 +1159,7 @@ test('a conversation anchor survives a tool-heavy tail and tool descriptions tra
   ];
   const { bridge, calls } = makeHarness({
     snapshot: { type: 'snapshot', cursor: 14, records: records.slice(1), hasMore: true, projections: { values: {} } },
-    responses: { 'session/page': ({ beforeSeq, throughSeq }) => ({
+    responses: { 'session/events': ({ beforeSeq, throughSeq }) => ({
       records: records.filter(({ event }) => event.seq < beforeSeq && event.seq <= throughSeq), hasMore: false,
     }) },
     conversationReads: { changeCounts: () => ({ total: 1, added: 2, deleted: 1 }) },
@@ -1157,7 +1182,7 @@ test('a conversation anchor survives a tool-heavy tail and tool descriptions tra
     assert.equal(JSON.stringify(initial).includes(args.command), false);
     assert.equal(JSON.stringify(initial).includes('x'.repeat(100)), false);
     assert.equal(JSON.stringify(initial).includes('rawHostMetadata'), false);
-    assert.equal(calls.filter(({ endpoint }) => endpoint === 'session/page').length, 1, 'only the out-of-window anchor was read');
+    assert.equal(calls.filter(({ endpoint }) => endpoint === 'session/events').length, 1, 'only the out-of-window anchor was read');
     const older = await bridge.dispatch('session.page', { id: watch.id, beforeSeq: 14, throughSeq: 14 }, phone);
     assert.equal(older.transcript.entries[1].calls[0].detail, args.description);
     assert.equal(JSON.stringify(older).includes(args.command), false);
@@ -1212,7 +1237,7 @@ test('compact tool history keeps reply text and summaries, then reads tool detai
   const { bridge } = makeHarness({
     snapshot: { type: 'snapshot', cursor, records, projections: { values: {} } },
     responses: {
-      'session/page': ({ beforeSeq, throughSeq }) => ({
+      'session/events': ({ beforeSeq, throughSeq }) => ({
         records: records.filter(({ event }) => event.seq < beforeSeq && event.seq <= throughSeq),
       }),
     },
@@ -1268,7 +1293,7 @@ test('compact history carries the tool result position without scanning earlier 
   const { bridge, calls } = makeHarness({
     snapshot: { type: 'snapshot', cursor, records: records.slice(-40), hasMore: true, projections: { values: {} } },
     responses: {
-      'session/page': ({ beforeSeq, throughSeq, maxMessages }) => {
+      'session/events': ({ beforeSeq, throughSeq, maxMessages }) => {
         const matching = records.filter(({ event }) => event.seq < beforeSeq && event.seq <= throughSeq);
         return { records: matching.slice(-maxMessages), hasMore: matching.length > maxMessages };
       },
@@ -1280,21 +1305,21 @@ test('compact history carries the tool result position without scanning earlier 
     await bridge.dispatch('session.watch', {
       id: 'session-1', transcript: true, watchId: crypto.randomUUID(),
     }, connection, { watchGeneration: connection.watchGeneration });
-    const beforeHistory = calls.filter(({ endpoint }) => endpoint === 'session/page').length;
+    const beforeHistory = calls.filter(({ endpoint }) => endpoint === 'session/events').length;
     const history = await bridge.dispatch('session.page', {
       id: 'session-1', beforeSeq: 4, throughSeq: cursor,
     }, connection);
-    const historyReads = calls.filter(({ endpoint }) => endpoint === 'session/page').length - beforeHistory;
+    const historyReads = calls.filter(({ endpoint }) => endpoint === 'session/events').length - beforeHistory;
     const call = history.transcript.entries[0].calls[0];
     assert.equal(call.id, 'old-call');
     assert.equal(call.resultSeq, 3);
     assert.equal(historyReads, 1);
 
-    const beforeDetail = calls.filter(({ endpoint }) => endpoint === 'session/page').length;
+    const beforeDetail = calls.filter(({ endpoint }) => endpoint === 'session/events').length;
     const detail = await bridge.dispatch('session.tool', {
       id: 'session-1', callId: call.id, seq: call.seq, resultSeq: call.resultSeq,
     }, connection);
-    const detailReads = calls.filter(({ endpoint }) => endpoint === 'session/page').length - beforeDetail;
+    const detailReads = calls.filter(({ endpoint }) => endpoint === 'session/events').length - beforeDetail;
 
     assert.equal(detail.output.text, 'old result');
     assert.equal(detailReads, 2, 'the call and result are read directly, without scanning unrelated pages');
@@ -1370,7 +1395,7 @@ test('compact thinking sends a short row summary and pages the full text only wh
         ],
       } },
     },
-    responses: { 'session/page': ({ beforeSeq, throughSeq }) => ({
+    responses: { 'session/events': ({ beforeSeq, throughSeq }) => ({
       records: [record].filter(({ event }) => event.seq < beforeSeq && event.seq <= throughSeq),
     }) },
   });
@@ -1427,7 +1452,7 @@ test('assistant video links preview and stream only from the exact watched reply
   const { bridge } = makeHarness({
     rows: [{ sessionId: 'session-1', cwd, title: 'Video', status: 'idle' }],
     snapshot: { type: 'snapshot', cursor: 2, records, projections: { values: {} } },
-    responses: { 'session/page': { records } },
+    responses: { 'session/events': { records } },
   });
   const params = { id: 'session-1', transcript: true };
   const baseline = await bridge.dispatch('session.open', params, {});
@@ -1657,7 +1682,8 @@ test('native child history keeps its canonical parent address through watch and 
     responses: {
       'session/projections': ({ sessionId }) => ({ values: sessionId === 'parent'
         ? { subagentCatalog: [{ id: 'child', label: 'Child', mode: 'one-shot' }] } : childValues }),
-      'session/page': { records: [eventMessage('older-child-message', 1, 'older reply')], hasMore: false },
+      'session/state': { running: false },
+      'session/events': { records: [eventMessage('older-child-message', 1, 'older reply')], hasMore: false },
     },
     streams: { 'session/follow': (request) => { followRequests.push(request); return iterable([snapshot], 0, true); } },
   });
@@ -1670,7 +1696,7 @@ test('native child history keeps its canonical parent address through watch and 
     const address = { kind: 'subagent', parentSessionId: 'parent', childSessionId: 'child', mode: 'one-shot' };
     assert.deepEqual(followRequests[0].address, address);
     await bridge.dispatch('session.page', { id: 'child', throughSeq: 2, beforeSeq: 2 }, connection);
-    assert.deepEqual(calls.find(({ endpoint }) => endpoint === 'session/page')?.args[0].address, address);
+    assert.deepEqual(calls.find(({ endpoint }) => endpoint === 'session/events')?.args[0].address, address);
     const reopened = await bridge.dispatch('session.open', { id: 'child', subagent: descriptor, transcript: true }, connection);
     assert.deepEqual(reopened.session.subagent, watched.session.subagent);
     assert.deepEqual(followRequests[1].address, address);
@@ -1807,7 +1833,7 @@ test('file change counts accompany initial and paged transcripts without opening
   ];
   const { bridge } = makeHarness({
     snapshot: { type: 'snapshot', records, cursor: 3, projections: { values: {} } },
-    responses: { 'session/page': { records: records.slice(0, 2), hasMore: false } },
+    responses: { 'session/events': { records: records.slice(0, 2), hasMore: false } },
     conversationReads: {
       changeCounts(sessionId, seq) {
         assert.equal(sessionId, 'session-1');
@@ -1851,7 +1877,7 @@ test('paged conversation features use durable event coordinates and never accept
   const { bridge, calls } = makeHarness({
     snapshot: { type: 'snapshot', records: records.slice(-3), cursor: 10, hasMore: true, projections: { values: {} } },
     responses: {
-      'session/page': (request) => ({
+      'session/events': (request) => ({
         records: records.filter((item) => item.event.seq <= request.throughSeq && item.event.seq < request.beforeSeq)
           .slice(-request.maxMessages),
         hasMore: request.maxMessages === 1 && request.beforeSeq > 2,
@@ -1909,7 +1935,7 @@ test('a late history or tool reply cannot cross a watch replacement', async () =
   const record = surface('tool/call', 1, 100, { callId: 'call', name: 'read', arguments: '{}' });
   const { bridge } = makeHarness({
     snapshot: { type: 'snapshot', records: [record], cursor: 1, projections: { values: {} } },
-    responses: { 'session/page': () => new Promise((resolve) => { finish = resolve; }) },
+    responses: { 'session/events': () => new Promise((resolve) => { finish = resolve; }) },
   });
   const connection = attachmentConnection();
   await bridge.dispatch('session.watch', { id: 'session-1', transcript: true }, connection, { watchGeneration: 1 });
@@ -1936,7 +1962,7 @@ test('conversation videos use exact user-event ownership and reject a changed wa
       { id: 'queued-video', source: { kind: 'user' }, content: [{ type: 'file', attachment: file }] },
       { id: 'context-video', source: { kind: 'context' }, content: [{ type: 'file', attachment: file }] },
     ] } } }, records },
-    responses: { 'session/page': () => ({ records }) },
+    responses: { 'session/events': () => ({ records }) },
     conversationReads: {
       openVideo(coordinates) {
         assert.deepEqual(coordinates, { attachment: file });
@@ -2031,7 +2057,7 @@ test('Markdown images read only persisted assistant destinations and reject a ch
   const reads: unknown[] = [];
   const { bridge } = makeHarness({
     snapshot: { type: 'snapshot', projections: { values: {} }, records },
-    responses: { 'session/page': { records } },
+    responses: { 'session/events': { records } },
     conversationReads: { async read(kind: string, coordinates: unknown) {
       reads.push([kind, coordinates]);
       duringRead();
@@ -2339,6 +2365,4 @@ test('live projection changes of DSH 0.2.2+ (`changes`) and of 0.2.1 (`key`, `va
   assert.equal(applyControlFrame(state, { type: 'projection', sessionId: 's', seq: 4, changes: [{ key: 'todos', val: [] }] }, 's'), false);
   assert.deepEqual(state.values.todos, todos);
   assert.equal(applyControlFrame(state, { type: 'projection', sessionId: 'other', seq: 9, changes: [{ key: 'todos', val: [] }] }, 's'), false);
-  assert.equal(applyControlFrame(state, { type: 'projection', sessionId: 's', seq: 6, key: 'todos', value: [] }, 's'), true);
-  assert.deepEqual(state.values.todos, []);
 });

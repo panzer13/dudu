@@ -195,6 +195,8 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
     // (Named `attachmentCache`, not `attachments`: `UiState.attachments` is the composer's own staged files and a same-named
     // property on this class would read as the same thing at a glance.)
     private val attachmentCache = LinkedHashMap<String, JSONObject>()
+    /** What the computer last said of a conversation's sub-agents, jobs and tasks, kept while the App runs: the menu and the sheets show it at once and read again behind it. */
+    private val activityAnswers = LinkedHashMap<String, JSONObject>()
     private val attachmentWrites = Mutex()
     private val routes = mutableListOf<Route>()
     private val conversationBack = ConversationTrail()
@@ -657,6 +659,20 @@ class DuduViewModel(application: Application) : AndroidViewModel(application) {
         if (result.optBoolean("unchanged") && held != null) return held
         catalogVersion = result.optString("version").ifEmpty { null }
         return result
+    }
+
+    private fun activityKey(method: String, params: JSONObject) =
+        listOf(state.value.computerId.orEmpty(), method, params.optString("id")).joinToString("/")
+
+    fun lastActivity(method: String, params: JSONObject): JSONObject? = activityAnswers[activityKey(method, params)]
+
+    suspend fun readActivity(method: String, params: JSONObject): JSONObject {
+        val key = activityKey(method, params)
+        return read(method, params).also { answer ->
+            activityAnswers.remove(key)
+            activityAnswers[key] = answer
+            if (activityAnswers.size > 40) activityAnswers.remove(activityAnswers.keys.first())
+        }
     }
 
     /** Passive reads keep retrying for the same computer until their screen stops them, or `stillWanted` says the answer is no longer to be had (a connection that turned text-only). */

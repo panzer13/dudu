@@ -1,0 +1,21 @@
+--- a/dist/runtimes/codebuddy/options.js
++++ b/dist/runtimes/codebuddy/options.js
+@@ -5,7 +5,6 @@ export const codebuddyRefusedSessionOptions = {
+     fork: "OAR has not verified a native CodeBuddy fork that opens a copy of a saved session under a new id, cut after a chosen turn",
+     goals: "CodeBuddy ACP has no verified structured goal controls",
+     ephemeral: "This adapter has no verified switch to open an ephemeral session without native persistence",
+-    endTurnProcessesOnAbort: "OAR has not verified reading and ending one aborted CodeBuddy turn's processes while its session stays usable",
+     appendSystemPrompt: "CodeBuddy ACP prompt append has no verified private input channel",
+     userConfiguration: "CodeBuddy has no verified way to exclude user configuration while preserving native credentials and history",
+     outputSchema: "CodeBuddy ACP has no verified final-output schema channel",
+--- a/dist/runtimes/codebuddy/session.js
++++ b/dist/runtimes/codebuddy/session.js
+@@ -14,6 +14,8 @@ export const codebuddyAcpProfile = {
+     capabilities: { queue: { durable: false }, attribution: "opaque" },
+     requestTimeoutMs: 30_000,
+     modelViaConfigOption: true,
++    // A command without `args` is a whole command line (2.192.0: `command: "echo hi"`), as grok's and devin's are.
++    terminalShellCommand: true,
+     promptOutcome: codebuddyPromptOutcome,
+     failureOutcome: codebuddyFailureOutcome,
+     extensionNotifications: codebuddyNotifications,
