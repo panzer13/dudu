@@ -77,7 +77,7 @@
         },
         "dist/runtimes/claude/session.js": {
           "before": "fabf16cb95cfbceb91740d406d870cd53f630ea1dbf9279910f3eaae7fb23960",
-          "after": "d38ccbbe1e819a9e584f0353bab8a9dfd1f6f7c2e2a39556ff3866c7c82b911e"
+          "after": "4a1cd3315cea756d25ed16fc5c0f033814a9a29382a0aa000e82c5a0d0e96040"
         },
         "dist/runtimes/claude/task-controls.js": {
           "before": null,

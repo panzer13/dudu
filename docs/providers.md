@@ -1189,6 +1189,10 @@ OAR 没有审批回复通道；Codex 的审批策略仍为 never。2026-11-03–
 | 自动 | 原生 auto | 工作区可写沙箱 |
 | 完全访问 | 原生 bypassPermissions | 完全访问 |
 
+完全访问下什么都不拦、什么都不问（2026-12-29，0.7.2）。Claude 的 bypassPermissions 仍保留自己的安全检查：命令里有它解析不了的写法
+（如 zsh 的 `${(f)F}`），或 `rm` 的路径是可能为空的变量，都会来询问。0.7.0 接入提问卡片后，这些询问改为发给 OAR，OAR 一律拒绝并回复
+“OAR answers questions only…”；0.7.2 起在完全访问下一律同意。用户自己在 Claude 设置里写的 ask 规则和 hook 的询问仍然拒绝；其他访问模式不变。
+
 Pi 没有沙盒：只读是去掉 bash、edit、write，其他模式不限制。2026-11-19 接的九家（Grok、Kimi、OpenCode、Antigravity、CodeBuddy、
 Devin、Factory、Qwen、Qoder）连可验证的禁用工具通道都没有：只读模式下不启动并说明原因，其他模式不限制（见上面 2026-11-19 一节）。
 
