@@ -238,20 +238,32 @@ export class HarnessBridge {
       || Boolean(run && (!run.finished || run.handle.backgroundActive));
   }
 
+  /** A message waits for DSH's next turn, and it is one this harness is given. */
+  #queued(inbox) {
+    const [first] = inbox?.nextTurn ?? [];
+    return first !== undefined && (this.isPrompt ?? isPrompt)(first);
+  }
+
   yieldForInput(sessionId) {
     const run = this.#runs.get(sessionId);
-    if (!run || !this.agentOf(sessionId)?.inbox?.nextStep?.length) return;
+    const inbox = this.agentOf(sessionId)?.inbox;
+    if (!run || !(inbox?.nextStep?.length || this.#queued(inbox))) return;
     run.inputReady?.resolve();
     if (!run.finished && !run.foregroundActive) run.handle.yieldForInput?.();
   }
 
-  /** DSH has committed the reply. Wait here for native output or for DSH to admit human input, unless some is still to be sent. */
+  /**
+   * DSH has committed the reply. Wait here for native output or for DSH to admit human input, unless some is still to be sent.
+   * A queued message waits for the end of this turn, and background work may never end (a server): the turn, answered, ends for it.
+   * Only here: no step runs, so nothing is on its way to the harness whose answer the end would cut off.
+   */
   async waitForBackground(agent, signal) {
     const run = this.#runs.get(agent.id);
     const step = run?.backgroundStep;
     if (!step) return;
     try {
       while (!agent.inbox.nextStep.length) {
+        if (!step.unsent && this.#queued(agent.inbox)) run.handle.endAnswered?.();
         run.inputReady = deferred();
         const resume = step.unsent || await withAbort(Promise.race([step.continuation, run.inputReady.promise]), signal);
         signal.throwIfAborted();
