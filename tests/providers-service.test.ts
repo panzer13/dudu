@@ -333,7 +333,7 @@ test('DSH commits a Markdown image reply before waiting for native work or next-
   const flush = () => new Promise<void>(resolve => setImmediate(resolve));
   const user = (id: string, text: string) => ({ id, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] });
   const reply = 'Monitoring.\n\n![Report](/fixture/report.png)';
-  for (const timing of ['before-root-end', 'after-root-end', 'native-follow-up', 'stop-while-waiting']) {
+  for (const timing of ['before-root-end', 'after-root-end', 'native-follow-up', 'stop-while-waiting', 'queued-while-working', 'queued-while-waiting']) {
     const folder = await mkdtemp(join(tmpdir(), 'dudu-background-input-'));
     t.after(() => rm(folder, { recursive: true, force: true }));
     const host = fakeHost();
@@ -347,6 +347,11 @@ test('DSH commits a Markdown image reply before waiting for native work or next-
       });
     };
     agent.inject = enqueue;
+    const queued = user('queued', 'A later turn.');
+    const queue = () => {
+      agent.inbox.nextTurn.push(queued);
+      host.emit('session/event', agent.session, { type: 'agent/inbox/spliced', data: { target: 'next-turn', inserted: [queued] } });
+    };
     const controller = new AbortController();
     const { signal } = controller;
     const original = user('first', 'Start monitoring.');
@@ -403,6 +408,7 @@ test('DSH commits a Markdown image reply before waiting for native work or next-
       firstFinished = true;
     })();
     if (timing === 'before-root-end') enqueue(followup, another);
+    if (timing === 'queued-while-working') queue();
     emit([{ kind: 'turn_ended', outcome: { kind: 'completed' } }]);
     await flush();
     assert.equal(disposed, 0);
@@ -428,13 +434,33 @@ test('DSH commits a Markdown image reply before waiting for native work or next-
     if (timing !== 'before-root-end') {
       let closed = false;
       const stopping = host.serial('agent/turn-stopping', { agent, signal }).finally(() => { closed = true; });
-      const queued = user('queued', 'A later turn.');
-      agent.inbox.nextTurn.push(queued);
-      host.emit('session/event', agent.session, {
-        type: 'agent/inbox/spliced', data: { target: 'next-turn', inserted: [queued] },
-      });
+      if (timing.startsWith('queued')) {
+        // DSH's default for Enter: the message waits for the end of the turn, which a server that never ends would hold for good (0.7.2).
+        if (timing === 'queued-while-waiting') {
+          await flush();
+          assert.equal(closed, false);
+          queue();
+        }
+        await stopping;
+        assert.deepEqual([aborted, disposed, agent.inbox.nextStep.length], [0, 0, 0], 'the answered turn ends as completed; the task goes on');
+        agent.inbox.nextTurn.length = 0;
+        events.push({ type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } }, { type: 'turn/start', data: { turn: 2 } }, { type: 'user/message', data: queued });
+        const answers: any[] = [];
+        const second = (async () => {
+          for await (const chunk of adapter.stream({ sessionId: agent.id, messages: [original, answer, queued], signal: new AbortController().signal })) answers.push(chunk);
+        })();
+        while (!delivered.length) await flush();
+        emit([{ kind: 'text_delta', text: 'It still runs.' }, final]);
+        await second;
+        assert.equal(answers.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text).join(''), 'It still runs.');
+        assert.deepEqual([delivered.length, disposed], [1, 0], 'the same process takes the message, once');
+        assert.ok(delivered[0].endsWith(queued.content[0].text));
+        assert.equal(providers.backgroundOnly(agent.id), true);
+        await providers.close();
+        continue;
+      }
       await flush();
-      assert.equal(closed, false, 'queued input still waits while the task runs');
+      assert.equal(closed, false);
       if (timing === 'stop-while-waiting') {
         controller.abort();
         await assert.rejects(stopping, { name: 'AbortError' });

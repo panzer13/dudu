@@ -9,7 +9,8 @@
 //   1. a message sent during the last command is answered, and the answer is shown;
 //   2. two servers that never end go to the background: the answer is shown, and so is the one to a message sent meanwhile;
 //   3. where the harness reports them, one of them is stopped alone;
-//   4. a message is answered while only a server runs, the stop ends the turn, and the next message is answered.
+//   4. while only a server runs, a message is answered, and so are two that DSH queued for its next turns, in their order and one a turn;
+//   5. the stop ends the turn, and the next message is answered.
 //
 // Claude, Codex and Pi keep the test conversations in their own stores; their folder is printed at the end.
 import { execFileSync } from 'node:child_process';
@@ -96,7 +97,7 @@ async function conversation({ driver, model }) {
   const messages = [];
   const answers = [];
   const jobs = [];
-  const inbox = { nextStep: [] };
+  const inbox = { nextStep: [], nextTurn: [] };
   const agent = { id: 'check', session: { header: { cwd } }, inbox, inject: (message) => inbox.nextStep.push(message) };
   const registry = {
     start({ label, run }) {
@@ -146,19 +147,33 @@ async function conversation({ driver, model }) {
       if (!inbox.nextStep.length && bridge.runOf(agent.id)?.backgroundStep?.signal === signal) await bridge.waitForBackground(agent, signal);
     }
   }
+  const user = (text) => ({ id: randomUUID(), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] });
   const context = () => ({ id: randomUUID(), role: 'user', source: { kind: 'runtime-context' }, content: [] });
   return {
     answers, jobs,
     get running() { return Boolean(current); },
     calls(handler) { onCall = handler; },
-    send(text) {
-      log('send', JSON.stringify(text.slice(0, 80)), current ? '(while the turn runs)' : '');
-      const message = { id: randomUUID(), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] };
+    send(input) {
+      const message = typeof input === 'string' ? user(input) : input;
+      log('send', JSON.stringify(message.content[0].text.slice(0, 80)), current ? '(while the turn runs)' : '');
       if (current) { inbox.nextStep.push(message); bridge.yieldForInput(agent.id); return; }
       const stop = new AbortController();
       current = { stop };
       current.done = turn(message, stop.signal).then(() => 'completed', (error) => (stop.signal.aborted ? 'stopped' : `failed: ${error.message}`))
-        .then((end) => { current = undefined; log('turn', end); return end; });
+        .then((end) => {
+          current = undefined;
+          log('turn', end);
+          events.push({ type: 'turn/end', data: { reason: { kind: end === 'completed' ? 'completed' : 'aborted' } } });
+          if (end === 'completed' && inbox.nextTurn.length) this.send(inbox.nextTurn.shift());
+          return end;
+        });
+    },
+    /** DSH's default for Enter while a conversation runs: the message waits for the end of the turn. */
+    queue(text) {
+      if (!current) { this.send(text); return; }
+      log('queue', JSON.stringify(text.slice(0, 80)));
+      inbox.nextTurn.push(user(text));
+      bridge.yieldForInput(agent.id);
     },
     stop() { log('stop'); const { done } = current; current.stop.abort(new Error('stop')); return done; },
     ended: () => current?.done,
@@ -180,7 +195,7 @@ const until = async (what, seconds) => {
 };
 const server = (port) => `python3 -m http.server ${port} --bind 127.0.0.1${SHELL_ONLY.includes(id) ? ` > ${port}.log 2>&1 &` : ''}`;
 
-const words = ['ECHO', 'mango', 'SERVERS', 'guava', 'papaya', 'lychee'];
+const words = ['ECHO', 'mango', 'SERVERS', 'guava', 'papaya', 'cherry', 'walnut', 'lychee'];
 const lastWord = ({ messages }) => {
   const asked = JSON.stringify(messages.filter((message) => message.role === 'user'));
   return words.reduce((last, word) => (asked.lastIndexOf(word) > asked.lastIndexOf(last) ? word : last));
@@ -191,7 +206,7 @@ mock.replies = [
     { when: (asked) => asked.tools.includes(name) && lastWord(asked) === 'ECHO', calls: ['one', 'two'].map((word) => ({ name, arguments: { command: `echo ${word}`, description: word } })), then: () => 'FINISHED' },
     { when: (asked) => asked.tools.includes(name) && lastWord(asked) === 'SERVERS', calls: ports.map((port) => ({ name, arguments: { command: server(port), description: `server ${port}`, ...options } })), then: () => 'STARTED' },
   ]),
-  ...['mango', 'guava', 'papaya', 'lychee'].map((word) => ({ when: (asked) => lastWord(asked) === word, say: word })),
+  ...['mango', 'guava', 'papaya', 'cherry', 'walnut', 'lychee'].map((word) => ({ when: (asked) => lastWord(asked) === word, say: word })),
 ];
 
 const failed = [];
@@ -224,6 +239,11 @@ try {
 
   talk.send('Say only the word papaya.');
   check('a message is answered while only a server runs', await until(() => said('papaya'), 30));
+  talk.queue('Say only the word cherry.');
+  talk.queue('Say only the word walnut.');
+  const answerWith = (word) => talk.answers.findIndex((text) => text.toLowerCase().includes(word));
+  check('two queued messages are answered one after the other while the server runs', await until(() => said('walnut'), 60)
+    && said('cherry') && answerWith('cherry') < answerWith('walnut') && await answersOn(ports[1]));
   if (talk.running) check('the stop ends the turn', await Promise.race([talk.stop(), new Promise((done) => { setTimeout(done, 8000); })]) === 'stopped');
   talk.send('Say only the word lychee.');
   check('a message after that is answered', await until(() => said('lychee'), 30));

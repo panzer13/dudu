@@ -519,6 +519,8 @@ export async function startOarRun({ runtime, installation, sessionOptions, promp
   // of its own. DSH ends its turn with a last answer unless that answer says so, and what came after it was never shown.
   const goesOn = () => waiting.size > 0 || hasWork();
   const release = () => { if (held) finish(held.end); };
+  /** Ends DSH's turn once its answer is given and only background work holds it. The process and that work go on, for the next turn. */
+  const endAnswered = () => { if (!finished && !foreground && waiting.size === 0) release(); };
   const read = (record) => {
     if (finished) return;
     // Native children and background commands can finish after the root's first answer. Keep both the process and
@@ -537,7 +539,8 @@ export async function startOarRun({ runtime, installation, sessionOptions, promp
     let taken = false;
     for (const event of seen) if (event.kind === 'user_message' && event.inputId && waiting.delete(event.inputId)) taken = true;
     // Only a harness with turns of its own (Claude, Codex) says which message it took up. To any other OAR sends a message only when no turn runs: the turn that follows is that message's.
-    if (!ownTurns && record.kind === 'request' && record.direction === 'toRuntime' && record.body?.kind === 'prompt') {
+    // (Or the one that opened at that very moment, which OAR then steers.)
+    if (!ownTurns && record.kind === 'request' && record.direction === 'toRuntime' && ['prompt', 'steer'].includes(record.body?.kind)) {
       for (const id of record.body.carries ?? [record.body.inputId]) if (waiting.delete(id)) taken = true;
     }
     // Taken up before the native turn ended: the answer so far is a message of its own, and the next one follows it.
@@ -660,11 +663,12 @@ export async function startOarRun({ runtime, installation, sessionOptions, promp
     historyDelivery,
     events: drain(events),
     yieldForInput,
+    endAnswered,
     // A DSH turn held for native background work can have an idle root. OAR owns the prompt/steer race there.
     async pushUserMessage(content, images, { onInput } = {}) {
       const continuing = Boolean(held) || hasWork();
-      // Nothing is sent: `false` tells the bridge the message is still its own to send, as the next turn once this one ends.
-      if (!continuing && (!steering || typeof session.steer !== 'function')) return false;
+      // Nothing is sent: `false` tells the bridge the message is still its own to send, once the harness has answered. Background work does not make a working root one that takes messages.
+      if (!held && (!steering || (!continuing && typeof session.steer !== 'function'))) return false;
       const inputId = randomUUID();
       forwarded.add(inputId);
       if (queuesSteer || continuing) waiting.add(inputId);

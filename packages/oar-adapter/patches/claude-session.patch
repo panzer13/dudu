@@ -66,7 +66,25 @@
  import { claudeProjectionProfile, claudeUsageBaselined, initialClaudeProjection, resumedClaudeProjection } from "./projection.js";
  import { claudeApprovalRefusal } from "./options.js";
  import { createStreamJsonApprovals } from "../../shared/stream-json/approvals.js";
-@@ -28,6 +29,7 @@
+@@ -21,6 +22,17 @@
+         ? { type: "control_response", response: { subtype: "success", request_id: requestId, response: { action: "decline" } } }
+         : null;
+ }
++/**
++ * Full access: nothing asks. claude keeps safety checks of its own in bypassPermissions (a command it cannot parse, an `rm` on a
++ * variable), and each is answered yes. What the user told claude itself to ask about first, an ask rule or a hook, is not ours to
++ * wave through ([env] 2.1.358).
++ */
++function claudePermissionGrant(requestId, request) {
++    if (["rule", "hook"].includes(request.decision_reason_type) || request.matched_ask_rule || request.hook_asked) {
++        return claudePermissionDenial(requestId);
++    }
++    return { type: "control_response", response: { subtype: "success", request_id: requestId, response: { behavior: "allow", updatedInput: request.input } } };
++}
+ /** Claude owns launch flags, private account/settings readbacks and usage baselines. */
+ export const claudeSession = withSessionCredentials(async (installation, options, credentials) => {
+     const liveConfigureSupported = installation.via === "executable" && semverAtLeast(installation.version, CLAUDE_CONFIGURE_SINCE);
+@@ -28,6 +40,7 @@
          throw new Error("The claude session adapter needs an executable installation");
      }
      refuseSessionOptions({ ...claudeUserQuestionRefusal(installation.version), ...claudeApprovalRefusal(installation.version) }, options);
@@ -74,7 +92,7 @@
      // A fork (SessionOptions.fork) runs under a new id OAR assigns, like a new session.
      const sessionId = options.fork === undefined ? options.resume ?? globalThis.crypto.randomUUID() : globalThis.crypto.randomUUID();
      const requests = await openClaudeModelRequests(sessionId, options, installation.version);
-@@ -35,9 +37,16 @@
+@@ -35,9 +48,16 @@
      if (requests !== undefined) {
          child.onExit(requests.remove);
      }
@@ -91,7 +109,7 @@
      const session = await streamJsonSession(child, sessionId, credentials, {
          projection: claudeProjectionProfile,
          initial: options.resume === undefined ? initialClaudeProjection : resumedClaudeProjection,
-@@ -49,11 +58,13 @@
+@@ -49,11 +69,13 @@
          cancelQueuedCapability: "interrupt_cancel_queued_v1",
          consume: (message) => {
              requests?.observe(message);
@@ -106,7 +124,7 @@
              // Both a plain resume (which Claude can otherwise resolve by --name title
              // to a different session's UUID) and a fork must run under sessionId.
              if (options.resume !== undefined) {
-@@ -74,7 +85,7 @@
+@@ -74,7 +96,7 @@
                  return result;
              },
          } : {}),
@@ -115,8 +133,13 @@
          disposing: () => { readback.disposing(); requests?.close(); contextBreakdown.exited(); compaction.close(); },
          contextBreakdown: contextBreakdown.read,
          ...(options.approvals === "host" ? { createApprovals: createStreamJsonApprovals("Claude") } : {}),
-@@ -91,7 +102,12 @@
-             ? (type, requestId) => type === "can_use_tool" ? claudePermissionDenial(requestId) : claudeAppRequestResponse(type, requestId)
+@@ -88,10 +110,16 @@
+         // Decline unattended MCP elicitations; keep permission and other control requests recorded-only.
+         // With host questions claude also routes approvals here (a hook's "ask"); no one answers those, so they are denied.
+         appRequestResponse: options.userQuestions === "host" || options.approvals === "decline"
+-            ? (type, requestId) => type === "can_use_tool" ? claudePermissionDenial(requestId) : claudeAppRequestResponse(type, requestId)
++            ? (type, requestId, request) => type !== "can_use_tool" ? claudeAppRequestResponse(type, requestId)
++                : options.permissionMode === "bypassPermissions" ? claudePermissionGrant(requestId, request) : claudePermissionDenial(requestId)
              : claudeAppRequestResponse,
          ...(options.userQuestions === "host" ? { questionReply: claudeQuestionReply } : {}),
 -    });

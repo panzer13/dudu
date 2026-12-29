@@ -199,7 +199,8 @@ function validQuestionCall(call) {
 
 // DSH's Web question card strips the recommendation suffix from submitted `selected` labels.
 const RECOMMENDED_SUFFIX = /\s*(?:\((?:recommended|推荐)\)|（(?:recommended|推荐)）)\s*$/iu;
-function matchedOption(question, value) {
+/** The option a submitted label stands for, or undefined. */
+export function matchedOption(question, value) {
   if (typeof value !== 'string') return undefined;
   const options = question.options ?? [];
   return options.find((option) => option.label === value)

@@ -154,6 +154,15 @@ upstream's implicit `--dangerously-skip-permissions` for normal workspace
 sessions. Explicit read-only still removes writing tools; explicit full access
 uses `bypassPermissions`.
 
+In `bypassPermissions` Claude still asks about its own safety checks
+(`decision_reason_type: "safetyCheck"`: a command it cannot parse the way the
+shell does, an `rm` on a variable that may be empty). With `userQuestions:
+'host'` that request reaches OAR, which would deny it; the patched session
+allows it with the unchanged input, because full access means nothing asks. A
+request from the user's own ask rule or hook (`rule`, `hook`,
+`matched_ask_rule`, `hook_asked`) is still denied, and so is every request in
+the other modes.
+
 Focused verification uses the real installed Claude CLI and OAR in isolated
 homes with a scripted model. The native init frame reports `permissionMode:
 auto`, the model request reports Sonnet 5.5 and xhigh, and the default alias

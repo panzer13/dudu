@@ -252,7 +252,7 @@ export async function createProviders({ host, providers, folder, log = console }
       await active?.bridge.waitForBackground(agent, signal);
     }),
     host.on('session/event', (session, event) => {
-      if (event?.type === 'agent/inbox/spliced' && event.data?.target === 'next-step') {
+      if (event?.type === 'agent/inbox/spliced') {
         for (const { bridge } of registered.values()) bridge.yieldForInput(session.id);
       }
       // A new session can take its initial provider directly in AgentOptions,
