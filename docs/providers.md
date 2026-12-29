@@ -131,6 +131,31 @@ DSH 的 loop ──一步一条助手消息──▶ harness 适配器（LLM ada
 
 **还在的：** Codex 停止后，正在跑的命令留作后台终端，下一条的回答会马上出现，但那一轮要等命令跑完才算结束（`sleep 25` 约 24 秒）。这是停止时保留后台工作的现有规则，主人决定不改（2026-12-28：「不改」）。
 
+### 后台命令和工作期间发的消息（2026-12-29）
+
+12-28 的逐个检查只跑了一条很快结束的命令，后台命令只测了 Claude，所以没发现 Antigravity 开着服务器会一直卡住（经过见「Antigravity 的后台命令」）。这次每个都从打包后的插件启动，
+跑 `scripts/check-harness-background.mjs`：最后一条命令运行期间发消息、两个不会结束的服务器、单独停掉一个、停止、停止后再问。
+
+| | 结果 | 单独停止一个后台命令 |
+| --- | --- | --- |
+| Claude 2.1.358、ChatGPT（Codex）0.174.0-alpha.17、Antigravity 1.6.4、Grok 1.0.89 | 通过 | 可以 |
+| Pi 1.4.0、Kimi 2.9.1、OpenCode 1.19.6、Qwen 0.33.1、CodeBuddy 2.192.0 | 通过 | 不可以：它们不上报后台命令，后台任务里也看不到 |
+| Devin、Factory、Qoder | 没有登录，没测 | |
+
+除 Antigravity 外，没有哪个会一直卡住。一起查出并修好的：
+
+- **Claude 的回答不显示。** 最后一条命令运行期间发的消息，Claude 会在写完当前回答后另起一轮来回答，而 DSH 的这一轮已经结束，那个回答就没有显示。现在还有消息没被接收时，这一轮不结束（`oar.mjs` 的 `goesOn`）。
+- **消息发不出去。** 工作期间不能接收消息的供应商（`steering: false`），只要还有后台命令在跑，排着的消息就一直不发。现在它一答完就发（`HarnessBridge.waitForBackground` 的 `unsent`）。
+- **Grok** 停不掉单个后台命令：命令是 OAR 替它跑的，现在由 OAR 结束（`acp-opening.patch` 的 `stopTerminalTasks`）。
+- **Kimi** 转入后台的命令，卡片显示失败：现在按已转入后台正常结束（`openBackgroundCalls`）。
+- **CodeBuddy** 的命令卡片只有开头几个字母：等参数传完再显示（`streamsInput`）。
+- **Pi** 同一轮里的两个回答连成一段：现在分段。
+
+还在的限制，都不会一直卡住：
+
+- 命令以单独的 `&` 结尾、又没有把输出转走时，Kimi 等 60 秒，CodeBuddy 和 OpenCode 等 120 秒，到它们自己的时限才继续。期间可以停止。
+- Claude、Pi、OpenCode 用 `&` 启动的服务器，关闭会话后仍在运行，这是它们自己的行为。
+
 ## 原生 Agent 使用 DSH 提问框（2026-11-20）
 
 主人要求 Codex 等其他 Agent 一并接入。此前 Claude 的 `AskUserQuestion` 明确禁用，Codex 的原生
@@ -607,6 +632,12 @@ CodeBuddy 2.178.1 取到模型且没有写会话文件，普通会话仍写入�
 停止走 `thread/backgroundTerminals/terminate`。停止确认与终端消失都发生后才记为 stopped，
 不把主动停止返回的非零退出码当成自然失败。原生 CLI 继续拥有通知；观察器等待结算，避免 DSH
 另行发送一条重复的完成提示、再触发一次模型请求。
+
+**Antigravity 的后台命令（2026-12-29）：** 主人的一个会话卡了 8 小时：agy 把 `next dev` 放到后台后 2 分钟就写完了回答，但它要等进程结束才结束那次工具调用，
+服务器永远不结束，DSH 停在这一步，后面的回答和主人发的消息都出不来。现在命令一转入后台，这次调用就结束（`UniversalNormalizer.backgroundResult`，和 Codex 一样），输出和结局归后台任务；
+回合结束时才发现的后台命令也一样处理（`OarNormalizer` 的 `#yielded`）。停止单个命令：agy 1.6.4 的 ACP 只能取消整个回合，所以由 `drivers/antigravity-commands.mjs` 结束它的进程：
+在这个会话的 agy 进程下面，按独立进程组、开始时间和命令里的词认出那一个，先 SIGTERM，2 秒后还在的再 SIGKILL；认不出或有两个一样像的就拒绝，不猜。Windows 没有进程组，不能停止单个命令，手机会提示失败。
+真实 agy 1.6.4 验证：两个命令同一秒启动，只停掉选中的那个，回答照常出来，期间发的消息正常送达。
 
 最后一个后台任务结束后，沿用 5 秒空闲宽限等待原生续答启动（`OarResident.working` 在这段时间仍为
 真，深度睡眠和压缩不碰它），收到原生活动后取消计时，直到真实续答结束；没有续答时这一轮结束，

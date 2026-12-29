@@ -289,6 +289,7 @@ final class SessionActivityModel: ObservableObject {
             guard !Task.isCancelled else { return }
             DuduLog.networkFailure("session.job.stop.fail", error: error)
             isLoading = true
+            TopToast.shared.show(DuduToastMessage(text: L10n.text("停止失败，请重试。"), kind: .error, duration: .seconds(5), showsClose: false))
         }
     }
 }

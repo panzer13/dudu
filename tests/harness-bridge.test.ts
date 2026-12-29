@@ -385,6 +385,40 @@ test('undelivered messages wait for a successful native turn to end', async (t) 
   }
 });
 
+test('input the harness could not take while it worked is sent once it answers, although its background work never ends', async (t) => {
+  const original = user('u1', 'start the preview server');
+  const events: any[] = [{ type: 'turn/start', data: { turn: 1 } }, { type: 'user/message', data: original }];
+  const { driver, bridge, adapter } = setup(events);
+  t.after(() => bridge.dispose());
+  const { signal } = new AbortController();
+  const first = collect(adapter.stream({ sessionId: 's1', messages: [original], signal }));
+  await new Promise((resolve) => setImmediate(resolve));
+  const handle = driver.handles[0];
+  handle.pushUserMessage = () => false;
+  handle.push({ type: 'tool-call', id: 't1', name: 'Bash', input: {} });
+  handle.push({ type: 'step-end' });
+  await first;
+  handle.push({ type: 'tool-result', id: 't1', output: 'ok', isError: false });
+  const messages = [original, assistant(['t1']), tool('t1', 'ok'), user('u2', 'put the hero first')];
+  events.push({ type: 'assistant/message', data: { message: messages[1] } }, { type: 'user/message', data: messages[3] });
+  const answered = collect(adapter.stream({ sessionId: 's1', messages, signal }));
+  handle.push({ type: 'text-delta', text: 'The server is up.' });
+  handle.push({ type: 'step-end', reason: 'stop', continuation: new Promise(() => {}) });
+  assert.equal(finishOf(await answered).reason.kind, 'stop', 'the answer is stored without waiting for the server');
+
+  const injected: any[] = [];
+  await bridge.waitForBackground({ id: 's1', inbox: { nextStep: [] }, inject: (message: any) => injected.push(message) }, signal);
+  assert.equal(injected.length, 1, 'DSH is asked for one more step');
+  const sent: string[] = [];
+  handle.pushUserMessage = (text: string) => { sent.push(text); };
+  const next = collect(adapter.stream({ sessionId: 's1', messages: [...messages, assistant(), context('c1')], signal }));
+  handle.push({ type: 'text-delta', text: 'Done.' });
+  handle.push({ type: 'step-end', reason: 'stop' });
+  assert.equal(finishOf(await next).reason.kind, 'stop');
+  assert.deepEqual(sent, ['put the hero first']);
+  assert.equal(driver.started.length, 1);
+});
+
 test('input admitted after the native answer resumes the same session once instead of steering a disposed writer', async () => {
   const events = [
     { type: 'turn/start', data: { turn: 1 } },

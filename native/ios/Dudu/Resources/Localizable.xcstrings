@@ -5600,6 +5600,23 @@
         }
       }
     },
+    "停止失败，请重试。": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "停止失败，请重试。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not stop the task. Try again."
+          }
+        }
+      }
+    },
     "插话发送失败，请重试。": {
       "extractionState": "manual",
       "localizations": {

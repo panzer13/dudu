@@ -91,11 +91,11 @@
     },
     {
       "file": "patches/acp-opening.patch",
-      "purpose": "Cancel Antigravity opening and resume through the isolated ACP process owner.",
+      "purpose": "Cancel Antigravity opening and resume through the isolated ACP process owner; tell the host which process an ACP session runs; stop a background command that runs in one of OAR's terminals (Grok).",
       "files": {
         "dist/shared/acp/session.js": {
           "before": "2d3ec04cb7bca3bf2ced5d4adca4ecd670e82fe89ed93de68eee4c4373a3c71b",
-          "after": "8d110d417089b8c6cdbbf9332267b068a1b6f029c2b29fac8abad9dd58169df0"
+          "after": "1d11986d9f4f0e571f7c998d75ca93678e54d0659eeb10beeec0fb67fe5405bb"
         }
       }
     },

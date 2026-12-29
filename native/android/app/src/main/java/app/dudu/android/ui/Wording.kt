@@ -259,6 +259,7 @@ internal val english = mapOf(
     "语音识别暂不可用。" to "Speech recognition is temporarily unavailable.",
     "编辑失败：这条消息可能已经开始发送。" to "Could not edit this message. It may already be sending.",
     "删除失败：这条消息可能已经开始发送。" to "Could not delete this message. It may already be sending.",
+    "停止失败，请重试。" to "Could not stop the task. Try again.",
     "插话发送失败，请重试。" to "Could not send this message now. Try again.",
     "/目标" to "/goal",
     "请允许{0}使用麦克风，点这里打开设置。" to "Allow {0} to use the microphone. Tap here to open its settings.",

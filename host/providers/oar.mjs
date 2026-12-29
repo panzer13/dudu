@@ -104,6 +104,8 @@ export class OarNormalizer {
   #calls = new Map();    // callId -> { name }, for the calls announced to the bridge
   #requests = new Map(); // request id -> callId, for the requests that are calls themselves (`requestCall`)
   #inStep = 0;
+  #wrote = false;        // the open step has text
+  #apart = false;        // the next text answers another message
   #finished = false;
   #usage;
 
@@ -141,7 +143,11 @@ export class OarNormalizer {
 
   feed(record) {
     const events = [];
-    if (this.#finished) return events;
+    if (this.#finished) {
+      // A command can be found in the background only as the turn ends (oar-resident.mjs, `refresh`): its call is over all the same.
+      if (record.kind === 'frame') for (const event of record.body?.events ?? []) if (event.kind === 'task_started') this.#yielded(event, record, events);
+      return events;
+    }
     if (record.kind === 'frame') this.#frame(record, events);
     else if (record.kind === 'request' && record.direction === 'toApp') {
       if (this.autoAnswered(record)) this.#requested(record, events);
@@ -170,7 +176,14 @@ export class OarNormalizer {
     }
     for (const event of record.body?.events ?? []) {
       switch (event.kind) {
-        case 'text_delta': if (event.text) { this.#open = true; events.push({ type: 'text-delta', text: event.text }); } break;
+        case 'text_delta':
+          if (!event.text) break;
+          events.push({ type: 'text-delta', text: this.#apart ? `\n\n${event.text}` : event.text });
+          this.#open = this.#wrote = true;
+          this.#apart = false;
+          break;
+        // A message taken up after an answer, in the same turn (Pi): the next answer is a paragraph of its own.
+        case 'user_message': this.#apart = this.#wrote; break;
         case 'reasoning':
           if (event.content?.kind === 'text' && event.content.text) { this.#open = true; events.push({ type: 'reasoning-delta', text: event.content.text }); }
           break;
@@ -182,12 +195,7 @@ export class OarNormalizer {
           if (call && event.outputDelta) call.output = ((call.output ?? '') + event.outputDelta).slice(0, MAX_OUTPUT + 1);
           break;
         }
-        case 'task_started': {
-          const call = this.#calls.get(event.toolCallId);
-          const result = call?.announced && this.backgroundResult(event, call, record);
-          if (result) this.#end({ callId: event.toolCallId }, record, events, result);
-          break;
-        }
+        case 'task_started': this.#yielded(event, record, events); break;
         case 'app_request_cancelled': this.#settleRequest(event.requestId, record, events, { output: 'The question was withdrawn.', isError: true }); break;
         case 'compaction_started': events.push({ type: 'compaction-start' }); break;
         case 'compaction_ended': events.push({ type: 'compaction-end', outcome: event.outcome, ...(event.reason ? { reason: event.reason } : {}) }); break;
@@ -250,10 +258,16 @@ export class OarNormalizer {
     this.#calls.delete(event.callId);
   }
 
+  #yielded(event, record, events) {
+    const call = this.#calls.get(event.toolCallId);
+    const result = call?.announced && this.backgroundResult(event, call, record);
+    if (result) this.#end({ callId: event.toolCallId }, record, events, result);
+  }
+
   #closeStep(events) {
     if (!this.#open) return;
     events.push({ type: 'step-end', reason: this.#inStep > 0 ? 'tool-calls' : 'stop' });
-    this.#open = false;
+    this.#open = this.#wrote = this.#apart = false;
     this.#inStep = 0;
   }
 
@@ -501,6 +515,9 @@ export async function startOarRun({ runtime, installation, sessionOptions, promp
   // answered by a turn of its own once this one ends. Such a message is tracked until the harness shows it picked it up.
   const waiting = new Set();
   const forwarded = new Set();
+  // The harness goes on after this answer: with background work, or with a message it queued while it worked (Claude), which it answers in a turn
+  // of its own. DSH ends its turn with a last answer unless that answer says so, and what came after it was never shown.
+  const goesOn = () => waiting.size > 0 || hasWork();
   const release = () => { if (held) finish(held.end); };
   const read = (record) => {
     if (finished) return;
@@ -523,6 +540,11 @@ export async function startOarRun({ runtime, installation, sessionOptions, promp
     if (!ownTurns && record.kind === 'request' && record.direction === 'toRuntime' && record.body?.kind === 'prompt') {
       for (const id of record.body.carries ?? [record.body.inputId]) if (waiting.delete(id)) taken = true;
     }
+    // Taken up before the native turn ended: the answer so far is a message of its own, and the next one follows it.
+    if (taken && heldStep && !held) {
+      events.push({ ...heldStep, continuation: Promise.resolve(true) });
+      heldStep = undefined;
+    }
     if (held && (taken || seen.some((event) => ACTIVITY.has(event.kind) || (event.kind === 'turn_ended' && event.outcome?.kind !== 'completed'))
       || (record.kind === 'response' && record.body?.kind === 'exited'))) {
       clearTimeout(holdTimer);
@@ -536,14 +558,12 @@ export async function startOarRun({ runtime, installation, sessionOptions, promp
     for (const event of normalizer.feed(record)) {
       // See the native outcome before committing the answer. On success DSH stores the step first and
       // waits at agent/turn-stopping, so file references are usable while the native process keeps working.
-      if (event.type === 'step-end' && event.reason === 'stop' && hasWork()) { heldStep = event; continue; }
+      if (event.type === 'step-end' && event.reason === 'stop' && goesOn()) { heldStep = event; continue; }
       if (event.type !== 'turn-end') { events.push(event); continue; }
-      if (event.ok && (waiting.size > 0 || hasWork())) {
+      if (event.ok && goesOn()) {
         held = { end: event };
-        if (hasWork()) {
-          setForeground(false);
-          if (heldStep) publishHeldStep();
-        }
+        if (hasWork()) setForeground(false);
+        if (heldStep) publishHeldStep();
         clearTimeout(holdTimer);
         holdTimer = hasWork() ? undefined : setTimeout(release, followUpMs);
       }

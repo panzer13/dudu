@@ -245,7 +245,7 @@ export class HarnessBridge {
     if (!run.finished && !run.foregroundActive) run.handle.yieldForInput?.();
   }
 
-  /** DSH has committed the reply. Wait here for native output or for DSH to admit human input. */
+  /** DSH has committed the reply. Wait here for native output or for DSH to admit human input, unless some is still to be sent. */
   async waitForBackground(agent, signal) {
     const run = this.#runs.get(agent.id);
     const step = run?.backgroundStep;
@@ -253,7 +253,7 @@ export class HarnessBridge {
     try {
       while (!agent.inbox.nextStep.length) {
         run.inputReady = deferred();
-        const resume = await withAbort(Promise.race([step.continuation, run.inputReady.promise]), signal);
+        const resume = step.unsent || await withAbort(Promise.race([step.continuation, run.inputReady.promise]), signal);
         signal.throwIfAborted();
         if (resume === undefined) continue; // an inbox entry may have been removed before DSH claimed it
         if (this.#lifetime.signal.aborted) return;
@@ -649,7 +649,9 @@ export function createHarnessAdapter(bridge) {
           }
           // The end of a goal round: the harness cannot call update_goal, so what it says of the goal is done here, before DSH sees the agent idle and starts another round.
           const goal = goalRound && calls === 0 ? { round: goalRound, text: finalText } : undefined;
-          if (event.continuation) run.backgroundStep = { continuation: event.continuation, goal, signal };
+          // Input the harness could not take while it worked is still ours to send, and its root is idle now: waitForBackground asks DSH
+          // for the step that sends it, instead of waiting for background work that may never end (a server).
+          if (event.continuation) run.backgroundStep = { continuation: event.continuation, goal, signal, unsent: Boolean(resumePending) };
           else if (goal) await bridge.onGoalReport?.(run.sessionId, goal.round.source, goalReportOf(goal.text));
           const nativeSubagents = await run.team?.checkpoint();
           yield {
