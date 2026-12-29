@@ -222,6 +222,28 @@ test('background shell and Monitor let DSH commit the answer before their native
   }
 });
 
+// 2026-12-29: DSH ended its turn with the first answer, so Claude's answer to the queued message was never shown (45 times in three weeks of real use).
+test('a message Claude queued during its last answer is answered in the same DSH turn', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const native = nativeSession();
+  const handle = await start(native.session);
+  t.after(() => handle.close());
+  const seen = observe(handle);
+  await handle.pushUserMessage('And the hero?');
+  native.emit([say('The card is done.'), end]);
+  await flush();
+  const boundary = seen.events.find(event => event.type === 'step-end');
+  assert.ok(boundary?.continuation, 'the answer says that another one follows');
+  assert.equal(seen.events.some(event => event.type === 'turn-end'), false);
+
+  native.emit([{ kind: 'turn_active' }]);
+  assert.equal(await boundary.continuation, true);
+  native.emit([{ kind: 'user_message', inputId: native.inputs[0].inputId }, say('The hero is done too.'), end]);
+  await seen.done;
+  assert.deepEqual(seen.events.filter(event => event.type === 'text-delta').map(event => event.text), ['The card is done.', 'The hero is done too.']);
+  assert.deepEqual(seen.events.filter(event => event.type === 'turn-end').map(event => event.ok), [true]);
+});
+
 test('owner input during an idle native background wait uses OAR delivery and keeps its admission receipt', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
   const native = nativeSession();

@@ -431,6 +431,7 @@ fun ActivityScreen(route: Route, state: UiState, model: DuduViewModel) {
                                 } catch (error: Exception) {
                                     if (error is CancellationException) throw error
                                     DuduLog.failure("session.job.stop.fail", error)
+                                    model.toast(word("停止失败，请重试。"), ToastKind.Error)
                                 } finally {
                                     actions.refresh()
                                 }

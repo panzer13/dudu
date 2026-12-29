@@ -3,4 +3,5 @@
 export {
   claudeRuntime, codexRuntime, grokRuntime, kimiRuntime, opencodeRuntime, antigravityRuntime, codebuddyRuntime, devinRuntime, factoryRuntime, qwenRuntime, qoderRuntime,
   awaitIdle, classifyTool, executableInstallation, initialTaskState, reduceTaskState, recoverOwnedProcess, serveMcpTools, userQuestionOf,
+  descendantsOf, observeProcessTableWithin, signalEntries,
 } from '@dudu/oar-adapter';

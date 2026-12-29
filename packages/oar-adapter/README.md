@@ -71,6 +71,7 @@ are grouped by implementation area because several features share session module
 | `crash-recovery.patch` | Private Claude process identities and verified orphan recovery before resume |
 | `model-listing-sessions.patch` | Delete Kimi model probes and keep CodeBuddy model probes in memory |
 | `codex-history.patch` | Codex `injectHistory(items)`: `thread/inject_items`, for T3 Code-style context handoffs (2026-12-09) |
+| `acp-opening.patch` | Cancel an ACP opening; `processId()`, the process an ACP session runs, so the host can end one background command of Antigravity; `stopTerminalTasks`, a `stopTask` for the background commands that run in OAR's own terminals (Grok) (2026-12-29) |
 | `codebuddy-terminal.patch` | CodeBuddy's commands are whole command lines: run through a shell, and ended by a stop (2026-12-28) |
 
 ## Upstream provenance

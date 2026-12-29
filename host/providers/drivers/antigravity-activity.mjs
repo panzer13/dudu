@@ -8,6 +8,7 @@ import {
 import { mergedEnvironment } from '../native/environment.mjs';
 import { allOf, fieldsOf, messageOf, numberOf, stringOf } from '../native/protobuf.mjs';
 import { clip, oneLine } from '../native/text.mjs';
+import { stopAntigravityCommand } from './antigravity-commands.mjs';
 
 // Antigravity (`agy`) reports neither background shell tasks nor subagent lifecycles over ACP yet.
 // Like `antigravity-store.mjs`, this reads the local store that `agy` writes under `<GEMINI_HOME|~/.gemini>/antigravity-cli/`:
@@ -124,7 +125,10 @@ export function readAntigravityBackgroundTasks(dbPath, { dataRoot } = {}) {
     for (const row of rows) {
       const td = fieldsOf(row.task_details);
       const payload = fieldsOf(row.step_payload);
-      const call = messageOf(messageOf(payload, 5), 4);
+      const run = messageOf(payload, 5);
+      const call = messageOf(run, 4);
+      const began = messageOf(run, 6); // when agy started it: seconds, nanoseconds
+      const startedAt = (numberOf(began, 1) ?? 0) * 1000 + (numberOf(began, 2) ?? 0) / 1e6;
       const callId = stringOf(call, 1);
       const toolName = stringOf(call, 2) || 'run_command';
       const taskId = stringOf(td, 1) || `task-${row.idx}`;
@@ -144,7 +148,7 @@ export function readAntigravityBackgroundTasks(dbPath, { dataRoot } = {}) {
       else if (row.status === STATUS_DONE && row.failed !== 1 && !failedCode) status = 'completed';
       else detail = failedCode;
 
-      tasks.push({ idx: row.idx, taskId, callId, toolName, description, logPath, initialOutput, status, detail });
+      tasks.push({ idx: row.idx, taskId, callId, toolName, command, startedAt, description, logPath, initialOutput, status, detail });
     }
     return tasks;
   } catch {
@@ -498,7 +502,7 @@ function usageEventOf(usage) {
  * Wrap OAR's Antigravity runtime so sessions observe Antigravity's on-disk background commands and subagents
  * and emit standard OAR task/child frames into `OarResident`, `jobs.mjs` and `teams.mjs`.
  */
-export function withAntigravityActivity(baseRuntime, { pollMs = DEFAULT_POLL_MS } = {}) {
+export function withAntigravityActivity(baseRuntime, { pollMs = DEFAULT_POLL_MS, stopCommand = stopAntigravityCommand } = {}) {
   return {
     ...baseRuntime,
     async session(installation, options = {}) {
@@ -676,11 +680,12 @@ export function withAntigravityActivity(baseRuntime, { pollMs = DEFAULT_POLL_MS 
           prev.logPath = task.logPath || prev.logPath;
           prev.initialOutput = task.initialOutput || prev.initialOutput;
           prev.description = task.description || prev.description;
-          if (prev.status === task.status) continue;
+          if (prev.status === task.status || prev.stopped && prev.status !== 'running') continue;
           const wasRunning = prev.status === 'running';
-          prev.status = task.status;
-          prev.detail = task.detail;
-          if (wasRunning && task.status !== 'running') emitTaskEnd(task);
+          // A command that was stopped from here ends with whatever its signal left behind; it did not fail.
+          prev.status = prev.stopped && task.status !== 'running' ? 'stopped' : task.status;
+          prev.detail = prev.stopped ? undefined : task.detail;
+          if (wasRunning && task.status !== 'running') emitTaskEnd(prev);
           else if (!wasRunning && task.status === 'running') {
             emitSynthetic(parentId, {
               type: 'antigravity/background-task',
@@ -857,6 +862,20 @@ export function withAntigravityActivity(baseRuntime, { pollMs = DEFAULT_POLL_MS 
           const task = knownTasks.get(taskId);
           return task ? readAntigravityTaskOutput(task) : { text: '', total: 0 };
         },
+        // Only where processes have groups, which is how a command's is found.
+        ...(typeof base.processId === 'function' && process.platform !== 'win32' ? {
+          async stopTask(taskId) {
+            const task = knownTasks.get(taskId);
+            if (task?.status !== 'running') return { kind: 'rejected', reason: 'This is not a background command that is running.' };
+            const root = base.processId();
+            if (root === undefined) return { kind: 'rejected', reason: 'Antigravity is not running.' };
+            task.stopped = true; // before it ends: a poll can read the end first
+            const answer = await stopCommand({ root, command: task.command, startedAt: task.startedAt });
+            if (answer.kind === 'accepted') await sync();
+            else task.stopped = false;
+            return answer;
+          },
+        } : {}),
         async dispose() {
           disposed = true;
           turnActive = false;
