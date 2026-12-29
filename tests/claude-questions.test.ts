@@ -14,7 +14,7 @@ const OWN = 'AskUserQuestion';
 const OURS = 'mcp__dudu__ask_user_question';
 const question = {
   question: 'Which colour?', header: 'Colour', multiSelect: false,
-  options: [{ label: 'Red', description: 'Warm' }, { label: 'Blue', description: 'Cold' }],
+  options: [{ label: 'Red', description: 'Warm' }, { label: 'Blue (Recommended)', description: 'Cold' }],
 };
 
 test('Claude asks with its own tool: the card gets the question, the answer goes back into the call, a stop takes the card away, and a read-only session keeps the host\'s tool', { timeout: 60000 }, async t => {
@@ -61,12 +61,12 @@ test('Claude asks with its own tool: the card gets the question, the answer goes
   const first = await turn('Let me choose.', 'danger-full-access');
   const card = await shown.promise;
   assert.deepEqual(card.questions, [{ id: 'q1', question: 'Which colour?', header: 'Colour', options: question.options, multiSelect: false }]);
-  cards.answer('a', card.callId, [{ id: 'q1', selected: ['Blue'] }]);
+  cards.answer('a', card.callId, [{ id: 'q1', selected: ['Blue'] }]); // DSH's own card submits the label without "(Recommended)"
   const events = await first.events;
   assert.deepEqual(events.filter(event => event.type === 'tool-call').map(event => event.name), [OWN]);
   const result = events.find(event => event.type === 'tool-result');
   assert.equal(result.isError, false);
-  assert.match(result.output, /Which colour\?.*Blue/s);
+  assert.match(result.output, /Which colour\?.*Blue \(Recommended\)/s);
   assert.equal(events.at(-1).ok, true);
   const offered = model.requests.find(request => request.tools.includes(OWN))!.tools;
   assert.ok(!offered.includes(OURS), 'one question tool, not two');

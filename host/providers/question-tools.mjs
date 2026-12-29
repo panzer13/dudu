@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { validateAnswers } from '../native-conversation.mjs';
+import { matchedOption, validateAnswers } from '../native-conversation.mjs';
 
 // The existing DSH ask_user_question contract. The host supplies its actual question
 // schema; the handler always uses a blocking request so the answer goes back to the
@@ -64,10 +64,10 @@ export function createAsker({ ask, owner, lifetime }) {
 
 /**
  * A question the harness asks with its own tool (OAR's `userQuestionOf`), on the same card, and the person's answer as OAR's `answerQuestion` takes it.
- * The card's ids are its own: Claude's are the questions themselves.
+ * The card's ids are its own: Claude's are the questions themselves. DSH's card takes "(Recommended)" off the label it submits; OAR refuses a label that is not the option's own.
  */
 export async function answerNativeQuestion(ask, prompt, signal) {
-  const nativeId = new Map(prompt.questions.map((item, index) => [`q${index + 1}`, item.id]));
+  const asked = new Map(prompt.questions.map((item, index) => [`q${index + 1}`, item]));
   let answers;
   try {
     ({ answers } = await ask({
@@ -83,7 +83,10 @@ export async function answerNativeQuestion(ask, prompt, signal) {
   if (!given.length) return { kind: 'declined' };
   return {
     kind: 'answered',
-    answers: Object.fromEntries(given.map(({ id, selected, custom }) => [nativeId.get(id), { selected, ...(custom ? { text: custom } : {}) }])),
+    answers: Object.fromEntries(given.map(({ id, selected, custom }) => {
+      const item = asked.get(id);
+      return [item.id, { selected: selected.map((label) => matchedOption(item, label).label), ...(custom ? { text: custom } : {}) }];
+    })),
   };
 }
 
