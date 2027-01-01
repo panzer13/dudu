@@ -1,10 +1,10 @@
 {
   "name": "harness-mobile",
-  "version": "0.6.0",
+  "version": "0.7.2",
   "type": "module",
   "main": "index.ts",
   "dependencies": {
-    "@botiverse/oar": "0.120.0",
+    "@botiverse/oar": "0.159.1",
     "@dnd-kit/core": "6.3.1",
     "@dudu/oar-adapter": "file:packages/oar-adapter",
     "@expo/metro-runtime": "~58.0.14",

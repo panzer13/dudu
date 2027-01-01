@@ -98,6 +98,9 @@ test('session read and follow calls require named, identity-scoped request objec
       turnWindow: { minMessages: 10, minTurns: 1 },
     },
   }), true);
+  // DSH 0.4's name for the same read.
+  assert.equal(invoke(page, 'session/events', { request: { address: sessionAddress(), throughSeq: 12, beforeSeq: 8 } }), true);
+  assert.equal(invoke(page, 'session/events', { request: { address: sessionAddress('session-other'), throughSeq: 12 } }), false);
   // The captured dsh-context Wt reader requests this exact one-past cursor.
   assert.equal(invoke(page, 'session/page', {
     request: {
@@ -197,9 +200,9 @@ test('nested catalogs grant only their exact parent-child edges and ignore unrel
   assert.equal(invoke(page, 'session/projections', { request: { sessionId: 'external-id' } }), false, 'external provider identities do not authorize local DSH sessions');
   acceptPageResult(page, 'session/projections', { values: { subagentCatalog: [{ id: 'foreign' }] } }, { request: { sessionId: 'unrelated' } });
   assert.equal(page.sessionIds.has('foreign'), false);
-  pageStreamItem(page, 'session/control', { type: 'projection', sessionId: 'child', key: 'agentTeam', value: { enabled: true, tasks: [] } });
+  pageStreamItem(page, 'session/control', { type: 'projection', sessionId: 'child', changes: [{ key: 'agentTeam', val: { enabled: true, tasks: [] } }] });
   assert.equal(invoke(page, 'session/page', request('child', 'nested')), true, 'a task-board update cannot discard the child catalog');
-  pageStreamItem(page, 'session/control', { type: 'projection', sessionId: 'child', key: 'subagentCatalog', value: [] });
+  pageStreamItem(page, 'session/control', { type: 'projection', sessionId: 'child', changes: [{ key: 'subagentCatalog', val: [] }] });
   assert.equal(invoke(page, 'session/page', request('child', 'nested')), false);
 });
 

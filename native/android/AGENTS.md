@@ -81,7 +81,12 @@ current session. Running marks rotate, completed marks are green dots, inactive
 marks are grey dots, and pending task dependencies use amber dots. A shared task
 expands its 负责人 and description in place, one task at a time. The same
 `session.team` response supplies optional activity, timing and tasks, and the
-existing child conversation route opens its read-only history. Build, lint and
+existing child conversation route opens its read-only history. Since 2026-12-23
+(owner: 「不活跃的应该折叠起来」; `.local/designs/activity-fold-2026-12-23/`) the
+menu counts and lists only what runs, and the rest is folded into `SheetFoldRow`
+rows, closed until tapped, as the iPhone's. The last answers are kept while the
+App runs (`DuduViewModel.readActivity`) and shown at once; a number that is not
+known yet is not drawn. Build, lint and
 targeted unit checks passed. Runtime visuals and gestures remain unverified.
 
 The owner approved the compact mobile homepage on 2026-11-20 (“直接实现吧”;

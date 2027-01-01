@@ -16,6 +16,24 @@ export const targetModes = (agent) => (agent === DUDU ? ['new', 'reuse'] : ['reu
 /** The workspace and the place a task has when its provider is chosen. A task of 嘟嘟 has no workspace; the others start in the first one the plugin lists, in a conversation that is made once and reused. */
 export const providerDefaults = (agent, options = {}) => (agent === DUDU ? { project: null, target: { mode: 'new' } } : { project: options.projects?.[0] ?? null, target: { mode: 'reuse' } });
 
+/** The model of a task is three fields that go together: the model, the route it is on and its thinking level. */
+export const MODEL_KEYS = Object.freeze(['model', 'modelProvider', 'reasoningEffort']);
+const NO_MODEL = Object.freeze({ model: null, modelProvider: null, reasoningEffort: null });
+/** The choice of `options().modelChoices` a task is on. A task that names no route (saved by an older app) is on the first one that has the model, as the plugin takes it. */
+export const modelChoice = (task, choices = []) => choices.find((item) => item.model === task.model && (!task.modelProvider || item.provider === task.modelProvider));
+/** The draft after a model is chosen (null: the provider's default), on that model's own default level. Choosing the model it has changes nothing. */
+export function chooseModel(draft, choice) {
+  if (!choice) return { ...draft, ...NO_MODEL };
+  if (choice.model === draft.model && choice.provider === draft.modelProvider) return draft;
+  return { ...draft, model: choice.model, modelProvider: choice.provider, reasoningEffort: choice.defaultEffort ?? null };
+}
+/** What an edited task sends: the changed fields, and all three of the model when one of them did (the plugin takes a model that comes without its level as one that has none). */
+export function changedFields(draft, base) {
+  const changed = Object.keys(draft).filter((key) => JSON.stringify(draft[key]) !== JSON.stringify(base[key]));
+  const sent = changed.some((key) => MODEL_KEYS.includes(key)) ? [...new Set([...changed, ...MODEL_KEYS])] : changed;
+  return Object.fromEntries(sent.map((key) => [key, draft[key]]));
+}
+
 /**
  * The draft after another provider is chosen in the form. Between Claude, ChatGPT and DeepSeek only the model starts over (the workspace and the place stay as they were chosen, as they always did). To or from 嘟嘟
  * the workspace and the place go back to the new provider's own default, so that a place it cannot have (已有会话) or a workspace it does not have never stays. Choosing the provider the draft has changes nothing.
@@ -23,7 +41,7 @@ export const providerDefaults = (agent, options = {}) => (agent === DUDU ? { pro
 export function chooseProvider(draft, agent, options = {}) {
   if (agent === draft.agent) return draft;
   const crossing = agent === DUDU || draft.agent === DUDU;
-  return { ...draft, agent, model: null, ...(crossing ? providerDefaults(agent, options) : {}) };
+  return { ...draft, agent, ...NO_MODEL, ...(crossing ? providerDefaults(agent, options) : {}) };
 }
 
 /**
@@ -33,7 +51,7 @@ export function chooseProvider(draft, agent, options = {}) {
  */
 export function followSession(draft, session, options = {}) {
   const project = options.projects?.find((item) => item.id === session.workspaceId) ?? (session.project?.path ? { id: session.workspaceId, name: session.project.name, path: session.project.path } : draft.project);
-  return { ...draft, agent: session.agent, model: session.model ?? null, project, target: { mode: 'existing', sessionId: session.dshSessionId ?? session.id } };
+  return { ...draft, agent: session.agent, model: session.model ?? null, modelProvider: (session.model && session.modelProvider) || null, reasoningEffort: null, project, target: { mode: 'existing', sessionId: session.dshSessionId ?? session.id } };
 }
 
 /**

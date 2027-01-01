@@ -174,6 +174,8 @@ test('Claude, Codex and OpenCode keep real team projection through parent stop, 
         emit({ kind: 'response', sessionId: origin, agentPath: [], body: { kind: 'exited', code: 0 } });
       },
     };
+    // OAR can set an OpenCode session's model in place, but not refuse what else changed with it: the host asks it for nothing.
+    const refused = provider === 'opencode' ? 'HARNESS_BUSY' : 'HARNESS_UNAVAILABLE';
     let nativeOptions: any;
     const runtime = { session: async (_installation: any, options: any) => { opened++; nativeOptions = options; return session; } };
     const driver = (provider === 'claude' ? createClaudeProvider({ runtime })
@@ -210,7 +212,7 @@ test('Claude, Codex and OpenCode keep real team projection through parent stop, 
     assert.equal(await bridge.release(parent.id), false);
 
     // A settings refusal before the next input must leave both the native child and its existing observer alive.
-    await assert.rejects(bridge.begin(parent.id, { prompts: [prompt('refused', 'Change model.')], model: 'different' }), { code: 'HARNESS_UNAVAILABLE' });
+    await assert.rejects(bridge.begin(parent.id, { prompts: [prompt('refused', 'Change model.')], model: 'different' }), { code: refused });
     emit(childFrame(threaded, [{ kind: 'text_delta', text: 'Background output.' }]));
     await first.team.checkpoint();
     assert.equal(task().status, 'in_progress');
@@ -221,7 +223,7 @@ test('Claude, Codex and OpenCode keep real team projection through parent stop, 
       await first.team.checkpoint();
       assert.equal(task().status, 'completed', 'the result is published even if the parent stays stopped');
       assert.equal(bridge.hasActiveWork(parent.id), true, 'the native completion follow-up still owns its process');
-      await assert.rejects(bridge.begin(parent.id, { prompts: [prompt('refused-again', 'Change model.')], model: 'different' }), { code: 'HARNESS_UNAVAILABLE' });
+      await assert.rejects(bridge.begin(parent.id, { prompts: [prompt('refused-again', 'Change model.')], model: 'different' }), { code: refused });
       assert.equal(disposed, 0, 'a refused setting change cannot cut off the native completion follow-up');
     }
     const next = await bridge.begin(parent.id, { prompts: [prompt('two', 'Continue.')] });

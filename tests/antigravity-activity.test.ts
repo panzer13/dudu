@@ -10,6 +10,7 @@ import {
   readAntigravityTaskOutput,
   withAntigravityActivity,
 } from '../host/providers/drivers/antigravity-activity.mjs';
+import { commandLeaders, leaderOf, parseProcessDetails } from '../host/providers/drivers/antigravity-commands.mjs';
 import { UniversalNormalizer } from '../host/providers/drivers/universal.mjs';
 import { fallbackSpecOf, toolSpecs } from '../host/providers/drivers/universal-tools.mjs';
 import { createHarnessJobs } from '../host/providers/jobs.mjs';
@@ -552,6 +553,7 @@ test('turn hold at rootEnd, reused afterSeq preservation and malformed store deg
   const seen: any[] = [];
   const done = (async () => { for await (const event of handle.events) seen.push(event); })();
 
+  base.emit({ kind: 'frame', body: { events: [{ kind: 'tool_call_started', callId: 'c1', tool: 'run_command', input: JSON.stringify({ CommandLine: 'next dev' }) }] } });
   // Command starts right before turn_ended without any prior poll -> rootEnd refresh must catch it and hold the turn!
   db.prepare('insert into steps (idx, step_type, status, task_details, step_payload) values (1, 132, 2, ?, ?)')
     .run(taskDetailsBlob({ taskId: `${PARENT_ID}/task-1`, summary: 'Hold test' }), toolResultPayload({ callId: 'c1', name: 'run_command' }));
@@ -561,6 +563,9 @@ test('turn hold at rootEnd, reused afterSeq preservation and malformed store deg
   await flush();
   assert.equal(handle.backgroundActive, true, 'rootEnd refresh discovered background task and held the turn');
   assert.equal(seen.some((e) => e.type === 'turn-end'), false);
+  for (let i = 0; i < 200 && !seen.some((e) => e.type === 'tool-result'); i++) await flush(); // the refresh at the end reads files
+  assert.deepEqual(seen.filter((e) => e.type === 'tool-result').map((e) => [e.id, e.data?.background]), [['c1', true]],
+    'the call of a command that never ends is over once it runs in the background: DSH waited for it, and held the answer and the next messages back (2026-12-29)');
 
   // Task finishes -> turn completes after idle grace.
   db.prepare('update steps set status = 3, step_payload = ? where idx = 1')
@@ -587,4 +592,65 @@ test('turn hold at rootEnd, reused afterSeq preservation and malformed store deg
   await done2;
   assert.equal(seen2.filter((e) => e.type === 'text-delta').map((e) => e.text).join(''), 'Second reply.');
   assert.equal(seen2.at(-1).ok, true);
+});
+
+test('stopping a background command ends it as stopped; a command that is not running or that cannot be told is refused', async (t) => {
+  const { geminiHome, convDir } = await setupRoot(t);
+  const db = createConvDb(join(convDir, `${PARENT_ID}.db`));
+  t.after(() => db.close());
+  const base = fakeBaseSession(PARENT_ID);
+  const asked: any[] = [];
+  let answer: any = { kind: 'accepted' };
+  const update = db.prepare('update steps set status = 3, step_payload = ? where idx = 1');
+  const runtime = withAntigravityActivity({ session: async () => Object.assign(base.session, { processId: () => 41 }) }, {
+    pollMs: 60_000,
+    stopCommand: async (target: any) => {
+      asked.push(target);
+      if (answer.kind === 'accepted') update.run(toolResultPayload({ callId: 'c1', name: 'run_command', output: 'Command exited with code 143.' }));
+      return answer;
+    },
+  });
+  const session = await runtime.session({}, { env: { GEMINI_HOME: geminiHome } });
+  const registry = fakeJobRegistry();
+  const resident = new OarResident(session, { onTasks: createHarnessJobs({ host: { jobs: () => registry }, route: 'antigravity' }).observe({ id: 'dsh-parent' }) });
+  t.after(() => resident.close());
+  db.prepare('insert into steps (idx, step_type, status, task_details, step_payload) values (1, 132, 2, ?, ?)')
+    .run(taskDetailsBlob({ taskId: `${PARENT_ID}/task-1`, command: 'next dev' }), toolResultPayload({ callId: 'c1', name: 'run_command' }));
+  await resident.refresh();
+
+  answer = { kind: 'rejected', reason: 'unknown process' };
+  assert.equal((await session.stopTask(`${PARENT_ID}/task-1`)).kind, 'rejected');
+  assert.equal(resident.backgroundActive, true, 'a refused stop leaves the command running');
+  answer = { kind: 'accepted' };
+  const [job] = [...registry.jobs.values()] as any[];
+  registry.kill(job.id);
+  await flush();
+  await resident.refresh();
+  await flush();
+  assert.equal(asked.at(-1).root, 41);
+  assert.equal(asked.at(-1).command, 'next dev');
+  assert.equal(job.status, 'killed', 'the exit code of the signal is not a failure');
+  assert.equal(resident.backgroundActive, false);
+  assert.equal((await session.stopTask(`${PARENT_ID}/task-1`)).kind, 'rejected');
+});
+
+test('the process of a command is told by its place, its start and its words, and is never guessed', () => {
+  const row = (pid: number, ppid: number, pgid: number) => [pid, { pid, ppid, pgid, start: 's' }] as const;
+  // agy 41 with its worker 42 and an MCP server 43 in one group; three commands below the worker, one with a child; another program's process.
+  const table = new Map([row(41, 1, 41), row(42, 41, 41), row(43, 42, 41), row(50, 42, 50), row(51, 50, 50), row(52, 51, 52), row(60, 42, 60), row(70, 42, 70), row(80, 1, 80)]);
+  const leaders = commandLeaders(table, 41);
+  assert.deepEqual(leaders.map((entry: any) => entry.pid).sort(), [50, 60, 70]);
+  assert.deepEqual(commandLeaders(table, 99), []);
+  const details = parseProcessDetails([
+    '   50 Tue Dec 29 02:12:32 2026     npm exec next dev -H 127.0.0.1 -p 3411',
+    '   60 Tue Dec 29 02:12:33 2026     python3 -m http.server 3412',
+    '   70 Tue Dec 29 02:40:00 2026     npm exec next dev -H 127.0.0.1 -p 3411',
+  ].join('\n'));
+  const at = Date.parse('Tue Dec 29 02:12:32 2026') + 693;
+  const find = (command: string, startedAt = at) => (leaderOf({ leaders, details, command, startedAt }) as any)?.pid;
+  assert.equal(find('cd /site && npx next dev -H 127.0.0.1 -p 3411'), 50);
+  assert.equal(find('python3 -m http.server 3412'), 60);
+  assert.equal(find('sleep 100'), undefined, 'two started together and neither has its words');
+  assert.equal(find('cd /site && npx next dev -H 127.0.0.1 -p 3411', at + 3_600_000), undefined);
+  assert.equal(find('cd /site && npx next dev -H 127.0.0.1 -p 3411', 0), undefined, 'a store without the start of a command finds nothing');
 });

@@ -6,7 +6,8 @@
 //
 //     list()           the connectors as the registry lists them: [{ id, frequency: text | null }] (no text is every 30 minutes)
 //     lastStarted(id)  when the last collection of that connector started (ms), or null
-//     run(id)          async: collect, store, triage and hand out one connector; its answer is passed back to runNow
+//     run(id, { scheduled })  async: collect and keep one connector; its answer is passed back to runNow. `scheduled` is true when the clock asked for it and nobody did: only
+//                      such a collection may be skipped by the collector's pre-check command (collectors/probe.mjs); one that someone asked for (runNow) always runs
 //
 // Collections run one at a time, in the order they came due. A connector that is already waiting or running is not queued again; a
 // restart that finds one overdue runs it once, not once per missed time. A failed collection is not retried before its next time.
@@ -75,7 +76,7 @@ export function createScheduler({ list, lastStarted, run, now = Date.now, tickMs
       current = entry;
       started.set(entry.id, now());
       try {
-        entry.resolve(await run(entry.id));
+        entry.resolve(await run(entry.id, { scheduled: entry.scheduled }));
       } catch (error) {
         log.warn?.(`[dudu] Collecting ${entry.id} failed: ${error?.message ?? error}`);
         entry.resolve({ outcome: 'error', message: String(error?.message ?? error) });
@@ -86,13 +87,17 @@ export function createScheduler({ list, lastStarted, run, now = Date.now, tickMs
     for (const entry of waiting.splice(0)) entry.resolve({ outcome: 'no_op', message: 'The scheduler was shut down.' });
   }
 
-  function enqueue(id) {
+  function enqueue(id, { scheduled = false } = {}) {
     if (closed) return Promise.resolve({ outcome: 'no_op', message: 'The scheduler was shut down.' });
     const there = queued(id) ?? (current?.id === id ? current : null);
-    if (there) return there.promise;
+    if (there) {
+      // Someone asked for a collection that was queued by the clock: it is theirs now, and no pre-check may skip it.
+      if (!scheduled && queued(id)) there.scheduled = false;
+      return there.promise;
+    }
     let resolve;
     const promise = new Promise((done) => { resolve = done; });
-    waiting.push({ id, resolve, promise });
+    waiting.push({ id, resolve, promise, scheduled });
     draining ??= drain().finally(() => { draining = null; });
     return promise;
   }
@@ -111,7 +116,7 @@ export function createScheduler({ list, lastStarted, run, now = Date.now, tickMs
     for (const connector of connectors) {
       if (current?.id === connector.id || queued(connector.id)) continue;
       const last = Math.max(lastStarted(connector.id) ?? 0, started.get(connector.id) ?? 0) || null;
-      if (nextDue(frequencyOf(connector.frequency), last, at) <= at) due.push(enqueue(connector.id));
+      if (nextDue(frequencyOf(connector.frequency), last, at) <= at) due.push(enqueue(connector.id, { scheduled: true }));
     }
     await Promise.all(due);
   }
@@ -125,7 +130,7 @@ export function createScheduler({ list, lastStarted, run, now = Date.now, tickMs
       timer.unref?.();
     },
     tick,
-    runNow: enqueue,
+    runNow: (id) => enqueue(id),
     async dispose() {
       closed = true;
       clearTimeout(first);

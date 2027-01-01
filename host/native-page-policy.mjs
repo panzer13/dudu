@@ -63,6 +63,7 @@ const ARGUMENTS = Object.freeze({
   'session/list': ['_request'],
   'session/projections': ['request'],
   'session/page': ['request'],
+  'session/events': ['request'],
   'session/follow': ['request'],
   'toolResults/watch': ['request'],
   'job/list': ['request'],
@@ -192,7 +193,7 @@ function sessionRequest(page, endpoint, request) {
       || !boundedInteger(request.turnWindow.minMessages, 0, request.maxMessages ?? 500)
       || !boundedInteger(request.turnWindow.minTurns, 0, 100)) return false;
   }
-  if (endpoint === 'session/page') {
+  if (['session/page', 'session/events'].includes(endpoint)) {
     if (!boundedInteger(request.throughSeq, 0, Number.MAX_SAFE_INTEGER)) return false;
     if (request.beforeSeq !== undefined
       && !boundedInteger(
@@ -246,7 +247,7 @@ export function allowPageCall(page, endpoint, args, stream = false) {
       && args.request.sessionId === page.sessionId
       && boundedInteger(args.request.seq, 0, Number.MAX_SAFE_INTEGER);
   }
-  if (['session/projections', 'session/follow', 'session/page'].includes(endpoint)) {
+  if (['session/projections', 'session/follow', 'session/page', 'session/events'].includes(endpoint)) {
     return sessionRequest(page, endpoint, args.request);
   }
   if (endpoint === 'commands/list') {
@@ -417,12 +418,9 @@ export function pageStreamItem(page, endpoint, item) {
     }
     if (item?.type === 'projection' && !page.sessionIds.has(item.sessionId)) return undefined;
     if (page.kind === 'team' && item?.type === 'projection') {
-      // DSH 0.2.2 and newer: `changes: [{ key, val }]`; 0.2.1: one `key` and `value` per frame.
-      const changes = Array.isArray(item.changes) ? item.changes.filter((change) => change && typeof change === 'object').map((change) => [change.key, change.val])
-        : [[item.key, item.value]];
-      for (const [key, value] of changes) {
-        if (!['agentTeam', 'subagentCatalog'].includes(key)) continue;
-        acceptPageResult(page, 'session/projections', { ok: true, value: { values: { [key]: value } } },
+      for (const change of Array.isArray(item.changes) ? item.changes : []) {
+        if (!['agentTeam', 'subagentCatalog'].includes(change?.key)) continue;
+        acceptPageResult(page, 'session/projections', { ok: true, value: { values: { [change.key]: change.val } } },
           { request: { sessionId: item.sessionId } });
       }
     }

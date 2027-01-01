@@ -19,8 +19,8 @@ DSH 的 loop ──一步一条助手消息──▶ harness 适配器（LLM ada
 - **驱动层是 [OAR](https://github.com/botiverse/oar)**（`@botiverse/oar`，Apache-2.0）。DSH 官方的 subagent 包
   （`packages/experimental/subagent-oar`）用的也是它。启动 CLI、读协议、resume、找安装位置、列模型都由 OAR 做，
   这里不再手写。2026-11-07 按主人确认的方案，改由本地包 `@dudu/oar-adapter`
-  （`packages/oar-adapter/`）统一引入，依赖精确固定的官方 `@botiverse/oar@0.120.0`（2026-11-19 升级，见下），
-  用 7 份带输入/输出校验的补丁保留仍有必要的本地扩展。手动压缩和通用单任务停止使用官方实现，压缩命令变更校验的兼容修正见下，
+  （`packages/oar-adapter/`）统一引入，依赖精确固定的官方 `@botiverse/oar@0.159.1`（2026-12-28 升级，见下），
+  用 13 份带输入/输出校验的补丁保留仍有必要的本地扩展。手动压缩和通用单任务停止使用官方实现，压缩命令变更校验的兼容修正见下，
   已移除原 `0.75.0-dudu.2` 中相应的重复补丁。仓库不再维护完整的上游副本；
   `npm install` 和打包从官方依赖生成被忽略的 `.generated/oar/`，不修改 `node_modules`。
   来源、原包 integrity、各文件校验与维护步骤记在包内 `README.md`、`upstream.json`，保留原许可证和 NOTICE。
@@ -73,11 +73,97 @@ DSH 的 loop ──一步一条助手消息──▶ harness 适配器（LLM ada
 
 - 同一家里换模型（比如 Claude 的 Sonnet 换 Haiku）不处理，T3 画的「旧模型 → 新模型」那一行也不做（主人，2026-12-09：「同一家里换模型不需要处理」）。
 
+## 官方 OAR 0.159.1 与 Claude 自己的提问工具（2026-12-28）
+
+主人问为什么在嘟嘟里 Claude 从不发提问卡片，并否决了“往 Claude 里加一段说明”的做法（「你这么注入 prompt 是非常危险的」）；随后「升级吧。你挨个检查一遍」。
+
+**提问。** Claude 自己的 `AskUserQuestion` 以前被禁用，给它的替代是 MCP 的 `mcp__dudu__ask_user_question`，它很少想起来用。0.159.1 能替宿主回答
+（`userQuestions: 'host'`、`answerQuestion`），现在：
+
+- Claude 2.1.274 及以上、不是只读的会话：放开 `AskUserQuestion`，同时把 `mcp__dudu__ask_user_question` 从这个会话里拿掉，所以只有一个提问工具，也没有多出任何说明文字。
+  问题由 `oar-resident.mjs` 的 `answerQuestion` 交给同一个 `ctx.userQuestions.ask`，桌面和手机上的卡片不变；选项、多选、自填原样送回，全部跳过或关掉卡片算“拒绝回答”。
+- 只读会话（Claude 的 `dontAsk` 会自己拒绝提问）和更旧的 Claude：和以前一样，用 MCP 的那一个。
+- 停止、进程退出、Claude 自己撤回时，卡片消失。没有回合在运行时的提问直接拒绝，不会一直挂着。
+- 别的 harness 不变（Codex 第二天也接上了，见下）。
+
+`tests/claude-questions.test.ts` 用本机的 Claude 和脚本化的模型走完整条路。
+
+**Codex 自己的提问（2026-12-29，主人：「接上呀。oar 都支持。」）。** Codex 0.107.0 及以上改用它自己的 `request_user_input`，走同一个入口、同一张卡片，MCP 的那一个同样拿掉，没有加任何说明文字。和 Claude 不同的地方：
+
+- 这个工具在 Codex 里默认关着，官方标的是开发中；OAR 用 `features.default_mode_request_user_input=true` 打开它，只对嘟嘟启动的进程有效，不改主人的配置。
+- 只读会话也能用：提问不是权限请求。
+- 它只有单选（可以自填），没有多选；以前 MCP 的那一个有。
+- Codex 不为提问报工具项，只发一个请求。对话里的那条记录由 `CodexNormalizer.requestCall` 从请求补上，结果是送回 Codex 的答案。
+- Codex 自己的存储里也没有这条提问，所以 `native/sync.mjs` 比对两边历史时跳过它（`unstored`）；不跳过的话，在终端里接着聊的内容再也同步不进来。
+
+用打包后的插件和真实模型测过：选一个、自填、全部跳过、停止、停止后再问、只读、重开后再问，都通过（`codex-ask.mjs`）。同样三句没有点名工具的话，旧版 0 次弹卡片，新版 2 次（`codex-ask-compare.mjs`；
+每句只跑了一次）。没有在 DSH 窗口和手机上看过。测试：`tests/codex-questions.test.ts`（本机的 Codex，脚本化的模型）和 `tests/native-sync.test.ts` 里的一条。
+
+**一起修的旧问题。** Codex 的对话在进程不在时（深度睡眠、重启桌面）改了访问模式，恢复后仍按旧的模式运行，比如改成只读后仍是完全访问。现在恢复时把当前模式一并告诉它
+（`codex-session.patch`）。进程还在时改模式一直是对的。
+
+**逐个检查。** 每个都从打包后的插件启动，跑：调用一次命令、同一进程再问一句、新进程恢复、停止、停止后再问。升级前的版本用同样的步骤对照过，结果一致。
+
+| | 版本 | 怎么测的 | 结果 |
+| --- | --- | --- | --- |
+| Claude | 2.1.358 | 真实模型 | 通过；另测三种访问模式下的提问、后台命令和子智能体 |
+| ChatGPT（Codex） | 0.174.0-alpha.17 | 真实模型和脚本化模型 | 通过；另测新开和恢复时的访问模式 |
+| Pi | 1.4.0 | 真实模型 | 通过 |
+| Antigravity | 1.6.4 | 真实模型 | 通过 |
+| Grok | 1.0.89 | 真实 CLI，脚本化模型 | 通过 |
+| Kimi | 2.9.1 | 临时安装，脚本化模型 | 通过 |
+| OpenCode | 1.19.6 | 临时安装，脚本化模型 | 通过 |
+| Qwen | 0.33.1 | 临时安装，脚本化模型 | 通过 |
+| CodeBuddy | 2.192.0 | 临时安装，脚本化模型 | 通过 |
+| Devin、Factory | 3000.15.14、1.42.0 | 没有登录 | 只测到能启动并提示登录 |
+| Qoder | 1.2.6 | 没有登录 | 启动时被拒绝（`Qoder refused initialize`），没有提示登录 |
+
+**查出并修好的旧问题**（同一天；0.120.0 上也有）：
+
+- CodeBuddy 的每条命令都失败：它给的 `command` 是整行命令，没有 `args`，OAR 却当程序名执行（`spawn echo kiwi-42 ENOENT`）。`codebuddy-terminal.patch` 打开 OAR
+  已有的 `terminalShellCommand`（Grok、Devin 本来就开着）。它唯一的一段文字结果不再显示成 JSON（`contentText`）。
+- Kimi 的命令卡片显示终端编号：它把“运行命令的终端”当结果。`UniversalNormalizer` 换成它从那个终端读到的输出和退出码。
+- Pi 和另外九个从第二轮起晚约 5 秒结束：宿主在等一个它们不发的回执。它们自己不会开新的一轮（`ownTurns: false`），OAR 把消息发出去的那一刻起就是这条消息的回合。
+- Pi、Antigravity 点停止后马上发的消息被当成已中断：现在等停掉的那一轮真正结束再发（`OarResident.stopSettled`）。CodeBuddy 在停止后 500 毫秒内会把收到的消息直接当作
+  已取消，所以对它至少等 700 毫秒（`stopRestMs`）。
+- Grok、CodeBuddy 停止后命令还在后台跑：命令是 OAR 替它们跑的，停止时一并结束那一轮启动的（`endsCommands`，OAR 的 `endTurnProcessesOnAbort`；CodeBuddy 的由补丁放开）。
+  同一轮里放到后台的命令也会结束。
+
+**还在的：** Codex 停止后，正在跑的命令留作后台终端，下一条的回答会马上出现，但那一轮要等命令跑完才算结束（`sleep 25` 约 24 秒）。这是停止时保留后台工作的现有规则，主人决定不改（2026-12-28：「不改」）。
+
+### 后台命令和工作期间发的消息（2026-12-29）
+
+12-28 的逐个检查只跑了一条很快结束的命令，后台命令只测了 Claude，所以没发现 Antigravity 开着服务器会一直卡住（经过见「Antigravity 的后台命令」）。这次每个都从打包后的插件启动，
+跑 `scripts/check-harness-background.mjs`：最后一条命令运行期间发消息、两个不会结束的服务器、单独停掉一个、停止、停止后再问。
+
+| | 结果 | 单独停止一个后台命令 |
+| --- | --- | --- |
+| Claude 2.1.358、ChatGPT（Codex）0.174.0-alpha.17、Antigravity 1.6.4、Grok 1.0.89 | 通过 | 可以 |
+| Pi 1.4.0、Kimi 2.9.1、OpenCode 1.19.6、Qwen 0.33.1、CodeBuddy 2.192.0 | 通过 | 不可以：它们不上报后台命令，后台任务里也看不到 |
+| Devin、Factory、Qoder | 没有登录，没测 | |
+
+除 Antigravity 外，没有哪个会一直卡住。一起查出并修好的：
+
+- **Claude 的回答不显示。** 最后一条命令运行期间发的消息，Claude 会在写完当前回答后另起一轮来回答，而 DSH 的这一轮已经结束，那个回答就没有显示。现在还有消息没被接收时，这一轮不结束（`oar.mjs` 的 `goesOn`）。
+- **消息发不出去。** 工作期间不能接收消息的供应商（`steering: false`），只要还有后台命令在跑，排着的消息就一直不发。现在它一答完就发（`HarnessBridge.waitForBackground` 的 `unsent`）。
+- **Grok** 停不掉单个后台命令：命令是 OAR 替它跑的，现在由 OAR 结束（`acp-opening.patch` 的 `stopTerminalTasks`）。
+- **Kimi** 转入后台的命令，卡片显示失败：现在按已转入后台正常结束（`openBackgroundCalls`）。
+- **CodeBuddy** 的命令卡片只有开头几个字母：等参数传完再显示（`streamsInput`）。
+- **Pi** 同一轮里的两个回答连成一段：现在分段。
+
+0.7.2 在脚本里加了排队的消息（上表九家都通过，版本相同），又查出一个：**Grok、Antigravity** 有后台命令又正在工作时，收到的消息被直接插进当前这一轮，违反 `steering: false`，
+插件又一直当它没被接收，这一轮就再也不结束，服务器停了也一样，之后排队的消息都发不出去。现在和没有后台命令时一样，等它答完再发（`pushUserMessage`）。
+
+还在的限制，都不会一直卡住：
+
+- 命令以单独的 `&` 结尾、又没有把输出转走时，Kimi 等 60 秒，CodeBuddy 和 OpenCode 等 120 秒，到它们自己的时限才继续。期间可以停止。
+- Claude、Pi、OpenCode 用 `&` 启动的服务器，关闭会话后仍在运行，这是它们自己的行为。
+
 ## 原生 Agent 使用 DSH 提问框（2026-11-20）
 
 主人要求 Codex 等其他 Agent 一并接入。此前 Claude 的 `AskUserQuestion` 明确禁用，Codex 的原生
 `item/tool/requestUserInput` 由 OAR 返回空答案，DSH 的 `ask_user_question` 没有交给原生进程。
-当前固定的 OAR 0.120.0 仍无公开通用回复入口，因此这里不解禁无法作答的原生控制请求。
+当时固定的 OAR 0.120.0 仍无公开通用回复入口，因此这里不解禁无法作答的原生控制请求（Claude 的从 2026-12-28、Codex 的从 2026-12-29 起解禁，见上）。
 
 `question-tools.mjs` 给 Claude、Codex、Pi、Grok、Kimi、OpenCode、Antigravity、CodeBuddy、Devin、
 Factory、Qwen、Qoder 统一提供 MCP `ask_user_question`。问题参数取自当前 Agent 可见的 DSH 工具 schema，
@@ -103,6 +189,12 @@ DSH 在模型开始流式返回前冻结本步可执行工具。已知的宿主 
 `turn/start` / `step/start` 按实际供应商核对：新会话的初始供应商可能在 `agent/created` 之后才填入
 AgentOptions，且没有 `model/selection` 事件。只在流式调用时注册、或只监听模型切换，都会使首次调用
 误记 `UNKNOWN_TOOL`；原生 MCP 一侧虽然收到答案，DSH 展示的工具结果却不正确。
+
+harness 自带的 MCP 工具和按需加载的工具不在目录里，也要在调用它的那一步之前登记（2026-12-28，`host/providers/expected-tools.mjs`）。名字有三个来源：
+本会话里这个 harness 调用或加载过的（会话恢复、DSH 重启后）；Claude 的 `ToolSearch` 刚加载的（目录里 `loads`，结果一到就登记）；
+以前没有任何预告就被调用过的（`~/.dsh/dudu/called-tools.json`，每个 harness 最多 100 个）。最后一类工具在这台电脑上第一次被调用时仍会误记一次。
+DSH 的工具表每变一次，就在会话记录里重写一份 `request/header`（实测约 390 KB），一次登记好也减少这些写入。
+用 2026-12-22 到 12-28 的 156 个真实会话回放：误记从 300 次降到 15 次。
 
 每个工具调用绑定确切的 DSH Agent、当前运行 signal、MCP 请求 signal 和宿主服务 lifetime；
 停止、断开、换 Agent 或卸载会取消尚未回答的请求，不以空答案代替取消。DSH 服务继续验证调用者是
@@ -275,6 +367,17 @@ Grok、Kimi、OpenCode、Antigravity、CodeBuddy、Devin（这六个走 ACP）�
 - **没验证**：任何一家真实跑出文字和工具调用的成功路径（工具卡片只按 OAR 记录的字段和脚本化的帧测过；Grok 可以在隔离的
   `GROK_HOME` 里指向脚本化模型来补这一条，还没做）；另外八家没装，一条真实命令都没跑过；电脑上装的 Pi 1.4.0 配新的 OAR；
   Windows；装进 Desktop；模拟器和手机上的界面；没跑全量单测和其余的 e2e。
+
+## Claude 的任务列表（2026-12-28）
+
+主人：「我从 dudu 里面启动你的时候可以有这个 todolist 么，dsh 会话是支持这个的」，范围是「只接 Claude」，Codex 不变。
+
+- **打开工具**：Claude Code 以 `-p` 运行时默认没有任务工具。会话的环境变量 `CLAUDE_CODE_ENABLE_TODO_TOOLS=1` 打开
+  `TaskCreate`、`TaskUpdate`、`TaskGet`、`TaskList`（2.1.358 核对；它们按需加载，模型先用 `ToolSearch` 取）。
+- **写进 DSH**：`drivers/claude-todos.mjs` 在每次成功的调用后，把整份列表写成 DSH 自己的 `todo/write` 事件。Desktop
+  输入框上方的任务栏和两个手机 App 本来就读它，没有新界面。
+- **列表从哪来**：Claude 一次只改一条，用编号指认。列表保存在内存里，DSH 重启后从会话日志里的调用和结果还原。上一份
+  全部完成后，新一轮再建任务就是新的一份；换了原生会话也是新的一份。
 
 ## Claude 手动压缩误报命令变更（2026-11-20）
 
@@ -533,6 +636,12 @@ CodeBuddy 2.178.1 取到模型且没有写会话文件，普通会话仍写入�
 不把主动停止返回的非零退出码当成自然失败。原生 CLI 继续拥有通知；观察器等待结算，避免 DSH
 另行发送一条重复的完成提示、再触发一次模型请求。
 
+**Antigravity 的后台命令（2026-12-29）：** 主人的一个会话卡了 8 小时：agy 把 `next dev` 放到后台后 2 分钟就写完了回答，但它要等进程结束才结束那次工具调用，
+服务器永远不结束，DSH 停在这一步，后面的回答和主人发的消息都出不来。现在命令一转入后台，这次调用就结束（`UniversalNormalizer.backgroundResult`，和 Codex 一样），输出和结局归后台任务；
+回合结束时才发现的后台命令也一样处理（`OarNormalizer` 的 `#yielded`）。停止单个命令：agy 1.6.4 的 ACP 只能取消整个回合，所以由 `drivers/antigravity-commands.mjs` 结束它的进程：
+在这个会话的 agy 进程下面，按独立进程组、开始时间和命令里的词认出那一个，先 SIGTERM，2 秒后还在的再 SIGKILL；认不出或有两个一样像的就拒绝，不猜。Windows 没有进程组，不能停止单个命令，手机会提示失败。
+真实 agy 1.6.4 验证：两个命令同一秒启动，只停掉选中的那个，回答照常出来，期间发的消息正常送达。
+
 最后一个后台任务结束后，沿用 5 秒空闲宽限等待原生续答启动（`OarResident.working` 在这段时间仍为
 真，深度睡眠和压缩不碰它），收到原生活动后取消计时，直到真实续答结束；没有续答时这一轮结束，
 进程留给下一轮。新输入被拒收或在启动阶段取消，不连带关闭进程或之前仍在运行的后台任务。
@@ -544,9 +653,14 @@ CodeBuddy 2.178.1 取到模型且没有写会话文件，普通会话仍写入�
 **手机发来的消息怎样进 DSH**（2026-11-28，`native-submit-mode.mjs`）：DSH 的 `session/prompt` 有两种方式，`queue`（等这一轮结束）
 和 `steer`（下一步就收下）。手机以前对每条消息都用 `queue`；DSH 自己的输入框对不在运行的会话用 `queue`（就是普通发送，马上开始），
 对在运行的会话按所有者在设置里选的（`ui-conversation` 的 `busyEnter`，默认 `queue`）。后台任务期间 DSH 这一轮被保持，会话对 DSH 是“运行中”，
-手机的 `queue` 消息要等后台命令结束才发（所有者的电脑设为 `steer`，没有这个问题）。现在手机用同一条规则：会话在运行（`agents.get(id).status`）
+手机的 `queue` 消息当时要等后台命令结束才发（所有者的电脑设为 `steer`，没有这个问题；`queue` 现在也不等了，见下一段）。现在手机用同一条规则：会话在运行（`agents.get(id).status`）
 且设置是 `steer` 时发 `steer`，其余照旧 `queue`；`steer` 进来后，DSH 结束等待并在下一步收下。设置经 DSH 的 `settings` 服务读，读不到
 （旧 DSH、没有这一项）就是 `queue`，和以前一样。只管手机的 `session.send`：定时任务、收集和转发给事项会话的消息不是所有者在输入框里打的，仍是 `queue`。
+
+**只剩后台命令时，排队的消息不再等**（0.7.2，2026-12-29）：`queue` 的消息等的是这一轮结束，而后台的服务器永远不结束，电脑默认的回车、手机、定时任务、
+收集和转发的消息就都停在排队里，要点 ↑ 或停止才发。现在只剩后台命令时，有消息排队，这一轮就正常结束（`waitForBackground` 调 `endAnswered`），DSH 自己按顺序把它们一条一轮地开下去，
+进程和里面的后台命令留给下一轮，和停止之后再发消息走的是同一条路。没有改成像 ↑ 那样插进当前这一轮：下一轮才会用上换过的模型和智能体，每条消息也仍是自己的一轮。
+供应商还在回答、有插入的消息还没等到回答时不结束，否则那个回答会丢。没有后台命令的普通排队照旧。后台子智能体也一样，它之后的汇报照常显示（Claude 2.1.358 实测）。
 
 `HarnessBridge` 每个会话保留最近一轮的 `HarnessRun`（工具结果每个最多 256 KB、活动记录、团队观察），
 直到下一轮开始才换掉。深度睡眠（2026-11-15：会话空闲 30 分钟或未读 1 小时，且真实轮次已结束，见 `docs/session-status.md`）
@@ -785,6 +899,9 @@ and cannot be renewed”）使上一轮失败，主人重新登录后发“继�
 
 - **原生会话同步的代价**（2026-11-07，主人在手机上发消息转了约 4 秒：“为什么会一直转转转发不出去？”）：面板的客户端每 5 秒为打开的会话、每 15 秒为所有会话请求 `sessions/sync`，`loadOnce` 过去的做法是先把整份 Claude 记录读一遍（这个对话的记录 659 MB、上千张图，单独读一遍实测 5.07 秒），再为图片读第二遍（没有缓存），读完才由 `sync.mjs` 发现会话的智能体正在工作而推迟；推迟时 `checked` 不记，所以下一次请求又全部重来。结果是 DSH 宿主的主线程几乎一直满载（`ps` 看是约 96% CPU，`sample` 看全在 `fs` 回调里的 JS），手机的请求排在后面。现在：智能体正在 DSH 里工作的会话**一个字节都不读**（`sync.mjs` 的 `busy`，两处共用一条规则）；为图片读的那一遍和历史一样按记录的状态（大小加修改时间）缓存 2 分钟；被推迟的同步，同一状态的记录 60 秒内不再试（`fresh` 或记录变大除外）。测试 `tests/native-sessions.test.ts` 的 “the synchronization does not read the transcript…”（监视 `fs.createReadStream`，数假智能体被问了几次；三条各去掉一条都会失败）。代价仍随记录大小线性增长：只看末尾就能判断“有没有新东西”的做法没做。**尚未装进主人的 Desktop**（`desktop:update`）。
 
+- **Mac 重启后的第一次同步**（2026-12-28，启动后 `assignment.titles.restore` 57 秒、`sessions/sync` 66 秒）：判断“会话文件没变”的指纹（`host/session-storage-witness.mjs`）原来含磁盘设备号，macOS 重启后设备号会变，标题缓存和同步检查点因此全部作废，131 个事项会话共 829 MB 重读一遍。现在指纹只含路径、inode、大小和纳秒时间；旧指纹在装上这一版后的第一次启动时作废一次，之后重启不再重读。
+  `sessions/sync` 的 HTTP 请求最多开 `LONG_POLL_MS`（3 秒），没做完的会话在 `remaining` 里返回，页面接着问；正在读的那一个不会重来，下一次请求等同一次读取。嘟嘟自己调用 `sessions/sync` 能力时仍一次做完。
+
 - **原生同步怎样把两边对上账**（2026-11-27，`host/providers/native/sync.mjs` 的 `nativeUpdates`，纯函数）：同步只追加“两边共同的最后一条用户消息”之后的原生内容，DSH 已有的记录从不改写；
   DSH 里最新的一条“人说的话”在原生记录里找不到时，认为 DSH 超前或原生被回退过，整个会话什么都不补，而且不提示。这条保守规则本身没有错，但对账的几处曾把不是人说的话、或只是写法不同的话
   当成“对不上”，让同步对整个会话变瞎：NAT-1（嘟嘟里跑的 Claude 会话）因此在一次强制更新把最后一条回复藏起来之后补不回来（那条回复只留在 DSH 日志里失败的尝试中，见 `docs/` 之外的复盘：
@@ -905,7 +1022,7 @@ Codex 经 app-server 创建的线程，`codex resume` 本来就能列出。
 | 原生压缩运行状态 | 本轮补齐，使用 DSH 原控件；无摘要文本的原生报告不显示虚构摘要 |
 | 工具 stdout 的实时增量 | 尚未映射；当前 DSH 镜像工具公共执行接口只有最终结果，没有通用的 partial-result 发布口。DSH 的 bash job 服务管理的是它自己启动的进程，不能把外部 Codex 命令伪装成该服务的 job |
 | 原生上下文占用、模型实际回报、后台任务细节 | OAR 能读到部分事实，但当前 DSH 的普通 LLM stream 无对应进度字段；底栏的上下文估算不是原生上下文百分比。没有因此改变自动压缩阈值；原生子智能体通过独立观察会话及标准团队事件显示，见本页 2026-11-04 的接入说明 |
-| 授权和结构化提问 | OAR 0.92.0 仍无通用公开回复入口，明确拒绝无法回答的请求；Claude 的 AskUserQuestion 仍不提供。不能静默批准或让进程无限等待 |
+| 授权和结构化提问 | OAR 0.92.0 仍无通用公开回复入口，明确拒绝无法回答的请求；Claude 的 AskUserQuestion 当时不提供（2026-12-28 起提供，Codex 的 2026-12-29 起）。不能静默批准或让进程无限等待 |
 | 列表与同步 | 原生只读，沿用现有 ID、草稿和事件流；外部终端正在压缩时的实时状态尚未从只读历史重建 |
 
 测试使用 Desktop 自带 CLI 的隔离 DSH web、真实 OAR 与 Codex，仅模型服务脚本化。本轮相关端到端 18 项经针对性复跑全部通过：续聊、工具、停止与压缩 8 项，图片 1 项，同步 9 项；不是全仓端到端一次性全通过。验证包含原生自动压缩、原控件可见、页面刷新期间继续显示、压缩后新输入只发送一次、停止时压缩行先于回合结束收尾，以及命令输出、退出码和补丁落盘。首轮有一个侧栏测试未保证实际切换会话，导致它及依赖其数据的小窗测试超时；明确先切换到另一会话后，同步组 9 项完整复跑通过。合成 Codex 会话初始化使用隔离环境和与 DSH 一致的可写工作区默认值，避免测试自身的只读默认值干扰补丁检查；实际只读、可写与完全权限切换另经真实 OAR 探针核对。日志在 `.local/native-cancel-nov02/`。没有向正式原生会话发送检查消息，也没有修改其配置或记录。
@@ -1072,6 +1189,10 @@ OAR 没有审批回复通道；Codex 的审批策略仍为 never。2026-11-03–
 | 自动 | 原生 auto | 工作区可写沙箱 |
 | 完全访问 | 原生 bypassPermissions | 完全访问 |
 
+完全访问下什么都不拦、什么都不问（2026-12-29，0.7.2）。Claude 的 bypassPermissions 仍保留自己的安全检查：命令里有它解析不了的写法
+（如 zsh 的 `${(f)F}`），或 `rm` 的路径是可能为空的变量，都会来询问。0.7.0 接入提问卡片后，这些询问改为发给 OAR，OAR 一律拒绝并回复
+“OAR answers questions only…”；0.7.2 起在完全访问下一律同意。用户自己在 Claude 设置里写的 ask 规则和 hook 的询问仍然拒绝；其他访问模式不变。
+
 Pi 没有沙盒：只读是去掉 bash、edit、write，其他模式不限制。2026-11-19 接的九家（Grok、Kimi、OpenCode、Antigravity、CodeBuddy、
 Devin、Factory、Qwen、Qoder）连可验证的禁用工具通道都没有：只读模式下不启动并说明原因，其他模式不限制（见上面 2026-11-19 一节）。
 
@@ -1107,7 +1228,7 @@ DSH 的“工作区可写”是宿主权限范围，Claude 在该范围对应的
 因此旧会话默认值修正尚未在正式实例执行。最新打包 / 运行指纹与外部终端更新步骤见
 [assistant.md](assistant.md) 的本批最终验证记录。未绕过保护或重启 Desktop。
 
-Claude 的"工作区内修改"并没有真正的沙箱，这是和 Codex 的差别。Claude 想问用户问题的工具（AskUserQuestion）已关掉；
+Claude 的"工作区内修改"并没有真正的沙箱，这是和 Codex 的差别。Claude 想问用户问题的工具（AskUserQuestion）在只读会话里仍关掉，其他会话从 2026-12-28 起可用；
 harness 对宿主发出的其他请求，本轮会以明确的错误结束，不会一直挂着。
 
 ## 已知限制

@@ -30,7 +30,7 @@ function sharedTasksOf(values, members) {
   const tasks = team.tasks.filter((task) => record(task) && typeof task.id === 'string'
     && ['pending', 'in_progress', 'completed'].includes(task.status));
   const completed = new Set(tasks.filter((task) => task.status === 'completed').map((task) => task.id));
-  return tasks.slice(0, MAX_MEMBERS).map((task) => {
+  return tasks.slice(-MAX_MEMBERS).map((task) => {
     const ownerId = text(task.ownerId, 256);
     const ownerName = text(task.ownerName || members.find((member) => member.id === ownerId)?.name || ownerId);
     return {
@@ -45,7 +45,7 @@ function sharedTasksOf(values, members) {
 }
 
 /** Native, session-scoped views over DSH's existing projections and non-consuming job observations. */
-export function createNativeSessionActivity({ remote, rowOf, summaryOf, streamHandle, fail }) {
+export function createNativeSessionActivity({ remote, rowOf, restingProjections, summaryOf, streamHandle, fail }) {
   const idOf = (value) => {
     if (typeof value !== 'string' || !value || value.length > 256 || /[\u0000-\u001f]/u.test(value)) fail('BAD_REQUEST');
     return value;
@@ -56,13 +56,21 @@ export function createNativeSessionActivity({ remote, rowOf, summaryOf, streamHa
     return projection.values;
   };
 
-  async function childRowOf(id, addressable) {
-    const row = await rowOf(id);
-    if (row || !addressable) return row;
-    // Some DSH children are absent from the ordinary list. Its passive state read does not activate an agent.
-    const state = await remote.call('session/state', { sessionId: id });
-    if (typeof state?.running !== 'boolean') fail('UPSTREAM_UNAVAILABLE');
-    return { sessionId: id, running: state.running };
+  /** The row with what its agent does now: the held list may be some seconds old, and some children are in no list. The state is a passive read, it does not activate an agent. */
+  async function currentRow(id, row) {
+    const state = await remote.call('session/state', { sessionId: id }).catch((error) => { if (!row) throw error; });
+    if (typeof state?.running === 'boolean') return { ...row, sessionId: id, running: state.running };
+    if (!row) fail('UPSTREAM_UNAVAILABLE');
+    return row;
+  }
+
+  /** A child's row and projections. One that is not loaded does not run, and its log stays closed (dsh-resting-projections.mjs): most children of a long conversation are such. */
+  async function childOf(id) {
+    const listed = await rowOf(id, { wait: false });
+    const resting = await restingProjections?.(id);
+    if (resting) return { row: { ...listed, sessionId: id, running: false }, values: resting };
+    const [row, values] = await Promise.all([currentRow(id, listed), projectionOf(id)]);
+    return { row, values };
   }
 
   function memberOf(id, row, values, entry, subagent) {
@@ -95,30 +103,36 @@ export function createNativeSessionActivity({ remote, rowOf, summaryOf, streamHa
     const entry = sessionChildren(await projectionOf(parentSessionId)).find((child) => child.id === id);
     if (!entry) fail('NOT_FOUND');
     if (entry.mode === 'external') fail('UNSUPPORTED');
-    const values = await projectionOf(id);
+    const { row, values } = await childOf(id);
     const mode = values.subagent?.mode ?? entry.mode;
     if (!modes.has(mode)) fail('UNSUPPORTED');
     const subagent = { parentSessionId, mode };
-    const member = memberOf(id, await childRowOf(id, true), values, entry, subagent);
+    const member = memberOf(id, row, values, entry, subagent);
     return { address: { kind: 'subagent', parentSessionId, childSessionId: id, mode }, session: member.session };
+  }
+
+  /** The whole session list is asked for only when the held one does not have the conversation yet: it takes DSH a second or more. */
+  async function rootRowOf(id, subagent) {
+    const row = subagent ? await rowOf(id, { wait: false }) : await rowOf(id) ?? await rowOf(id, { fresh: true });
+    return row && currentRow(id, row);
   }
 
   async function team(params) {
     const id = idOf(params.id);
-    const [values, row] = await Promise.all([projectionOf(id), rowOf(id, { fresh: true })]);
+    const [values, row] = await Promise.all([projectionOf(id), rootRowOf(id, params.subagent)]);
     if (!row && !params.subagent) fail('NOT_FOUND');
     const resolved = params.subagent ? await resolveChild(id, params.subagent) : undefined;
     const root = memberOf(id, row ?? resolved?.session, values, undefined, resolved?.session.subagent);
     root.canOpen = false;
-    const children = sessionChildren(values).filter((child) => child.id !== id).slice(0, MAX_MEMBERS);
+    // DSH lists the first started first; past the limit the oldest go, never the ones that run now.
+    const children = sessionChildren(values).filter((child) => child.id !== id).slice(-MAX_MEMBERS);
     const members = await mapLimit(children, 4, async (entry) => {
       const childId = entry.id;
       idOf(childId);
       // External and provisioning entries have no addressable DSH conversation.
       const addressable = entry.mode !== 'external' && !['failed', 'provisioning'].includes(entry.phase);
-      const [childRow, childValues] = await Promise.all([
-        childRowOf(childId, addressable), addressable ? projectionOf(childId) : {},
-      ]);
+      const { row: childRow, values: childValues } = addressable
+        ? await childOf(childId) : { row: await rowOf(childId, { wait: false }), values: {} };
       const mode = childValues.subagent?.mode ?? entry.mode;
       const subagent = addressable && modes.has(mode) ? { parentSessionId: id, mode } : undefined;
       return memberOf(childId, childRow, childValues, entry, subagent);

@@ -219,6 +219,8 @@ export class HarnessBridge {
     this.onForeground = onForeground;
     // Set by the owner of the agents: registers a mirror tool for a tool name the harness's catalog does not list.
     this.onUnknownTool = undefined;
+    // Set by the same owner: registers mirror tools for what a tool search of the harness has just loaded (`loads` of a tool's spec).
+    this.onToolsLoaded = undefined;
     // Set by the owner: `(sessionId, { agent, signal }) -> { mcpServers, env,
     // disallowedTools, launchArgs } | null`. Tools keep the current run's exact
     // owner and cancellation; launch settings stay stable for retained processes.
@@ -236,22 +238,34 @@ export class HarnessBridge {
       || Boolean(run && (!run.finished || run.handle.backgroundActive));
   }
 
+  /** A message waits for DSH's next turn, and it is one this harness is given. */
+  #queued(inbox) {
+    const [first] = inbox?.nextTurn ?? [];
+    return first !== undefined && (this.isPrompt ?? isPrompt)(first);
+  }
+
   yieldForInput(sessionId) {
     const run = this.#runs.get(sessionId);
-    if (!run || !this.agentOf(sessionId)?.inbox?.nextStep?.length) return;
+    const inbox = this.agentOf(sessionId)?.inbox;
+    if (!run || !(inbox?.nextStep?.length || this.#queued(inbox))) return;
     run.inputReady?.resolve();
     if (!run.finished && !run.foregroundActive) run.handle.yieldForInput?.();
   }
 
-  /** DSH has committed the reply. Wait here for native output or for DSH to admit human input. */
+  /**
+   * DSH has committed the reply. Wait here for native output or for DSH to admit human input, unless some is still to be sent.
+   * A queued message waits for the end of this turn, and background work may never end (a server): the turn, answered, ends for it.
+   * Only here: no step runs, so nothing is on its way to the harness whose answer the end would cut off.
+   */
   async waitForBackground(agent, signal) {
     const run = this.#runs.get(agent.id);
     const step = run?.backgroundStep;
     if (!step) return;
     try {
       while (!agent.inbox.nextStep.length) {
+        if (!step.unsent && this.#queued(agent.inbox)) run.handle.endAnswered?.();
         run.inputReady = deferred();
-        const resume = await withAbort(Promise.race([step.continuation, run.inputReady.promise]), signal);
+        const resume = step.unsent || await withAbort(Promise.race([step.continuation, run.inputReady.promise]), signal);
         signal.throwIfAborted();
         if (resume === undefined) continue; // an inbox entry may have been removed before DSH claimed it
         if (this.#lifetime.signal.aborted) return;
@@ -647,7 +661,9 @@ export function createHarnessAdapter(bridge) {
           }
           // The end of a goal round: the harness cannot call update_goal, so what it says of the goal is done here, before DSH sees the agent idle and starts another round.
           const goal = goalRound && calls === 0 ? { round: goalRound, text: finalText } : undefined;
-          if (event.continuation) run.backgroundStep = { continuation: event.continuation, goal, signal };
+          // Input the harness could not take while it worked is still ours to send, and its root is idle now: waitForBackground asks DSH
+          // for the step that sends it, instead of waiting for background work that may never end (a server).
+          if (event.continuation) run.backgroundStep = { continuation: event.continuation, goal, signal, unsent: Boolean(resumePending) };
           else if (goal) await bridge.onGoalReport?.(run.sessionId, goal.round.source, goalReportOf(goal.text));
           const nativeSubagents = await run.team?.checkpoint();
           yield {

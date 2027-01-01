@@ -222,6 +222,66 @@ test('background shell and Monitor let DSH commit the answer before their native
   }
 });
 
+// 2026-12-29: DSH ended its turn with the first answer, so Claude's answer to the queued message was never shown (45 times in three weeks of real use).
+test('a message Claude queued during its last answer is answered in the same DSH turn', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const native = nativeSession();
+  const handle = await start(native.session);
+  t.after(() => handle.close());
+  const seen = observe(handle);
+  await handle.pushUserMessage('And the hero?');
+  native.emit([say('The card is done.'), end]);
+  await flush();
+  const boundary = seen.events.find(event => event.type === 'step-end');
+  assert.ok(boundary?.continuation, 'the answer says that another one follows');
+  assert.equal(seen.events.some(event => event.type === 'turn-end'), false);
+
+  native.emit([{ kind: 'turn_active' }]);
+  assert.equal(await boundary.continuation, true);
+  native.emit([{ kind: 'user_message', inputId: native.inputs[0].inputId }, say('The hero is done too.'), end]);
+  await seen.done;
+  assert.deepEqual(seen.events.filter(event => event.type === 'text-delta').map(event => event.text), ['The card is done.', 'The hero is done too.']);
+  assert.deepEqual(seen.events.filter(event => event.type === 'turn-end').map(event => event.ok), [true]);
+});
+
+test('a turn that only background work holds can be ended for the next one, but not while a message waits for its answer', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const native = nativeSession();
+  const handle = await start(native.session);
+  t.after(() => handle.close());
+  const seen = observe(handle);
+  handle.endAnswered();
+  native.emit([shell, say('The server is up.'), end]);
+  native.session.deliver = async () => ({ landed: 'prompted', result: accepted }); // sent, and not taken up yet
+  await handle.pushUserMessage('Is it still up?');
+  handle.endAnswered();
+  await flush();
+  assert.equal(seen.events.some(event => event.type === 'turn-end'), false, 'neither a working turn nor one that owes an answer ends');
+});
+
+test('a harness that takes no message while it works is given none because a command runs in the background, and the turn still ends with the command', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const native = nativeSession();
+  const handle = await start(native.session, { queuesSteer: false, steering: false, ownTurns: false });
+  t.after(() => handle.close());
+  const seen = observe(handle);
+  native.emit([shell]);
+  assert.equal(await handle.pushUserMessage('And the hero?'), false);
+  assert.equal(native.inputs.length, 0);
+  native.emit([say('The server is up.'), end]);
+  await flush();
+  native.session.deliver = async (_text: string, options: any) => {
+    native.emit([], { kind: 'request', direction: 'toRuntime', body: { kind: 'steer', inputId: options.inputId } }); // it had just begun a turn of its own
+    return { landed: 'steered', result: accepted };
+  };
+  await handle.pushUserMessage('And the hero?');
+  native.emit([say('Done.'), end, { kind: 'task_ended', taskId: 'poll', status: 'completed' }]);
+  await flush();
+  t.mock.timers.tick(5000);
+  await seen.done;
+  assert.equal(seen.events.at(-1).ok, true);
+});
+
 test('owner input during an idle native background wait uses OAR delivery and keeps its admission receipt', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
   const native = nativeSession();

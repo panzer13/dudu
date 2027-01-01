@@ -54,6 +54,7 @@ private enum class ActivityEntry(val method: String, val list: String, val icon:
     }
 }
 
+/** What is running now (a scheduled task: switched on), never everything there has been. */
 private data class ActivitySummary(val count: Int, val running: Boolean = false)
 
 internal fun Session.teamParameters() = json("id" to id).apply {
@@ -68,22 +69,19 @@ internal fun List<JSONObject>.subagentMembers(sessionId: String) = filter {
 
 internal fun JSONObject.isLiveJob() = optString("status") in listOf("running", "stopping")
 
-private suspend fun ActivityEntry.read(session: Session, model: DuduViewModel): ActivitySummary {
-    val parameters = when (this) {
-        ActivityEntry.Team -> session.teamParameters()
-        ActivityEntry.Jobs -> json("id" to session.id)
-        ActivityEntry.Tasks -> json()
-    }
-    val answer = model.read(method, parameters)
+private fun ActivityEntry.parameters(session: Session) = when (this) {
+    ActivityEntry.Team -> session.teamParameters()
+    ActivityEntry.Jobs -> json("id" to session.id)
+    ActivityEntry.Tasks -> json()
+}
+
+private fun ActivityEntry.summary(answer: JSONObject, session: Session): ActivitySummary {
     if (this == ActivityEntry.Tasks && answer.optString("outcome") != "success") throw ApiFailure("PROTOCOL_ERROR")
     val rows = answer.getJSONArray(list).objects()
     return when (this) {
-        ActivityEntry.Team -> {
-            val subagents = rows.subagentMembers(session.id)
-            ActivitySummary(subagents.size, subagents.any { it.subagentRunning() })
-        }
-        ActivityEntry.Jobs -> ActivitySummary(rows.size, rows.any { it.isLiveJob() })
-        ActivityEntry.Tasks -> ActivitySummary(rows.count { taskBelongsToSession(it, session.id) })
+        ActivityEntry.Team -> rows.subagentMembers(session.id).count { it.subagentRunning() }.let { ActivitySummary(it, it > 0) }
+        ActivityEntry.Jobs -> rows.count { it.isLiveJob() }.let { ActivitySummary(it, it > 0) }
+        ActivityEntry.Tasks -> ActivitySummary(rows.count { it.optString("status") == "active" && taskBelongsToSession(it, session.id) })
     }
 }
 
@@ -91,7 +89,12 @@ private suspend fun ActivityEntry.read(session: Session, model: DuduViewModel): 
 internal fun SessionActivityMenu(session: Session?, connected: Boolean, model: DuduViewModel, computerId: String) {
     var expanded by remember(session?.id) { mutableStateOf(false) }
     val summaries = remember(computerId, session?.id) {
-        mutableStateMapOf<ActivityEntry, ActivitySummary>()
+        mutableStateMapOf<ActivityEntry, ActivitySummary>().apply {
+            if (session != null) ActivityEntry.entries.forEach { entry ->
+                model.lastActivity(entry.method, entry.parameters(session))
+                    ?.let { runCatching { entry.summary(it, session) }.getOrNull() }?.let { put(entry, it) }
+            }
+        }
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(expanded, session?.watchId, connected, model.connectionRevision, lifecycle) {
@@ -101,7 +104,7 @@ internal fun SessionActivityMenu(session: Session?, connected: Boolean, model: D
                 launch {
                     try {
                         while (true) {
-                            summaries[entry] = entry.read(session, model)
+                            summaries[entry] = entry.summary(model.readActivity(entry.method, entry.parameters(session)), session)
                             if (entry == ActivityEntry.Tasks) return@launch
                             delay(3000)
                         }
@@ -132,7 +135,8 @@ internal fun SessionActivityMenu(session: Session?, connected: Boolean, model: D
                     },
                     trailingIcon = {
                         Box(Modifier.widthIn(min = 20.dp), contentAlignment = Alignment.CenterEnd) {
-                            Text((summary?.count ?: 0).toString(), color = chatTertiary(), fontSize = 13.sp,
+                            // No number until the computer has said it once: a 0 would say that nothing runs.
+                            if (summary != null) Text(summary.count.toString(), color = chatTertiary(), fontSize = 13.sp,
                                 style = TextStyle(fontFeatureSettings = "tnum"))
                         }
                     },

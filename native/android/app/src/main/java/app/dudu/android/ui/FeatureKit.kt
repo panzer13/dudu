@@ -95,6 +95,8 @@ fun rememberActions(): Actions {
 private val LocalSheet = staticCompositionLocalOf { false }
 private val LocalSheetColor = staticCompositionLocalOf { Color.Unspecified }
 val LocalSheetHeight = staticCompositionLocalOf<(Int) -> Unit> { {} }
+/** The folded rows that are open in the sheet: they stay open while one of its rows is looked at and closed again. */
+val LocalSheetFolds = staticCompositionLocalOf<MutableState<Set<String>>?> { null }
 private class SheetDismissGuard { var blocked by mutableStateOf(false) }
 private val LocalSheetDismissGuard = staticCompositionLocalOf<SheetDismissGuard?> { null }
 
@@ -247,6 +249,18 @@ fun Section(title: String, top: Int = 20) {
 fun InsetCard(modifier: Modifier = Modifier, radius: Int = 22, content: @Composable ColumnScope.() -> Unit) {
     Surface(modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.surface,
         shape = RoundedCornerShape(radius.dp)) { Column(content = content) }
+}
+
+/** Rows a sheet folds away, as one row that opens them, the iPhone's `SheetFoldRow`: 已结束 in 定时任务, 子智能体 and 后台任务. */
+@Composable
+fun SheetFoldRow(title: String, icon: Int, count: Int, open: Boolean, modifier: Modifier = Modifier, toggle: () -> Unit) {
+    InsetCard(modifier) {
+        Line(title, leading = { Glyph(icon, size = 18, tint = MaterialTheme.colorScheme.onSurfaceVariant) },
+            minHeight = 52, action = toggle, trailing = {
+                Text(count.toString(), fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Glyph(if (open) DuduGlyphs.down else DuduGlyphs.right, size = 16)
+            })
+    }
 }
 
 /** One row of a white card made of several lazy items; the hairline after it starts `dividerStart` dp from the card's left edge (after the picture, where the words start) and stops `dividerEnd` dp before its right edge. */

@@ -75,6 +75,8 @@ struct ConversationHistoryView<Content: View>: View {
     let isCovered: Bool
     let earlierBoundary: Double?
     let loadingEarlier: Bool
+    /// Whether earlier messages will come in above the ones here (`ChatReadingPolicy.hasEarlier`).
+    var hasEarlier = false
     var presentationRequest: UUID?
     var onPresentationLayout: (UUID) -> Void = { _ in }
     @Binding var followsLatest: Bool
@@ -234,6 +236,7 @@ struct ConversationHistoryView<Content: View>: View {
         }
         .chatBehaviorProbeScroll()
         .onChange(of: pageRow) { _, row in scroll.readingPosition.pageRow = row }
+        .onChange(of: hasEarlier, initial: true) { _, value in scroll.readingPosition.hasEarlier = value }
         .onChange(of: jumpToken) { _, _ in jumpToLatest() }
         // OpenClaw `ChatView`: keyboard avoidance moves only the safe area; the reading position measures after it.
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { _ in

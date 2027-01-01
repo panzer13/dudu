@@ -102,7 +102,7 @@ export function createAssistantCapabilities({ assistant, assignment, issues, das
       'assistant/settings': `Read or change Dudu settings, saved views and display preferences. Only change what the owner requested. needsYouColor choices: ${NEEDS_YOU_COLORS.map(({ color }) => color).join(', ')}. Model/permission defaults use assistant/conversation-settings, folder changes use assistant/folder.`,
       'assistant/folder': 'Change or move Dudu’s project folder on the owner request. A busy conversation refuses; do not edit settings files instead.',
       'connectors/authorize': 'Start the existing service sign-in for the owner. Authentication or consent that needs the owner remains in its official sign-in flow.',
-      'collectors/update': 'Update a collector, including notify, name, prompt, connector and frequency. Collection still only collects; never add triage or automatic issue creation.',
+      'collectors/update': 'Update a collector, including notify, name, prompt, connector, frequency and the pre-check command. Collection still only collects; never add triage or automatic issue creation.',
       'memory/forget': legacy.get('memory_forget')?.description,
     }[path] ?? `The settings interface's ${path} operation. Only make the changes the owner requests.`,
     path === 'memory/forget' ? useTool('memory_forget') : (args) => assistant.execute?.(path, args) ?? unavailable());

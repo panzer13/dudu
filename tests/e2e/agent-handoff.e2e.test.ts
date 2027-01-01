@@ -53,6 +53,8 @@ async function switchTo(page: Page, id: number, agent: string) {
   await model.click();
   const effort = picker.getByRole('menuitemradio').first();
   if (await effort.count()) await effort.click();
+  // a conversation that already ran is handed over only after the person confirms it
+  await page.getByRole('dialog', { name: 'Switch agent', exact: true }).getByRole('button', { name: 'Confirm', exact: true }).click();
   await toast(page, `Assigned to ${agent}`).waitFor();
 }
 async function say(id: number, text: string, api: string | undefined) {
@@ -133,6 +135,7 @@ test('Claude → ChatGPT → Claude → DeepSeek → ChatGPT in one conversation
   await page.evaluate(() => localStorage.setItem('dudu.issues.layout.v1', 'chat'));
   await page.reload();
   await page.getByRole('button', { name: 'Dudu' }).first().click({ timeout: 60_000 });
+  await page.locator('.dudu-conversation-row').and(page.getByTitle(issue.title)).click(); // the layout opens on Dudu's own conversation
   const rows = async () => (await page.getByRole('note').evaluateAll((nodes) => nodes.map((node) => node.getAttribute('aria-label') ?? ''))).filter((label) => label.startsWith('Context handoff'));
   await until('a row above each of the four messages that carried a handoff', async () => (await rows()).length === 4);
   assert.deepEqual((await rows()).filter((label) => label.startsWith('Context handoff pending')), [], 'nothing is pending after a message');

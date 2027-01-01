@@ -1,8 +1,11 @@
 // What the Collector widget reads and does (host/assistant/inbox/api.mjs and the owner's marks in inbox/store.mjs): the two tabs, the filter,
 // marking handled and restoring (one record or several), sharing records to an issue or to the session of one, and the record that became an issue.
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
-import { createInboxApi } from '../host/assistant/inbox/api.mjs';
+import { createInboxApi, sessionMessage } from '../host/assistant/inbox/api.mjs';
 import { normalizeRecords } from '../host/assistant/inbox/records.mjs';
 import { createIssues } from '../host/assistant/issues/index.mjs';
 import { DatabaseSync } from 'node:sqlite';
@@ -48,6 +51,27 @@ test('inbox read migration establishes one historical content baseline for every
     assert.equal(db.prepare('SELECT revision > read_revision AS unread FROM inbox_records WHERE id = 3').get().unread, 1,
       'opening the database again must not reapply the historical baseline to new content');
   } finally { db.close(); }
+});
+
+// 2026-12-23: the column and the table were first added to a step that every released store had already run, so no collector could finish on them.
+test('a store of the release before the pre-check gets its table and column when it is opened, and its collectors can finish', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dudu-inbox-probes-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'issues.db');
+  createIssues({ file }).close();
+  const db = new DatabaseSync(file);
+  db.exec('DROP TABLE probe_state; ALTER TABLE collect_runs DROP COLUMN skipped; ');
+  const version = db.prepare('PRAGMA user_version').get()?.user_version;
+  db.close();
+  const issues = createIssues({ file });
+  t.after(() => issues.close());
+  const { inbox } = issues;
+  inbox.finishRun(inbox.startRun('lark', 100), { ok: true });
+  inbox.keepProbe('lark', 'node x', { hash: 'h', output: 'a' });
+  inbox.finishRun(inbox.startRun('lark', 200), { ok: true, skipped: true });
+  assert.equal(inbox.lastGood('lark').startedAt, 100, 'a skipped run does not move where the next collection reads from');
+  assert.deepEqual(inbox.probeState('lark', 'node x'), { hash: 'h', output: 'a' });
+  assert.equal(issues.export().version, version, 'the version stays, so that the release before still opens the store');
 });
 
 test('more context for a record starts at once and runs in the background: the record says it is being completed, then it has grown, or says why it could not', async (t) => {
@@ -307,4 +331,17 @@ test('a removed collector takes with it what the owner never dealt with; what th
   assert.deepEqual(ids(api.execute('list', { tab: 'done' })).sort(), ['来信 handled', '来信 linked']);
   assert.equal(inbox.dropUntouched('mail'), 0, 'a second time changes nothing');
   assert.equal(inbox.dropUntouched('nothing'), 0);
+});
+
+test('a conversation shared to a session carries its newest three messages whole; any other record is sent as it is', () => {
+  const talk = ['11-20 09:00 Alice：第一条', '11-20 09:05 Bob：第二条\n第二行', '11-20 09:10 Alice：第三条', '11-21 10:30 Bob：第四条\n第二行\n\n第四行'].join('\n');
+  const record = { id: 7, ref: 'r7', title: 'Bob', sourceId: 'thread:1', from: 'Bob', at: NOW, text: talk, context: [] };
+  const sent = sessionMessage([record], () => '飞书');
+  assert.ok(!sent.includes('第一条'), 'the fourth message back is left out');
+  assert.ok(sent.includes('11-20 09:05 Bob：第二条\n第二行\n11-20 09:10 Alice：第三条\n11-21 10:30 Bob：第四条\n第二行\n\n第四行'), 'three messages, whole, in the record\'s lines');
+  assert.match(sent, /发送人：Bob\n时间：2026-11-21 10:30/u, 'the sender and the time are the newest message\'s');
+  const long = `${'长'.repeat(5000)}`;
+  assert.ok(sessionMessage([{ ...record, text: `11-21 10:30 Bob：${long}` }], () => '飞书').includes(long), 'nothing is cut');
+  const mail = sessionMessage([{ id: 8, title: '信', sourceId: 'mail:1', text: '甲\n乙', context: [] }], () => '邮箱');
+  assert.ok(mail.endsWith('甲\n乙'));
 });

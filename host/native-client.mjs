@@ -11,7 +11,6 @@
 const VERSION = /^[0-9A-Za-z][0-9A-Za-z.+_-]{0,31}$/u;
 const BUILD = /^[0-9]{1,9}$/u;
 const CAPABILITY = /^[a-z0-9][a-z0-9._-]{0,47}$/u;
-const MAX_CAPABILITIES = 32;
 
 const isRecord = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 
@@ -22,7 +21,7 @@ export function cleanClient(body, platform = null) {
   const version = typeof app.version === 'string' && VERSION.test(app.version) ? app.version : undefined;
   const build = ['string', 'number'].includes(typeof app.build) && BUILD.test(String(app.build)) ? String(app.build) : undefined;
   const asked = isRecord(body) && Array.isArray(body.capabilities) ? body.capabilities : [];
-  const capabilities = [...new Set(asked.filter((name) => typeof name === 'string' && CAPABILITY.test(name)))].sort().slice(0, MAX_CAPABILITIES);
+  const capabilities = [...new Set(asked.filter((name) => typeof name === 'string' && CAPABILITY.test(name)))].sort();
   return { platform: declared, ...(version ? { version } : {}), ...(build ? { build } : {}), capabilities };
 }
 

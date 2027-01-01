@@ -443,6 +443,7 @@ struct ChatView: View {
                 canLoadAttachments: canLoadAttachments, keyboardVisible: keyboardVisible,
                 isCovered: historyIsCovered, earlierBoundary: canPage ? store.earlierHistoryBoundary : nil,
                 loadingEarlier: historyRequestID != nil,
+                hasEarlier: store.transcript?.hasMore == true && (store.transcript?.beforeSeq ?? 0) > 0,
                 presentationRequest: presentationRequest,
                 onPresentationLayout: schedulePreparedPresentation,
                 followsLatest: $followsLatestMessage,

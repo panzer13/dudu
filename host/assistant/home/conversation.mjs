@@ -149,7 +149,7 @@ export function createConversation({ ctx, assistant, issues, assignment, dashboa
       if (!exec || exec.agent?.session?.id !== record.sessionId || !admitsConversationTool(ctx.tools, { ...exec, name })) throw new Error('DSH connectors run only inside the assistant conversation.');
       const result = await invocation.run({ ...exec, native: name }, () => executeNativeTool(ctx.tools, {
         name, arguments: args, agent: exec.agent, callId: `${exec.callId}:connector`,
-        rootCallId: exec.rootCallId ?? exec.callId, parent: exec.token, signal: signal ?? exec.signal, toolSet: exec.toolSet, toolStep: exec.toolStep,
+        rootCallId: exec.rootCallId ?? exec.callId, parent: exec.token, signal: signal ?? exec.signal, toolStep: exec.toolStep,
       }));
       if (result.isError) throw new Error(words(result.content));
       return words(result.content);

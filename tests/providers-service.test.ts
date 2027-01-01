@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { createProviders } from '../host/providers/index.mjs';
 import { AsyncQueue } from '../host/providers/async.mjs';
 import { CodexNormalizer } from '../host/providers/drivers/codex.mjs';
+import { loadedTools } from '../host/providers/drivers/claude-tools.mjs';
 import { startOarRun } from '../host/providers/oar.mjs';
 import { sessionActivityProjection as projection } from '../host/assistant/sessions/activity-projection.mjs';
 
@@ -229,6 +230,53 @@ test('host-served MCP tools are executable before the first step and follow the 
   assert.equal(agent.tools.has(name), false);
 });
 
+// DSH fixes a step's tools before the model answers: a tool registered when it is called is stored as `unknown tool`.
+test('the tools a harness loads, called before or always has are there before the step that calls them', async (t) => {
+  const { host, provider, providers, folder } = await setup(t);
+  const prepare = (driver: any) => Object.assign(driver, {
+    tools: [{ name: 'ToolSearch', loads: loadedTools }], fallbackTool: (name: string) => ({ name }), knowsTool: (name: string) => name === 'ToolSearch',
+  });
+  const driver = prepare(provider.created[0]);
+  const native = new AsyncQueue();
+  driver.start = async () => ({ nativeSessionId: 'native', events: { async *[Symbol.asyncIterator]() { for (;;) { const next = await native.next(); if (next.done) return; yield next.value; } } }, async close() { native.close(); } });
+  const agent = host.addAgent('s1', 'fake');
+  host.emit('agent/created', { agent });
+  const user = { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'work' }] };
+  const step = (messages: any[]) => Array.fromAsync(host.adapters.get('fake').stream({ sessionId: 's1', messages }) as AsyncIterable<unknown>);
+  const call = (id: string, name: string) => { native.push({ type: 'tool-call', id, name, input: {} }); native.push({ type: 'step-end', reason: 'tool-calls' }); };
+
+  call('c1', 'ToolSearch');
+  await step([user]);
+  const found = '{"type":"tool_reference","tool_name":"mcp__a__read"}\n{"type":"tool_reference","tool_name":"mcp__a__write"}';
+  native.push({ type: 'tool-result', id: 'c1', output: found });
+  await agent.tools.get('ToolSearch').execute({}, { callId: 'c1', agent });
+  assert.deepEqual([...agent.tools.keys()], ['ToolSearch', 'mcp__a__read', 'mcp__a__write'], 'what a search loaded is there when its result is');
+
+  const said = (provider: string, id: string, name: string) => ({ type: 'assistant/message', data: { message: { role: 'assistant', source: { provider }, content: [{ type: 'tool-call', id, name, arguments: '{}' }] } } });
+  call('c2', 'mcp__b__start');
+  await step([user, { role: 'assistant', source: { kind: 'model', provider: 'fake', model: 'm' }, content: [{ type: 'tool-call', id: 'c1', name: 'ToolSearch', arguments: '{}' }] }, { role: 'tool', source: { kind: 'tool', callId: 'c1' }, content: [{ type: 'text', text: found }] }]);
+  assert.ok(agent.tools.has('mcp__b__start'), 'one that nothing announced is there from the next call on');
+  await providers.close();
+  assert.equal(agent.tools.size, 0);
+
+  const later = fakeHost();
+  const again = fakeProvider();
+  const create = again.create.bind(again);
+  again.create = (options: any) => prepare(create(options));
+  const restarted = await createProviders({ host: later, providers: [again], folder, log: { warn() {} } });
+  t.after(() => restarted.close());
+  const fresh = later.addAgent('s2', 'fake');
+  later.emit('agent/created', { agent: fresh });
+  assert.deepEqual([...fresh.tools.keys()], ['ToolSearch', 'mcp__b__start'], 'and in a new session after a restart');
+  const restored = later.addAgent('s1', 'fake');
+  restored.session.snapshotEvents = () => [
+    said('fake', 'c1', 'ToolSearch'), { type: 'tool/result', data: { message: { toolCallId: 'c1', isError: false, content: [{ type: 'text', text: found }] } } },
+    said('fake', 'c3', 'mcp__c__used'), said('deepseek-official', 'c4', 'bash'),
+  ] as any;
+  later.emit('agent/created', { agent: restored });
+  assert.deepEqual([...restored.tools.keys()].sort(), ['ToolSearch', 'mcp__a__read', 'mcp__a__write', 'mcp__b__start', 'mcp__c__used'], 'a restored session has what this harness used, not what another provider did');
+});
+
 test('only a harness agent shadows compact, and changing its provider removes the scoped command', async (t) => {
   const { host, providers } = await setup(t);
   const agent = host.addAgent('compact-session', 'fake');
@@ -285,7 +333,7 @@ test('DSH commits a Markdown image reply before waiting for native work or next-
   const flush = () => new Promise<void>(resolve => setImmediate(resolve));
   const user = (id: string, text: string) => ({ id, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] });
   const reply = 'Monitoring.\n\n![Report](/fixture/report.png)';
-  for (const timing of ['before-root-end', 'after-root-end', 'native-follow-up', 'stop-while-waiting']) {
+  for (const timing of ['before-root-end', 'after-root-end', 'native-follow-up', 'stop-while-waiting', 'queued-while-working', 'queued-while-waiting']) {
     const folder = await mkdtemp(join(tmpdir(), 'dudu-background-input-'));
     t.after(() => rm(folder, { recursive: true, force: true }));
     const host = fakeHost();
@@ -299,6 +347,11 @@ test('DSH commits a Markdown image reply before waiting for native work or next-
       });
     };
     agent.inject = enqueue;
+    const queued = user('queued', 'A later turn.');
+    const queue = () => {
+      agent.inbox.nextTurn.push(queued);
+      host.emit('session/event', agent.session, { type: 'agent/inbox/spliced', data: { target: 'next-turn', inserted: [queued] } });
+    };
     const controller = new AbortController();
     const { signal } = controller;
     const original = user('first', 'Start monitoring.');
@@ -355,6 +408,7 @@ test('DSH commits a Markdown image reply before waiting for native work or next-
       firstFinished = true;
     })();
     if (timing === 'before-root-end') enqueue(followup, another);
+    if (timing === 'queued-while-working') queue();
     emit([{ kind: 'turn_ended', outcome: { kind: 'completed' } }]);
     await flush();
     assert.equal(disposed, 0);
@@ -380,13 +434,33 @@ test('DSH commits a Markdown image reply before waiting for native work or next-
     if (timing !== 'before-root-end') {
       let closed = false;
       const stopping = host.serial('agent/turn-stopping', { agent, signal }).finally(() => { closed = true; });
-      const queued = user('queued', 'A later turn.');
-      agent.inbox.nextTurn.push(queued);
-      host.emit('session/event', agent.session, {
-        type: 'agent/inbox/spliced', data: { target: 'next-turn', inserted: [queued] },
-      });
+      if (timing.startsWith('queued')) {
+        // DSH's default for Enter: the message waits for the end of the turn, which a server that never ends would hold for good (0.7.2).
+        if (timing === 'queued-while-waiting') {
+          await flush();
+          assert.equal(closed, false);
+          queue();
+        }
+        await stopping;
+        assert.deepEqual([aborted, disposed, agent.inbox.nextStep.length], [0, 0, 0], 'the answered turn ends as completed; the task goes on');
+        agent.inbox.nextTurn.length = 0;
+        events.push({ type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } }, { type: 'turn/start', data: { turn: 2 } }, { type: 'user/message', data: queued });
+        const answers: any[] = [];
+        const second = (async () => {
+          for await (const chunk of adapter.stream({ sessionId: agent.id, messages: [original, answer, queued], signal: new AbortController().signal })) answers.push(chunk);
+        })();
+        while (!delivered.length) await flush();
+        emit([{ kind: 'text_delta', text: 'It still runs.' }, final]);
+        await second;
+        assert.equal(answers.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text).join(''), 'It still runs.');
+        assert.deepEqual([delivered.length, disposed], [1, 0], 'the same process takes the message, once');
+        assert.ok(delivered[0].endsWith(queued.content[0].text));
+        assert.equal(providers.backgroundOnly(agent.id), true);
+        await providers.close();
+        continue;
+      }
       await flush();
-      assert.equal(closed, false, 'queued input still waits while the task runs');
+      assert.equal(closed, false);
       if (timing === 'stop-while-waiting') {
         controller.abort();
         await assert.rejects(stopping, { name: 'AbortError' });

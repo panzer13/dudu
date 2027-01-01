@@ -20,10 +20,10 @@ sessions. On Windows, automatic Claude discovery skips the desktop app's
 
 ## Source of truth and build
 
-- `package.json` depends on the exact official **0.120.0** release and
+- `package.json` depends on the exact official **0.159.1** release and
   `signal-exit@4.1.0`. The root lockfile pins their npm archives and transitive
-  dependencies. npm installs this OAR under `packages/oar-adapter/node_modules/` (its `js-yaml@3.15.2` differs from the
-  repository's own), which is where `build.mjs` resolves it from.
+  dependencies. `build.mjs` resolves OAR from this package, wherever npm put it: since 0.159.1 in the root `node_modules/`, before under
+  `packages/oar-adapter/node_modules/`. A copy left there by an older install would win; `npm install` removes it.
 - `upstream.json` records the original archive, integrity, source-tree checksum,
   and each patch's input/output file checksums. `patches/` contains the complete
   local changes; no full upstream source tree is maintained in this repository.
@@ -56,7 +56,7 @@ graphs of the runtimes the main entry exports in one file (`providers/oar-runtim
 notice identifying the adapter version, OAR's notice for the brand marks inside its runtimes, and licenses of dependencies actually bundled.
 
 The previous `0.75.0-dudu.2` full vendor copy has been replaced by the official
-0.92.0 release plus six compatibility patches (2026-11-07), moved to 0.105.0 on 2026-11-14 and to 0.120.0 on 2026-11-19 (see the two "Upgrade to" sections below). Native compaction and native
+0.92.0 release plus six compatibility patches (2026-11-07), moved to 0.105.0 on 2026-11-14, to 0.120.0 on 2026-11-19 and to 0.159.1 on 2026-12-28 (see the "Upgrade to" sections below). Native compaction and native
 single-task stopping now use upstream implementations. The remaining patches
 are grouped by implementation area because several features share session modules:
 
@@ -66,16 +66,18 @@ are grouped by implementation area because several features share session module
 | `claude-defaults.patch` | Native model, effort and permission configuration |
 | `claude-session.patch` | Opening cancellation, private background controls and compact-specific command provenance |
 | `codex-subagents.patch` | Native v1/v2 child ownership and resume attribution |
-| `codex-session.patch` | Native background terminals alongside official child stopping |
+| `codex-session.patch` | Native background terminals alongside official child stopping; the host's access mode on a resumed thread |
 | `process-ownership.patch` | Exit/signal cleanup and idle hook removal |
 | `crash-recovery.patch` | Private Claude process identities and verified orphan recovery before resume |
 | `model-listing-sessions.patch` | Delete Kimi model probes and keep CodeBuddy model probes in memory |
 | `codex-history.patch` | Codex `injectHistory(items)`: `thread/inject_items`, for T3 Code-style context handoffs (2026-12-09) |
+| `acp-opening.patch` | Cancel an ACP opening; `processId()`, the process an ACP session runs, so the host can end one background command of Antigravity; `stopTerminalTasks`, a `stopTask` for the background commands that run in OAR's own terminals (Grok) (2026-12-29) |
+| `codebuddy-terminal.patch` | CodeBuddy's commands are whole command lines: run through a shell, and ended by a stop (2026-12-28) |
 
 ## Upstream provenance
 
-The baseline is the published `@botiverse/oar@0.120.0` npm package from
-https://registry.npmjs.org/@botiverse/oar/-/oar-0.120.0.tgz.
+The baseline is the published `@botiverse/oar@0.159.1` npm package from
+https://registry.npmjs.org/@botiverse/oar/-/oar-0.159.1.tgz.
 The upstream project is https://github.com/botiverse/oar, package directory
 `packages/oar`, licensed under Apache-2.0. Its original `LICENSE`, README,
 runtime modules, declarations and brand notices are preserved in the generated
@@ -84,7 +86,7 @@ copy. The official installed package remains unchanged, including its manifest.
 The original npm archive's integrity is:
 
 ```
-sha512-QcYXeNh6EJWJ48aR8hZLnrrANinodI5h1I6HNSbXaEfOiEzitsTC4XWQr6sRYGUWATtzhDKItferbYeeifGVOA==
+sha512-K9hp472X4EinYFmSOAC6eWVCw7VfR9XspUBnwSWauFkzdrhk7Sm2JXothH/aU3CkWA/wT9CQzq5tAeOkiCrekA==
 ```
 
 The installed source-tree checksum excludes source maps and `node_modules`;
@@ -151,6 +153,15 @@ silently approving it. Dudu supplies this option for Claude and no longer uses
 upstream's implicit `--dangerously-skip-permissions` for normal workspace
 sessions. Explicit read-only still removes writing tools; explicit full access
 uses `bypassPermissions`.
+
+In `bypassPermissions` Claude still asks about its own safety checks
+(`decision_reason_type: "safetyCheck"`: a command it cannot parse the way the
+shell does, an `rm` on a variable that may be empty). With `userQuestions:
+'host'` that request reaches OAR, which would deny it; the patched session
+allows it with the unchanged input, because full access means nothing asks. A
+request from the user's own ask rule or hook (`rule`, `hook`,
+`matched_ask_rule`, `hook_asked`) is still denied, and so is every request in
+the other modes.
 
 Focused verification uses the real installed Claude CLI and OAR in isolated
 homes with a scripted model. The native init frame reports `permissionMode:
@@ -284,7 +295,7 @@ Upstream's own `compaction.js` and the Pi runtime are the same as in 0.92.0.
 
 ## Upgrade to 0.120.0 (2026-11-19)
 
-The archive integrity above is the registry's and the lockfile's. 0.120.0 has 15 runtimes (Devin and Factory Droid are new since 0.105.0). The lockfile changed
+0.120.0 has 15 runtimes (Devin and Factory Droid are new since 0.105.0). The lockfile changed
 only in OAR's own dependency tree: OAR itself (now nested under this package's `node_modules`), Pi's SDK packages 1.5.0 → 1.5.2 (the Pi bundle carries 1.5.2),
 the new `gray-matter` and `js-yaml@3.15.2`, and `lovely-mermaid` in place of `grok-mermaid` under Pi's coding agent.
 
@@ -310,6 +321,34 @@ recovery (searched in the official `dist`). `claude-session`, `codex-subagents`,
 
 The main entry also exports the nine other process runtimes and `classifyTool` from this version on (see the top of this file).
 
+## Upgrade to 0.159.1 (2026-12-28)
+
+The reason was `SessionOptions.userQuestions: "host"` with `session.answerQuestion`: Claude (from 2.1.274) can ask its person with its own tool and gets the
+answer back. The archive integrity above is the registry's and the lockfile's. The lockfile changed in OAR's own tree: OAR in the root `node_modules`, Pi's SDK
+packages 1.5.2 → 1.9.1, the new `jsonc-parser` and the optional `@botiverse/bottega`.
+
+All twelve patches are kept and were placed again on the new files, in the order of `upstream.json`:
+
+- `session-controls`: upstream has a `configure` of its own now (model and effort only). Ours, which also refuses a changed folder, permission or tool
+  exclusion, is spread after it. Our typing of `configure` and the change to the seal are dropped: upstream has both.
+- `claude-defaults`: `claudePermissionArgs` takes `userQuestions` and leaves `--permission-prompts none` out with it; `dontAsk` with questions is refused.
+- `claude-session`: upstream confirms a resumed session's id with `get_status`. A plain resume goes on when an old Claude answers that with an error; a fork, a
+  timeout and a wrong id still fail.
+- `codex-subagents`: on upstream's `nextSubagents`; a task's update is no longer sent twice.
+- `codex-session`: ours after upstream's `configure`, and one fix. Codex restores the access mode a thread was saved with unless `thread/resume` carries
+  `sandbox`, and OAR leaves that out when the host gives its own `-c sandbox_mode`. A conversation made read-only while its process was gone therefore went on
+  with full access (also on 0.120.0). The patch says the host's mode in `thread/resume`; `tests/oar-driver.test.ts` holds it.
+- The other patches are the same changes at new places.
+
+A thirteenth, `codebuddy-terminal`, was added the same day: upstream's own `terminalShellCommand` for CodeBuddy (every command failed with `spawn … ENOENT`), and
+`endTurnProcessesOnAbort` no longer refused for it (checked with 2.192.0: the stopped turn's command ends and the session goes on).
+
+What the host had to change: Pi's runtime for a command takes only the executable installation (it took only its bundled SDK before); every session has a
+`configure` now, so the host uses it only for the two with our controls; `jsonc-parser` is bundled from its ES module, because esbuild does not see the files its UMD
+`main` requires (`scripts/package-desktop.mjs` now fails on any such file).
+
+Checked with the installed or a scratch-installed CLI of each harness: see `docs/providers.md`.
+
 ## Maintaining patches and upgrading
 
 Keep host-specific behavior in the host adapter. Use OAR public methods whenever
@@ -324,6 +363,9 @@ ownership behavior. Recreate the remaining diffs against the new official files,
 and update `upstream.json` with the new tree checksum and exact before/after file
 hashes. Never make the builder ignore mismatches or apply fuzzy patches to get an
 upgrade through.
+
+Unit tests with stand-ins do not show everything: in the 0.159.1 upgrade Pi (a changed contract) and OpenCode (a file missing from the bundle) were broken with every
+test green. Run a real turn, a resume and a stop with each harness, from the packaged plugin.
 
 The focused adapter tests verify reproducibility, cache repair, dependency
 immutability, version/checksum refusal and patch drift. Run the directly affected

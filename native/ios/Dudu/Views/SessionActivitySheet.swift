@@ -1,14 +1,16 @@
 import SwiftUI
 
 /// Approved 2026-11-12: two independent sheets, white 22pt cards and the existing native Menu entrance.
+/// Only what is going on is listed; the rest is folded into rows that stay closed until they are tapped (owner, 2026-12-23: 「不活跃的应该折叠起来」; `.local/designs/activity-fold-2026-12-23/`).
 struct SessionActivitySheet: View {
     let request: SessionActivityRequest
     @ObservedObject var store: DuduStore
     let onOpenChild: (SessionSummary) -> Void
-    @StateObject private var model = SessionActivityModel()
+    @StateObject private var model: SessionActivityModel
     @State private var selectedJobID: String?
     @State private var expandedTaskID: String?
-    @State private var teamContentHeight: CGFloat = 300
+    @State private var openFolds: Set<Fold> = []
+    @State private var contentHeight: CGFloat = 300
     /// The height follows the content (a folded row opening, members arriving); the selection moves with it, or the sheet would lose its detent.
     @State private var detent: PresentationDetent = .height(330)
     @Environment(\.dismiss) private var dismiss
@@ -16,6 +18,15 @@ struct SessionActivitySheet: View {
     #if DEBUG && targetEnvironment(simulator)
     @State private var reviewStopped = false
     #endif
+
+    init(request: SessionActivityRequest, store: DuduStore, onOpenChild: @escaping (SessionSummary) -> Void) {
+        self.request = request
+        self.store = store
+        self.onOpenChild = onOpenChild
+        _model = StateObject(wrappedValue: SessionActivityModel(computerID: request.computerID, sessionID: request.session.id))
+    }
+
+    private enum Fold { case ended, pendingTasks, completedTasks }
 
     private struct Reading: Equatable {
         let connection: Int?
@@ -30,31 +41,32 @@ struct SessionActivitySheet: View {
 
     private var sheetHeight: CGFloat {
         if selectedJobID != nil { return 600 }
-        let rows: CGFloat = 58
-        if request.panel == .jobs { return min(600, max(260, 130 + CGFloat(model.jobs.count) * rows)) }
-        return min(600, max(200, 106 + teamContentHeight))
+        return min(600, max(request.panel == .jobs ? 260 : 200, 106 + contentHeight))
+    }
+
+    /// How many run, as the menu says it.
+    private var runningSubagents: Int? {
+        guard request.panel == .team, let count = model.subagents?.filter(\.isRunning).count, count > 0 else { return nil }
+        return count
     }
 
     var body: some View {
         QuickSheetPage(
             title: request.panel.title,
-            count: request.panel == .team ? model.subagents?.count : nil,
+            count: runningSubagents,
             onBack: selectedJobID == nil ? nil : { selectedJobID = nil },
             onClose: { dismiss() },
             centersTitle: true,
             loading: request.panel == .jobs && selectedJobID == nil && !model.hasJobs,
             actions: {}, filters: {}
         ) {
-            if request.panel == .team {
-                VStack(spacing: 22) {
-                    teamList
-                }
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { teamContentHeight = $0 }
-            } else {
-                VStack(alignment: .leading, spacing: 22) {
-                    if let job { jobDetail(job) }
-                    else { jobsList }
-                }
+            Group {
+                if request.panel == .team { teamList }
+                else if let job { jobDetail(job) }
+                else { jobsList }
+            }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                if selectedJobID == nil { contentHeight = height }
             }
         } footer: {}
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -72,6 +84,8 @@ struct SessionActivitySheet: View {
         }
         .accessibilityIdentifier("session.activity.\(request.panel.rawValue)")
         #if DEBUG && targetEnvironment(simulator)
+        // The simulator has no finger: this does what a tap on the 已结束 row does.
+        .onAppear { if ProcessInfo.processInfo.arguments.contains("-dudu-review-activity-ended") { openFolds = [.ended] } }
         .task(id: model.jobs.first?.id) {
             let args = ProcessInfo.processInfo.arguments
             guard args.contains("-dudu-ui-review"),
@@ -94,31 +108,46 @@ struct SessionActivitySheet: View {
     private var teamList: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let members = model.subagents {
+                let current = members.filter(\.isCurrent)
+                // The computer lists the first started first; of the ended ones the latest are looked for.
+                let ended = Array(members.filter { !$0.isCurrent }.reversed())
                 if members.isEmpty { emptyTeamCard("暂无子智能体") }
-                else { teamCard(members) }
+                if !current.isEmpty { teamCard(current) }
+                folded(.ended, icon: .check, title: "已结束", count: ended.count, first: current.isEmpty) { teamCard(ended) }
             } else {
                 teamLoading
             }
             HStack(spacing: 8) {
                 DuduIcon(.listTodo, size: 18).foregroundStyle(DuduStyle.muted)
                 Text(L10n.text("共享任务")).font(.system(size: 15, weight: .semibold))
-                if let tasks = model.sharedTasks {
-                    Text(sharedTaskProgress(tasks))
-                        .font(.system(size: 13))
-                        .foregroundStyle(DuduStyle.muted)
-                        .monospacedDigit()
-                }
             }
             .padding(.leading, 16)
             .padding(.top, 25)
             .padding(.bottom, 18)
             .accessibilityAddTraits(.isHeader)
             if let tasks = model.sharedTasks {
+                let running = tasks.filter(\.isRunning), pending = tasks.filter(\.isPending), completed = tasks.filter(\.isCompleted)
                 if tasks.isEmpty { emptyTeamCard("暂无共享任务") }
-                else { sharedTaskCard(tasks) }
+                if !running.isEmpty { sharedTaskCard(running) }
+                folded(.pendingTasks, icon: .stateIdle, title: "待处理", count: pending.count, first: running.isEmpty) { sharedTaskCard(pending) }
+                folded(.completedTasks, icon: .check, title: "已完成", count: completed.count, first: running.isEmpty && pending.isEmpty) { sharedTaskCard(completed) }
             } else {
                 teamLoading
             }
+        }
+    }
+
+    /// Rows that are not going on: one row under what is, opening their card below it.
+    @ViewBuilder
+    private func folded<Rows: View>(
+        _ fold: Fold, icon: DuduGlyph, title: String, count: Int, first: Bool, @ViewBuilder rows: () -> Rows
+    ) -> some View {
+        if count > 0 {
+            SheetFoldRow(icon: icon, title: L10n.text(title), count: count, isOpen: openFolds.contains(fold)) {
+                openFolds.formSymmetricDifference([fold])
+            }
+            .padding(.top, first ? 0 : 14)
+            if openFolds.contains(fold) { rows().padding(.top, 10) }
         }
     }
 
@@ -257,17 +286,6 @@ struct SessionActivitySheet: View {
         }
     }
 
-    private func sharedTaskProgress(_ tasks: [SessionSharedTask]) -> String {
-        let completed = tasks.filter(\.isCompleted).count
-        let running = tasks.filter(\.isRunning).count
-        let pending = tasks.count - completed - running
-        return [
-            completed > 0 ? L10n.text("{0} 已完成", "\(completed)") : nil,
-            running > 0 ? L10n.text("{0} 进行中", "\(running)") : nil,
-            pending > 0 ? L10n.text("{0} 待处理", "\(pending)") : nil
-        ].compactMap { $0 }.joined(separator: " · ")
-    }
-
     @ViewBuilder
     private var jobsList: some View {
         if model.jobs.isEmpty {
@@ -282,29 +300,37 @@ struct SessionActivitySheet: View {
                 .frame(maxWidth: .infinity, minHeight: 160)
             }
         } else {
-            // One card, one line of state per job: the mark says running / finished / failed, the time sits on the right.
-            cardBackground {
-                VStack(spacing: 0) {
-                    ForEach(Array(model.jobs.enumerated()), id: \.element.id) { index, job in
-                        if index > 0 { Divider().padding(.leading, 48) }
-                        Button { selectedJobID = job.id } label: {
-                            HStack(spacing: 12) {
-                                jobMark(job, size: 20).frame(width: 20, height: 20)
-                                Text(job.title)
-                                    .font(.system(size: 16, weight: .medium))
-                                    .foregroundStyle(DuduStyle.ink)
-                                    .lineLimit(2)
-                                    .multilineTextAlignment(.leading)
-                                Spacer(minLength: 8)
-                                jobTrailing(job)
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 14)
-                            .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
-                            .contentShape(Rectangle())
+            let live = model.jobs.filter(\.isLive), ended = model.jobs.filter { !$0.isLive }
+            VStack(spacing: 0) {
+                if !live.isEmpty { jobsCard(live) }
+                folded(.ended, icon: .check, title: "已结束", count: ended.count, first: live.isEmpty) { jobsCard(ended) }
+            }
+        }
+    }
+
+    /// One card, one line of state per job: the mark says running / finished / failed, the time sits on the right.
+    private func jobsCard(_ jobs: [SessionBackgroundJob]) -> some View {
+        cardBackground {
+            VStack(spacing: 0) {
+                ForEach(Array(jobs.enumerated()), id: \.element.id) { index, job in
+                    if index > 0 { Divider().padding(.leading, 48) }
+                    Button { selectedJobID = job.id } label: {
+                        HStack(spacing: 12) {
+                            jobMark(job, size: 20).frame(width: 20, height: 20)
+                            Text(job.title)
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(DuduStyle.ink)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                            Spacer(minLength: 8)
+                            jobTrailing(job)
                         }
-                        .buttonStyle(DuduRowButtonStyle())
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 14)
+                        .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(DuduRowButtonStyle())
                 }
             }
         }

@@ -40,9 +40,14 @@ async function bundleRuntime(file) {
   const { metafile } = await build({
     entryPoints: [join(root, 'host', file)], outfile: target, bundle: true, platform: 'node', format: 'esm', target: 'node24',
     metafile: true, logLevel: 'warning', legalComments: 'none',
+    // Its `main` is UMD, whose own files esbuild does not see (OAR reads OpenCode's configuration with it).
+    alias: { 'jsonc-parser': 'jsonc-parser/lib/esm/main.js' },
     // The bundled CommonJS dependencies require Node's own modules, which an ES module has no `require` for.
     banner: { js: "import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);" },
   });
+  // A file a dependency asks for by a relative path at run time is not in the bundle: it would fail only when that code is first used, on the user's computer.
+  const missing = /\brequire\d*\(["'](\.{1,2}\/[^"']+)["']\)/.exec(await readFile(target, 'utf8'));
+  if (missing) throw new Error(`${file} still requires ${missing[1]}, which is not in the bundle.`);
   noticeBlocks.push(...await collectNotices(root, metafile));
 }
 async function copyRuntime(file) {

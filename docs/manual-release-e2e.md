@@ -15,6 +15,25 @@
 
 8. 打开筛选，核对第一层直接列出筛选类别。通过 F 打开后，用方向键切换类别、进入选项和返回，确认分类选择、勾选和重置正常。
 
+## 各供应商（每版都跑）
+
+用候选包里的插件，逐个跑本机能用的供应商。只跑一条很快结束的命令不算通过：0.7.0 验收时就是这样，漏掉了 Antigravity 开着服务器卡住、Claude 最后补发的消息不显示。
+
+```sh
+npm run package:desktop
+node scripts/check-harness-background.mjs claude --root host/dudu-plugin/dist
+```
+
+供应商依次为 `claude`、`codex`、`pi`、`antigravity`、`grok`、`kimi`、`opencode`、`qwen`、`codebuddy`。前四个用本机的登录和真实模型，其余用独立的 HOME 和脚本化模型，没有安装的先临时安装，再用 `--bin` 指向它的可执行文件。几个同时跑时，用 `--port` 给每个分配不同的端口。脚本检查：
+
+1. 最后一条命令运行期间发的消息有回答，回答显示出来。
+2. 两个不会结束的服务器放到后台后，回答照常显示，期间发的消息有回答。
+3. 会上报后台命令的（Claude、Codex、Antigravity、Grok），能单独停掉其中一个，另一个不受影响。
+4. 只剩服务器在跑时发消息有回答。连续排队两条（DSH 默认的回车），按顺序各有各的回答，服务器不受影响。
+5. 点停止后这一轮结束，之后再发消息有回答。
+
+最后一行是 `ALL PASSED` 才算通过。记录每个 CLI 的版本和结果。没有登录或没有安装、因此没跑的（目前是 Devin、Factory、Qoder）逐个写明，不算通过。脚本不经过 DSH 的界面和手机，后台任务的列表和停止按钮仍要在 DSH Web 里各看一次。Claude、Codex、Pi 的测试会话留在它们自己的存储里，脚本结束时会打印目录，验收后清理。
+
 ## iOS 模拟器
 
 1. 构建当前提交的 Debug 模拟器 App，通过 `xcrun simctl install` 安装到测试模拟器。用 `simctl launch` 启动 App，用 Maestro 流程或临时的 XCUITest 按可访问标识驱动。用程序采集截图或日志作为证据。基础流程每版都跑，本版相关分支在同一个构建上追加。
@@ -97,3 +116,9 @@ DUDU_ANDROID_TEST_CASES=nativeMemorySettingsShowsComputerData npm run android:e2
 [0.5.4 验收记录](manual-e2e/0.5.4.md)
 
 [0.6.0 验收记录](manual-e2e/0.6.0.md)
+
+[0.7.0 验收记录](manual-e2e/0.7.0.md)
+
+[0.7.1 验收记录](manual-e2e/0.7.1.md)
+
+[0.7.2 验收记录](manual-e2e/0.7.2.md)

@@ -61,6 +61,7 @@ export function createHarnessJobs({ host, route, log = console }) {
                   done: entry.done.promise,
                   cancel: () => {
                     if (typeof session.stopTask !== 'function') throw new Error('This harness does not support stopping an individual background task.');
+                    entry.stopping = true;
                     void session.stopTask(task.taskId).then((answer) => {
                       if (answer.kind === 'rejected') entry.done.resolve({ status: 'failed', detail: answer.reason });
                     }, (error) => entry.done.resolve({ status: 'failed', detail: error.message }));
@@ -83,7 +84,8 @@ export function createHarnessJobs({ host, route, log = console }) {
             entry.settled = true;
             outputs.delete(task.toolCallId);
             entry.done.resolve({
-              status: task.status === 'completed' ? 'completed' : task.status === 'stopped' ? 'killed' : 'failed',
+              // Grok reports a command that was stopped as one that failed.
+              status: task.status === 'completed' ? 'completed' : task.status === 'stopped' || entry.stopping ? 'killed' : 'failed',
               ...(task.summary || task.error ? { detail: task.summary || task.error } : {}),
             });
           }

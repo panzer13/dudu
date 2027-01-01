@@ -24,7 +24,7 @@ function liveUpdate(previous, current, compactToolReferences) {
     const upsert = currentCalls.filter((call) => !isDeepStrictEqual(previousCalls.get(call.id), call));
     const removed = [...previousCalls.keys()].filter((id) => !currentIds.has(id));
     delete next.calls;
-    if (upsert.length || removed.length || !Array.isArray(current.calls)) next.callsDelta = { upsert, removed };
+    next.callsDelta = { upsert, removed }; // also when both are empty: a phone that gets neither `calls` nor `callsDelta` shows no calls
   }
   return next;
 }

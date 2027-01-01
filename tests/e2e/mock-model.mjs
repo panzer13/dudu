@@ -101,7 +101,7 @@ export async function startMockModel({ replies = [], responseReplies = [], anthr
 
     if (body.stream === false) {
       const message = call
-        ? { role: 'assistant', content: null, tool_calls: [{ id: `call_mock_${step + 1}`, type: 'function', function: { name: call.name, arguments: JSON.stringify(call.arguments) } }] }
+        ? { role: 'assistant', content: null, tool_calls: [{ id: `call_mock_${counter}`, type: 'function', function: { name: call.name, arguments: JSON.stringify(call.arguments) } }] }
         : { role: 'assistant', content: text };
       response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ id, object: 'chat.completion', created: Math.floor(Date.now() / 1000), model, choices: [{ index: 0, message, finish_reason: call ? 'tool_calls' : 'stop' }], usage: { prompt_tokens: 20, completion_tokens: 5, total_tokens: 25 } }));
       return;
@@ -110,7 +110,7 @@ export async function startMockModel({ replies = [], responseReplies = [], anthr
     response.write(chunk(id, model, { role: 'assistant', content: '' }));
     if (call) {
       const args = JSON.stringify(call.arguments);
-      response.write(chunk(id, model, { tool_calls: [{ index: 0, id: `call_mock_${step + 1}`, type: 'function', function: { name: call.name, arguments: '' } }] }));
+      response.write(chunk(id, model, { tool_calls: [{ index: 0, id: `call_mock_${counter}`, type: 'function', function: { name: call.name, arguments: '' } }] }));
       for (let at = 0; at < args.length; at += 24) response.write(chunk(id, model, { tool_calls: [{ index: 0, function: { arguments: args.slice(at, at + 24) } }] }));
       response.write(chunk(id, model, {}, 'tool_calls'));
     } else {

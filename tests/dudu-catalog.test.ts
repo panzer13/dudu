@@ -30,7 +30,7 @@ test('a route that cannot say is left out, and a DSH that cannot be asked route 
   const { ctx } = dsh();
   ctx.llm.listModels = async (provider: string) => { if (provider === 'deepseek-official') throw new Error('offline'); return []; };
   assert.deepEqual((await duduCatalog(ctx)).groups, []);
-  const old = { sessionController: { modelCatalog: async () => ({ default: { provider: 'claude', model: 'default' }, groups: [{ id: 'claude', models: [{ id: 'default' }] }, { id: 'deepseek-official', models: [{ id: 'deepseek-flash' }] }] }) } };
-  const catalog = await duduCatalog(old);
+  const bare = { modelController: { catalog: async () => ({ default: { provider: 'claude', model: 'default' }, groups: [{ id: 'claude', models: [{ id: 'default' }] }, { id: 'deepseek-official', models: [{ id: 'deepseek-flash' }] }] }) } };
+  const catalog = await duduCatalog(bare);
   assert.deepEqual(catalog.groups.map((group: any) => group.id), ['deepseek-official']);
 });

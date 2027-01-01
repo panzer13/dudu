@@ -328,6 +328,9 @@
 | 已选 {0} 条 | Selected: {0} | 新增，待审 | CollectorView.swift、DuduRootView.swift |
 | 已重试模型请求 | Model request retried | 新增，待审 | ConversationFeatureViews.swift |
 | 常用频率 | Common frequencies | 复用 settings.collectors.common | native-settings.mjs |
+| 预检命令，输出不变则跳过 | Pre-check command; skipped when its output is unchanged | 复用桌面收集器表单的字段（主人审过） | native-settings.mjs、NativeSettingsLayouts.swift、SettingsPages.kt、TaskSheets.swift、Tasks.kt |
+| 预检命令无法运行。 | The pre-check command cannot run. | 复用桌面（主人审过） | native-settings.mjs、Tasks.swift、Tasks.kt |
+| 预检命令中的引号未闭合。 | The pre-check command has a quote that is not closed. | 复用桌面（主人审过） | native-settings.mjs、Tasks.swift、Tasks.kt |
 | 开发 | Development | 复用 settings.connectorsPage.groups.dev | native-settings.mjs |
 | 开始时间 | Started | 新增，待审 | SessionActivitySheet.swift |
 | 归档 | Archive | 新增，待审 | SidebarView.swift |

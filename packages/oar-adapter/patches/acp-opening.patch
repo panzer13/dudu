@@ -1,6 +1,6 @@
 --- a/dist/shared/acp/session.js
 +++ b/dist/shared/acp/session.js
-@@ -31,6 +31,8 @@
+@@ -30,6 +30,8 @@ export function acpSession(profile) {
          if (installation.via !== "executable") {
              throw new Error("ACP runtimes require an executable installation");
          }
@@ -9,7 +9,7 @@
          profile.validateOptions?.(options);
          // SessionOptions.mcpServers go out in the open request (mcp-servers.ts):
          // a list with an empty or repeated name fails before anything starts,
-@@ -41,6 +43,7 @@
+@@ -40,6 +42,7 @@ export function acpSession(profile) {
          const initializeStartedAt = profile.acquireStartup === undefined ? undefined : performance.now();
          const releaseStartup = profile.acquireStartup === undefined ? undefined : await profile.acquireStartup(options, profile.initializeTimeoutMs ?? 60_000);
          try {
@@ -17,7 +17,7 @@
              const state = createAcpSessionState(profile, options, environment, undefined, () => runtime.pid);
              const { terminalHost, recorder, opening } = state;
              const client = createAcpClientApp(terminalHost, state.hooks);
-@@ -50,22 +53,34 @@
+@@ -49,23 +52,35 @@ export function acpSession(profile) {
              if (releaseStartup !== undefined) {
                  void runtime.exited.then(releaseStartup, releaseStartup);
              }
@@ -26,7 +26,7 @@
 -                    releaseStartup?.();
 -                }
 -                recorder.step(step.method, step.response);
--            }, state.configUpdates, initializeStartedAt).catch(async (error) => {
+-            }, { ...state, steps: openSteps(context) }, initializeStartedAt).catch(async (error) => {
 +            // During opening the isolated process is the cancellation handle.
 +            const cancelOpening = () => { runtime.kill(); };
 +            openSignal?.addEventListener("abort", cancelOpening, { once: true });
@@ -37,12 +37,13 @@
 +                        releaseStartup?.();
 +                    }
 +                    recorder.step(step.method, step.response);
-+                }, state.configUpdates, initializeStartedAt);
++                }, { ...state, steps: openSteps(context) }, initializeStartedAt);
 +                openSignal?.throwIfAborted();
 +                return finishAcpSession(profile, options, credentials, runtime, opened, state);
 +            }
 +            catch (error) {
                  releaseStartup?.();
+                 state.approvalState.clear();
                  runtime.kill();
                  await runtime.exited;
                  await terminalHost.dispose();
@@ -60,3 +61,20 @@
          }
          finally {
              releaseStartup?.();
+@@ -391,6 +406,16 @@ export function finishAcpSession(profile, options, credentials, runtime, opened,
+         records: () => kernel.records(),
+         graph: () => kernel.graph(),
+         resources: ownership?.lease.resources ?? runtime.resources,
++        // Dudu extension: the process this session runs, so the host can tell the commands it started from every other process.
++        processId: () => (ownership === undefined && !runtime.closed ? runtime.pid : undefined),
++        // Dudu extension: ACP has no request that ends one background command. Grok names such a task after the terminal OAR runs it in.
++        ...(options.stopTerminalTasks !== true ? {} : {
++            stopTask: (taskId) => control({ kind: "stop_task", taskId }, () => {
++                terminalHost.kill({ sessionId: kernel.sessionId, terminalId: taskId });
++                setTimeout(() => { void terminalHost.end([taskId]).catch(() => { }); }, 2000).unref();
++                return { kind: "accepted" };
++            }),
++        }),
+         dispose: async () => {
+             disposed.abort(acpProcessExitedError(runtime.exitCode));
+             if (lifecycle !== undefined && ownership !== undefined) {

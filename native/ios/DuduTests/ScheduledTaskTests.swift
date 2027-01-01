@@ -54,6 +54,33 @@ final class ScheduledTaskTests: XCTestCase {
         XCTAssertEqual(older.project, projects[0])
     }
 
+    // A model, its route and its level go together; an older plugin refuses a field it does not know, so they are sent only when it gave a route.
+    func testTheLevelOfATaskGoesWithItsModelAndIsSentOnlyToAPluginThatKnowsIt() throws {
+        func fields(_ draft: TaskDraft) throws -> [String: JSONValue] {
+            guard case let .object(fields) = draft.json else { XCTFail("The fields are an object."); return [:] }
+            return fields
+        }
+        var draft = TaskDraft(options: options(["claude", "codex"]))
+        draft.model = "opus"
+        XCTAssertNil(try fields(draft)["reasoningEffort"])
+        XCTAssertNil(try fields(draft)["modelProvider"])
+        draft.choose(model: IssueModelSelection(provider: "claude", model: "opus", reasoningEffort: "max"))
+        XCTAssertEqual(try fields(draft)["modelProvider"], .string("claude"))
+        XCTAssertEqual(try fields(draft)["reasoningEffort"], .string("max"))
+        draft.choose(target: "existing")
+        XCTAssertEqual(try fields(draft)["reasoningEffort"], JSONValue.null, "A conversation that is named keeps its own level.")
+        draft.choose(model: nil)
+        XCTAssertNil(try fields(draft)["modelProvider"])
+        XCTAssertNil(try fields(draft)["probe"], "Nor is a pre-check command that was never there.")
+        draft.probe = TaskDraft.command(" gh pr list —state “open” ")
+        XCTAssertEqual(try fields(draft)["probe"], .string("gh pr list --state \"open\""))
+        let choices = ["account", "key"].map { IssueModelChoice(id: "\($0):flash", provider: $0, model: "flash", name: "Flash", efforts: []) }
+        draft.model = "flash"
+        XCTAssertEqual(draft.choice(in: choices)?.provider, "account")
+        draft.modelProvider = "key"
+        XCTAssertEqual(draft.choice(in: choices)?.provider, "key")
+    }
+
     // The editor of a new task is drawn before the computer has said what it offers (2026-11-24): it starts as 嘟嘟 doing it, and the choices that are read then replace that start without taking back what was typed.
     func testTheEditorStartsBeforeTheChoicesAreThereAndKeepsWhatWasTypedAndSetWhenTheyArrive() throws {
         let placeholder = TaskDraft(options: nil)

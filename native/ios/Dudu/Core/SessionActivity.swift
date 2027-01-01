@@ -33,6 +33,8 @@ struct SessionTeamMember: Decodable, Equatable, Identifiable, Sendable {
     var displayName: String { subagentDisplayName(name, id: id) }
     var isRunning: Bool { activity.map { $0 == "running" } ?? (state == "working" && session.backgroundOnly != true) }
     var isCompleted: Bool { activity.map { $0 == "completed" } ?? (state == "completed") }
+    /// What the sheet lists at once: it runs, or it waits for an answer. The others are folded into 已结束.
+    var isCurrent: Bool { isRunning || (state == "blocked" && !isCompleted) }
 
     func elapsed(at now: Date) -> String? {
         timing.map { TranscriptTitles.duration(milliseconds: $0.elapsed(at: now, running: isRunning)) }
@@ -80,6 +82,7 @@ struct SessionSharedTask: Decodable, Equatable, Identifiable, Sendable {
 
     var isRunning: Bool { status == "in_progress" }
     var isCompleted: Bool { status == "completed" }
+    var isPending: Bool { !isRunning && !isCompleted }
     var isBlocked: Bool { status == "pending" && !ready }
     var owner: String { ownerName ?? ownerId ?? L10n.text("未分配") }
 }
@@ -125,6 +128,31 @@ struct SessionTeamAnswer: Decodable, Sendable {
         members.filter { $0.id != sessionID }
     }
 }
+/// What the computer last said of a conversation, kept while the App runs: the menu and the sheets show it at once and read again behind it.
+@MainActor
+private enum SessionActivityMemory {
+    struct Answer {
+        var subagents: [SessionTeamMember]?
+        var sharedTasks: [SessionSharedTask]?
+        var jobs: [SessionBackgroundJob]?
+    }
+    private static let limit = 20
+    private static var answers: [String: Answer] = [:]
+    private static var order: [String] = []
+
+    private static func key(_ computerID: String, _ sessionID: String) -> String { "\(computerID)/\(sessionID)" }
+
+    static func answer(computerID: String, sessionID: String) -> Answer? { answers[key(computerID, sessionID)] }
+
+    static func keep(computerID: String, sessionID: String, _ change: (inout Answer) -> Void) {
+        let key = key(computerID, sessionID)
+        change(&answers[key, default: Answer()])
+        order.removeAll { $0 == key }
+        order.append(key)
+        if order.count > limit { answers[order.removeFirst()] = nil }
+    }
+}
+
 private struct SessionJobsAnswer: Decodable, Sendable { let jobs: [SessionBackgroundJob] }
 private struct SessionJobOutput: Decodable, Sendable { let job: SessionBackgroundJob; let text: String }
 
@@ -143,6 +171,14 @@ final class SessionActivityModel: ObservableObject {
     private let json = DuduJSON()
     private var refreshRevision = 0
     private var outputJobID: String?
+
+    init(computerID: String, sessionID: String) {
+        guard let last = SessionActivityMemory.answer(computerID: computerID, sessionID: sessionID) else { return }
+        subagents = last.subagents
+        sharedTasks = last.sharedTasks
+        jobs = last.jobs ?? []
+        hasJobs = last.jobs != nil
+    }
 
     func read(_ request: SessionActivityRequest, jobID: String?, using store: DuduStore) async {
         guard store.status == .connected else { return }
@@ -208,6 +244,10 @@ final class SessionActivityModel: ObservableObject {
             if subagents != children { subagents = children }
             let tasks = answer.tasks ?? []
             if sharedTasks != tasks { sharedTasks = tasks }
+            SessionActivityMemory.keep(computerID: request.computerID, sessionID: request.session.id) {
+                $0.subagents = children
+                $0.sharedTasks = tasks
+            }
         } else {
             let value = try await store.request("session.jobs", parameters)
             let answer = try await json.decode(SessionJobsAnswer.self, from: value)
@@ -220,6 +260,7 @@ final class SessionActivityModel: ObservableObject {
             }
             if jobs != ordered { jobs = ordered }
             hasJobs = true
+            SessionActivityMemory.keep(computerID: request.computerID, sessionID: request.session.id) { $0.jobs = ordered }
         }
     }
 
@@ -248,6 +289,7 @@ final class SessionActivityModel: ObservableObject {
             guard !Task.isCancelled else { return }
             DuduLog.networkFailure("session.job.stop.fail", error: error)
             isLoading = true
+            TopToast.shared.show(DuduToastMessage(text: L10n.text("停止失败，请重试。"), kind: .error, duration: .seconds(5), showsClose: false))
         }
     }
 }

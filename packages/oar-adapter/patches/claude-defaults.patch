@@ -1,25 +1,25 @@
 --- a/dist/runtimes/claude/index.d.ts
 +++ b/dist/runtimes/claude/index.d.ts
-@@ -38,6 +38,7 @@
+@@ -82,6 +82,7 @@
      readonly inspectLimitResets: import("../../browser.js").LimitResetInspector;
      readonly redeemLimitReset: import("../../browser.js").LimitResetRedeemer;
      readonly listModels: import("../../browser.js").ModelLister;
 +    readonly configuration: typeof import("./list-models.js").claudeConfiguration;
      readonly checkUpdate: import("../../browser.js").UpdateChecker;
-     readonly upgrade: typeof claudeUpgrade;
+     readonly upgrade: import("../../browser.js").Upgrader;
      readonly login: typeof claudeLogin;
 --- a/dist/runtimes/claude/index.js
 +++ b/dist/runtimes/claude/index.js
-@@ -9,7 +9,7 @@
+@@ -12,7 +12,7 @@
  import { claudeInspectLimitResets, claudeRedeemLimitReset } from "./limit-reset/index.js";
  import { claudeInstallation } from "./installation.js";
  import { claudeInstall, claudeInstallPlan } from "./install.js";
 -import { claudeListModels } from "./list-models.js";
 +import { claudeConfiguration, claudeListModels } from "./list-models.js";
  import { claudeCheckUpdate, claudeUpgrade } from "./update.js";
- import { claudeSession } from "./session.js";
- export const claudeRuntime = defineRuntime({
-@@ -34,6 +34,7 @@
+ import { claudeSideQuestion, supportsClaudeSideQuestion } from "./side-question.js";
+ import { claudeUserQuestionRefusal } from "./user-questions.js";
+@@ -52,6 +52,7 @@
      inspectLimitResets: claudeInspectLimitResets,
      redeemLimitReset: claudeRedeemLimitReset,
      listModels: claudeListModels,
@@ -29,63 +29,59 @@
      login: claudeLogin,
 --- a/dist/runtimes/claude/launch-args.d.ts
 +++ b/dist/runtimes/claude/launch-args.d.ts
-@@ -1,5 +1,5 @@
- /** Refuse, before claude starts, a `launchArgs` entry that collides with a flag OAR manages. */
- export declare function refuseManagedLaunchArgs(launchArgs: readonly string[] | undefined): void;
- /** Keep explicit native modes noninteractive; omission preserves OAR's default bypass. */
--export declare function claudePermissionArgs(launchArgs: readonly string[] | undefined): readonly string[];
-+export declare function claudePermissionArgs(launchArgs: readonly string[] | undefined, permissionMode?: import("../../contracts/session-options.js").SessionOptions["permissionMode"]): readonly string[];
+@@ -13,5 +13,5 @@
+ /** `--permission-prompts` (which OAR restricts to `none`) and `--permission-mode dontAsk` stop Claude from routing `AskUserQuestion` to OAR. */
+ export declare function refuseQuestionLaunchArgs(launchArgs: readonly string[] | undefined): void;
+ /** Select the native mode for host approvals or questions. Omission preserves OAR's default bypass. */
+-export declare function claudePermissionArgs(launchArgs: readonly string[] | undefined, userQuestions?: "host", approvals?: "host" | "decline"): readonly string[];
++export declare function claudePermissionArgs(launchArgs: readonly string[] | undefined, userQuestions?: "host", approvals?: "host" | "decline", permissionMode?: import("../../contracts/session-options.js").SessionOptions["permissionMode"]): readonly string[];
  //# sourceMappingURL=launch-args.d.ts.map
 \ No newline at end of file
 --- a/dist/runtimes/claude/launch-args.js
 +++ b/dist/runtimes/claude/launch-args.js
-@@ -32,7 +32,7 @@ export function refuseManagedLaunchArgs(launchArgs) {
-     }
- }
- /** Keep explicit native modes noninteractive; omission preserves OAR's default bypass. */
--export function claudePermissionArgs(launchArgs) {
-+export function claudePermissionArgs(launchArgs, permissionMode) {
+@@ -84,7 +84,7 @@
+     "--settings",
+ ]);
+ /** Select the native mode for host approvals or questions. Omission preserves OAR's default bypass. */
+-export function claudePermissionArgs(launchArgs, userQuestions, approvals) {
++export function claudePermissionArgs(launchArgs, userQuestions, approvals, permissionMode) {
      const args = launchArgs ?? [];
      let hasMode = false;
      for (const [index, arg] of args.entries()) {
-@@ -54,6 +54,15 @@ export function claudePermissionArgs(launchArgs) {
-     if (hasMode && args.some((arg) => arg.split("=", 1)[0] === "--dangerously-skip-permissions")) {
-         throw new UnsupportedOptionError("launchArgs", "claude --dangerously-skip-permissions overrides the requested --permission-mode; choose one permission policy");
+@@ -103,6 +103,19 @@
+             throw new UnsupportedOptionError("launchArgs", "claude --permission-prompts only supports none: OAR has no interface for answering permission requests");
+         }
      }
 +    if (permissionMode !== undefined) {
 +        if (!["inherit", "auto", "default", "manual", "acceptEdits", "plan", "dontAsk", "bypassPermissions"].includes(permissionMode)) {
 +            throw new UnsupportedOptionError("permissionMode", "Unsupported Claude native permission mode");
 +        }
-+        if (hasMode || args.some((arg) => arg.split("=", 1)[0] === "--dangerously-skip-permissions")) {
-+            throw new UnsupportedOptionError("permissionMode", "Choose permissionMode or launchArgs for the permission policy, not both");
++        if (approvals !== undefined || hasMode || args.some((arg) => arg.split("=", 1)[0] === "--dangerously-skip-permissions")) {
++            throw new UnsupportedOptionError("permissionMode", "Choose permissionMode, approvals or launchArgs for the permission policy, not several");
 +        }
-+        return [...(permissionMode === "inherit" ? [] : ["--permission-mode", permissionMode]), "--permission-prompts", "none"];
++        if (userQuestions === "host" && permissionMode === "dontAsk") {
++            throw new UnsupportedOptionError("userQuestions", "claude cannot ask questions in permissionMode dontAsk: it denies AskUserQuestion locally");
++        }
++        // With host questions the prompts go to OAR, which answers questions and denies every other request.
++        return [...(permissionMode === "inherit" ? [] : ["--permission-mode", permissionMode]), ...(userQuestions === "host" ? [] : ["--permission-prompts", "none"])];
 +    }
-     return hasMode ? ["--permission-prompts", "none"] : ["--dangerously-skip-permissions"];
- }
- //# sourceMappingURL=launch-args.js.map
-\ No newline at end of file
+     if (approvals !== undefined) {
+         if (args.some((arg) => CLAUDE_APPROVAL_REFUSED_FLAGS.has(normalizeLaunchFlag(arg, true)))) {
+             throw new UnsupportedOptionError("approvals", "Claude approvals own the permission mode and cannot be combined with permission launchArgs");
 --- a/dist/runtimes/claude/launch.js
 +++ b/dist/runtimes/claude/launch.js
-@@ -57,7 +57,7 @@ function spawnClaude(command, sessionId, options, mcpConfig, tierSettings, nativ
-  */
- export async function launchClaude(command, sessionId, options) {
-     refuseManagedLaunchArgs(options.launchArgs);
--    const permissions = claudePermissionArgs(options.launchArgs);
-+    const permissions = claudePermissionArgs(options.launchArgs, options.permissionMode);
+@@ -91,7 +91,7 @@
+     if (options.userQuestions === "host") {
+         refuseQuestionLaunchArgs(options.launchArgs);
+     }
+-    const permissions = claudePermissionArgs(options.launchArgs, options.userQuestions, options.approvals);
++    const permissions = claudePermissionArgs(options.launchArgs, options.userQuestions, options.approvals, options.permissionMode);
      refuseSessionOptions(claudeRefusedSessionOptions, options);
      checkSessionName(options);
      const tierSettings = claudeServiceTierSettings(options.serviceTier);
-@@ -88,4 +88,4 @@ export async function launchClaude(command, sessionId, options) {
-         throw error;
-     }
- }
--//# sourceMappingURL=launch.js.map
-\ No newline at end of file
-+//# sourceMappingURL=launch.js.map
 --- a/dist/runtimes/claude/list-models.d.ts
 +++ b/dist/runtimes/claude/list-models.d.ts
-@@ -10,4 +10,5 @@ import type { ModelEntry, ModelLister } from "../../contracts/list-models.js";
+@@ -10,4 +10,5 @@
   */
  export declare function projectClaudeModels(payload: unknown): ModelEntry[];
  export declare const claudeListModels: ModelLister;
@@ -93,26 +89,27 @@
 \ No newline at end of file
 +//# sourceMappingURL=list-models.d.ts.map
 +export declare function claudeConfiguration(installation: import("../../contracts/installation.js").AvailableInstallation, options?: import("../../contracts/list-models.js").ListModelsOptions & { model?: string }): Promise<{ model?: string; resolvedModel?: string; effort?: string; defaultEffort?: string; modelEfforts?: Record<string, string>; permissionMode?: string }>;
+\ No newline at end of file
 --- a/dist/runtimes/claude/list-models.js
 +++ b/dist/runtimes/claude/list-models.js
-@@ -61,7 +61,7 @@ function controlError(inner) {
+@@ -63,7 +63,7 @@
   * and the answer is the same models, faster). User settings stay loaded —
   * provider env and apiKeyHelper live there — so authentication is unaffected.
   */
 -async function readListModels(command, cwd, timeoutMs, env) {
 +async function readListModels(command, cwd, timeoutMs, env, method = "list_models", model) {
-     const child = spawnLineProcess(command, [
-         "-p",
-         "--input-format", "stream-json",
-@@ -70,6 +70,7 @@ async function readListModels(command, cwd, timeoutMs, env) {
-         "--settings", "{\"disableAllHooks\":true}",
-         "--strict-mcp-config",
-         "--mcp-config", "{\"mcpServers\":{}}",
-+        ...(model === undefined ? [] : ["--model", model]),
-     ], { cwd, env: claudeEnv(env), killTree: true });
-     const requestId = `oar-list-models-${randomUUID()}`;
-     const { promise: answered, resolve } = Promise.withResolvers();
-@@ -94,11 +95,11 @@ async function readListModels(command, cwd, timeoutMs, env) {
+     const result = await withQueryDeadline("Claude model listing", timeoutMs, async (_signal, own) => {
+         const childEnv = claudeEnv(env);
+         const child = spawnLineProcess(command, [
+@@ -74,6 +74,7 @@
+             "--settings", "{\"disableAllHooks\":true}",
+             "--strict-mcp-config",
+             "--mcp-config", "{\"mcpServers\":{}}",
++            ...(model === undefined ? [] : ["--model", model]),
+         ], { cwd, env: childEnv, killTree: true, shutdown: "stdin" });
+         own(stopAfter(child, async () => { await claudeRefreshSettled(childEnv, cwd); }));
+         const requestId = `oar-list-models-${randomUUID()}`;
+@@ -95,11 +96,11 @@
          child.write(`${JSON.stringify({
              type: "control_request",
              request_id: requestId,
@@ -126,9 +123,9 @@
          }
          if (inner.subtype === "success") {
              return { kind: "ok", payload: inner.response };
-@@ -115,9 +116,9 @@ async function readListModels(command, cwd, timeoutMs, env) {
-         await child.exited;
-     }
+@@ -112,9 +113,9 @@
+     });
+     return result;
  }
 -async function readOutcome(command, cwd, timeoutMs, env) {
 +async function readOutcome(command, cwd, timeoutMs, env, method, model) {
@@ -137,8 +134,8 @@
 +        return await readListModels(command, cwd, timeoutMs, env, method, model);
      }
      catch (error) {
-         throw new Error("Failed to list Claude models", { cause: error });
-@@ -129,11 +130,45 @@ export const claudeListModels = async (installation, options = {}) => {
+         throw new Error(error instanceof DOMException && error.name === "TimeoutError" ? "Failed to list Claude models: timed out" : "Failed to list Claude models", { cause: error });
+@@ -126,11 +127,45 @@
      }
      const outcome = await readOutcome(installation.command, listingCwd(options), options.timeoutMs ?? 15_000, options.env);
      if (outcome.kind === "ok") {
@@ -162,8 +159,6 @@
      }
      throw new Error(`Failed to list Claude models: ${outcome.detail}`);
  };
--//# sourceMappingURL=list-models.js.map
-\ No newline at end of file
 +/** Token-free native configuration in the launch directory. The private response never leaves OAR. */
 +export async function claudeConfiguration(installation, options = {}) {
 +    if (installation.via !== "executable") throw new Error("Claude configuration requires an executable installation");
@@ -186,4 +181,5 @@
 +        ...(["auto", "default", "manual", "acceptEdits", "plan", "dontAsk", "bypassPermissions"].includes(permissionMode) ? { permissionMode } : {}),
 +    };
 +}
-+//# sourceMappingURL=list-models.js.map
+ //# sourceMappingURL=list-models.js.map
+\ No newline at end of file

@@ -5600,6 +5600,23 @@
         }
       }
     },
+    "停止失败，请重试。": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "停止失败，请重试。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not stop the task. Try again."
+          }
+        }
+      }
+    },
     "插话发送失败，请重试。": {
       "extractionState": "manual",
       "localizations": {
@@ -12497,6 +12514,57 @@
           "stringUnit": {
             "state": "translated",
             "value": "Common frequencies"
+          }
+        }
+      }
+    },
+    "预检命令，输出不变则跳过": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "预检命令，输出不变则跳过"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pre-check command; skipped when its output is unchanged"
+          }
+        }
+      }
+    },
+    "预检命令无法运行。": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "预检命令无法运行。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The pre-check command cannot run."
+          }
+        }
+      }
+    },
+    "预检命令中的引号未闭合。": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "预检命令中的引号未闭合。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The pre-check command has a quote that is not closed."
           }
         }
       }

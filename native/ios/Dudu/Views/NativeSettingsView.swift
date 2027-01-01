@@ -860,7 +860,7 @@ private struct SettingsPageView: View {
     }
 
     private func fieldBinding(_ key: String) -> Binding<String> {
-        Binding(get: { model.values[key] ?? "" }, set: { model.values[key] = $0 })
+        Binding(get: { model.values[key] ?? "" }, set: { model.values[key] = key == "probe" ? TaskDraft.command($0) : $0 })
     }
 
     private var environmentRow: some View {

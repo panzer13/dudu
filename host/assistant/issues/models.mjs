@@ -68,6 +68,16 @@ export function createDefaultsCache({ read, file, now = Date.now, ttlMs = DEFAUL
   };
 }
 
+/** The models of some catalog groups as every form that picks one takes them: the model, the route it is on, and the thinking levels it has. */
+export const modelChoices = (groups) => groups.flatMap((group) => (group.models ?? []).map((model) => ({
+  id: `${group.id}:${model.id}`, provider: group.id, model: model.id, name: model.name || model.id,
+  // The catalog's group (account, API key, route) and badge, so that two models of one name can be told apart (owner, 2026-12-14). Optional: apps that do not know them ignore them.
+  group: group.name || group.id,
+  ...modelBadge(model.badge),
+  efforts: model.reasoning?.efforts ?? [],
+  ...(model.reasoning?.defaultEffort ? { defaultEffort: model.reasoning.defaultEffort } : {}),
+})));
+
 /** Values for all three creation forms, using the same defaults as the session starter. */
 export function createIssueModels(dsh, options = {}) {
   const defaults = createDefaultsCache({ read: (agent, cwd) => dsh.defaults?.(agent, { cwd }), ...options });
@@ -78,14 +88,7 @@ export function createIssueModels(dsh, options = {}) {
     const catalog = await withAbort(dsh.models(), AbortSignal.timeout(2800));
     const provider = sessionProviders(catalog).find((entry) => entry.id === agent);
     if (!provider) return { outcome: 'error', code: 'provider_unavailable' };
-    const models = provider.groups.flatMap((group) => group.models.map((model) => ({
-      id: `${group.id}:${model.id}`, provider: group.id, model: model.id, name: model.name || model.id,
-      // The catalog's group (account, API key, route) and badge, so that two models of one name can be told apart (owner, 2026-12-14). Optional: apps that do not know them ignore them.
-      group: group.name || group.id,
-      ...modelBadge(model.badge),
-      efforts: model.reasoning?.efforts ?? [],
-      ...(model.reasoning?.defaultEffort ? { defaultEffort: model.reasoning.defaultEffort } : {}),
-    })));
+    const models = modelChoices(provider.groups);
     const configured = defaults.get(agent, project.path);
     const fallback = providerDefault(provider, catalog);
     const current = configured?.model

@@ -568,6 +568,26 @@ test('a failed Codex index stays stopped across rescans until an explicit refres
 // The panel asks every five seconds, for the conversation that is open, whether the terminal has written anything new (`sessions/sync`). Reading the transcript is what
 // costs: a conversation of 659 MB took five seconds of DSH's main thread a time, again and again for the whole of a turn, so that a message from the phone waited
 // 3.9 seconds for DSH (owner, 2026-11-07: "why does it keep spinning"). A working agent is not even asked, and a put-off transcript is not read again for a minute.
+test('a synchronization longer than a request may stay open is answered with the sessions that are left, and is not started over', async (t) => {
+  const { service, store } = await setup(t);
+  const one = await service.load({ provider: 'claude', id: id(1) });
+  const two = await service.load({ provider: 'claude', id: id(2) });
+  const sessionIds = [one.sessionId, two.sessionId];
+  const find = store.stat;
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let started = 0;
+  store.stat = async (sessionId: string) => {
+    if (sessionId === one.sessionId) { started += 1; await held; }
+    return find(sessionId);
+  };
+  assert.deepEqual(await service.sync({ sessionIds }, { within: 1 }), { updated: [], remaining: sessionIds });
+  assert.deepEqual(await service.sync({ sessionIds }, { within: 1 }), { updated: [], remaining: sessionIds });
+  assert.equal(started, 1, 'the second request waits for the reading that the first one began');
+  release();
+  assert.deepEqual(await service.sync({ sessionIds }, { within: 60_000 }), { updated: [] });
+});
+
 test('the synchronization does not read the transcript of a session whose agent works, nor try a put-off one again for a minute', async (t) => {
   let time = Date.parse('2026-11-07T06:00:00.000Z');
   const { service, links, root, source, store, registry } = await setup(t, { now: () => time });

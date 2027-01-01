@@ -1,22 +1,22 @@
-// The session a collector is run in (host/assistant/home/source-collector.mjs): one per collector, used again for the next collections,
-// replaced after MAX_RUNS or after one that went wrong, the old ones folded away, and the skills of the owner's machine in reach (the agent preset).
+// The session a collector is run in (host/assistant/home/source-collector.mjs): one per collector, in memory, used again for the next collections,
+// started afresh after MAX_RUNS or after one that went wrong, and the skills of the owner's machine in reach (the agent preset).
 // DSH's services are scripted here; the same flow against a real DSH is in tests/e2e/intake.e2e.test.ts.
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { createSourceCollector, INTAKE_PREFIX, intakeSlotId, MAX_RUNS, PROMPT_VERSION, readsOnly } from '../host/assistant/home/source-collector.mjs';
+import { createSourceCollector, INTAKE_PREFIX, intakeSlotId, PROMPT_VERSION, readsOnly } from '../host/assistant/home/source-collector.mjs';
 import { COLLECTOR_SUBMIT } from '../host/assistant/inbox/submission.mjs';
 
 const SOURCE: any = { id: 'lark', name: 'lark', prompt: '收集 lark 中与我相关的消息' };
 const records = (...ids: string[]) => JSON.stringify({ ok: true, records: ids.map((id) => ({ id, title: `消息 ${id}`, text: id })) });
 
 /** DSH as far as the collector touches it. `answers`: what each turn says (a string), how it fails ({ error }), or that it never ends ('hang'). */
-function world(answers: any[], { listed = [] as string[], folded = [] as string[], modernPrompt = false, tools = null as null | { name: string; readOnly?: boolean; writes?: boolean }[] } = {}) {
+function world(answers: any[], { modernPrompt = false, tools = null as null | { name: string; readOnly?: boolean; writes?: boolean }[] } = {}) {
   const stored = new Map<string, any[]>(); // session id -> its events
   const live = new Map<string, any>();
-  const log: any = { created: [], resumed: [], archived: [], cancelled: [], mounted: 0, access: [], prompts: [], disposed: 0, setups: [], receipts: [] };
+  const log: any = { created: [], resumed: [], cancelled: [], mounted: 0, access: [], prompts: [], disposed: 0, setups: [], receipts: [] };
   const queue = [...answers];
   const handleFor = async (id: string, setup: any) => {
     const events = stored.get(id)!;
@@ -29,7 +29,7 @@ function world(answers: any[], { listed = [] as string[], folded = [] as string[
     const calls: any = { presented: 0, suppressed: 0, hooks: [], handlers: {}, restricted: null, guard: null, registered: [] };
     log.setups.push(calls);
     await setup({
-      tools: { presentAs: () => { calls.presented++; }, register: (tool: any) => { calls.registered.push(tool); }, restrict: (rule: any) => { calls.restricted = rule; }, guard: (check: any) => { calls.guard = check; } },
+      tools: { setRoot: () => { calls.presented++; }, register: (tool: any) => { calls.registered.push(tool); }, restrict: (rule: any) => { calls.restricted = rule; }, guard: (check: any) => { calls.guard = check; } },
       systemPrompt: {
         suppressRuntimeContext: () => { calls.suppressed++; }, variable() {},
         ...(modernPrompt ? { section: (section: any) => { calls.section = section; return () => {}; } } : {}),
@@ -40,8 +40,10 @@ function world(answers: any[], { listed = [] as string[], folded = [] as string[
   };
   const ctx: any = {
     ...(tools ? { tools: { schemas: () => tools.map(({ name }) => ({ name })), get: (name: string) => { const tool = tools.find((item) => item.name === name); return { annotations: tool?.readOnly ? { readOnlyHint: true } : tool?.writes ? { readOnlyHint: false } : {} }; } } } : {}),
+    loader: { import: async () => ({ NativeToolRegistry: class {} }) },
+    sessionData: { getState: () => undefined, getStates: () => ({ states: {}, meta: {} }) },
+    modelController: { catalog: async () => ({ default: { provider: 'deepseek-official', model: 'deepseek-flash' }, groups: [{ id: 'deepseek-official', models: [{ id: 'deepseek-flash' }] }] }) },
     sessionController: {
-      modelCatalog: async () => ({ default: { provider: 'deepseek-official', model: 'deepseek-flash' }, groups: [{ id: 'deepseek-official', models: [{ id: 'deepseek-flash' }] }] }),
       async prompt({ sessionId, content }: any) {
         const events = stored.get(sessionId)!;
         const agent = live.get(sessionId);
@@ -67,23 +69,18 @@ function world(answers: any[], { listed = [] as string[], folded = [] as string[
         events.push({ type: 'turn/end', data: { reason: { kind: 'aborted' } }, seq: events.length });
         live.get(sessionId)?.finish?.();
       },
-      list: async () => ({ items: [...listed, ...stored.keys()].map((sessionId) => ({ sessionId })) }),
     },
     agents: {
-      async create({ sessionId, setup }: any) { stored.set(sessionId, []); log.created.push(sessionId); return handleFor(sessionId, setup); },
-      async resume({ resumeSessionId, setup }: any) {
-        if (!stored.has(resumeSessionId)) throw new Error('There is no such session.');
-        log.resumed.push(resumeSessionId);
-        return handleFor(resumeSessionId, setup);
+      async createFromData(data: any, { mode, setup }: any) {
+        const { id } = data.header;
+        (mode === 'restore' ? log.resumed : log.created).push(id);
+        stored.set(id, data.events);
+        return handleFor(id, setup);
       },
     },
     agentPresets: { mount: async () => { log.mounted++; return { id: 'standard' }; } },
     sessionProjections: { stateOf: () => undefined },
     permissionPresets: { set: (_session: any, mode: string) => { log.access.push(mode); }, catalog: () => ({ defaultOptions: [{ value: 'read-only' }, { value: 'workspace-write' }, { value: 'danger-full-access' }] }) },
-    workspaceRegistry: {
-      archiveSession: async (id: string) => { log.archived.push(id); folded.push(id); },
-      get archivedSessionIds() { return folded; },
-    },
     sessionPersistence: {
       stat: async (id: string) => {
         if (!stored.has(id)) throw Object.assign(new Error('not found'), { name: 'SessionPersistenceNotFoundError' });
@@ -91,7 +88,7 @@ function world(answers: any[], { listed = [] as string[], folded = [] as string[
       },
     },
   };
-  return { ctx, log, stored, left: () => queue.length };
+  return { ctx, log, stored, open: handleFor };
 }
 
 function folder(t: any) {
@@ -119,10 +116,8 @@ test('a connector is collected in one session, opened again for each collection'
   assert.equal(dsh.log.created.length, 1);
   assert.deepEqual(dsh.log.resumed, dsh.log.created, 'the second collection resumed the session the first one made');
   assert.ok(dsh.log.created[0].startsWith(INTAKE_PREFIX));
-  assert.equal(dsh.log.archived.length, 0);
-  assert.equal(dsh.log.disposed, 2, 'the agent is let go of after each collection; the session stays');
+  assert.equal(dsh.log.disposed, 2, 'the agent is let go of after each collection; the conversation is kept in memory');
   assert.match(dsh.log.prompts[1].text, /Last collection: 2026-/);
-  assert.equal(JSON.parse(readFileSync(join(dir, 'collect-sessions.json'), 'utf8')).sessions.lark.runs, 2);
 });
 
 // 2026-11-27: every collection began by asking DSH for its whole model catalog, which asks every harness too, and Antigravity left a conversation behind each time (the owner's
@@ -132,9 +127,9 @@ test('a collection runs on the model saved for 嘟嘟 and asks for no catalog; w
   const dsh = world([records('a'), records('b')]);
   let asked = 0;
   const opened: any[] = [];
-  const create = dsh.ctx.agents.create;
-  dsh.ctx.agents.create = async (input: any) => { opened.push(input.agentOptions); return create(input); };
-  dsh.ctx.sessionController.modelCatalog = async () => {
+  const create = dsh.ctx.agents.createFromData;
+  dsh.ctx.agents.createFromData = async (data: any, options: any) => { opened.push(options.agentOptions); return create(data, options); };
+  dsh.ctx.modelController.catalog = async () => {
     asked++;
     return { default: { provider: 'claude', model: 'default' }, groups: [{ id: 'claude', models: [{ id: 'default' }] }, { id: 'deepseek-official', models: [{ id: 'deepseek-flash' }] }] };
   };
@@ -151,8 +146,8 @@ test('a collection runs on the model saved for 嘟嘟 and asks for no catalog; w
 test('a saved model that is a harness is never used for a collection: it would open a conversation in that harness every time', async (t) => {
   const dsh = world([records('a')]);
   const opened: any[] = [];
-  const create = dsh.ctx.agents.create;
-  dsh.ctx.agents.create = async (input: any) => { opened.push(input.agentOptions); return create(input); };
+  const create = dsh.ctx.agents.createFromData;
+  dsh.ctx.agents.createFromData = async (data: any, options: any) => { opened.push(options.agentOptions); return create(data, options); };
   const collect = make(dsh.ctx, folder(t), { model: () => ({ provider: 'antigravity', model: 'gemini-4-neon', reasoningEffort: 'high' }) });
   assert.deepEqual((await collect(SOURCE, { since: null })).records.map((record: any) => record.id), ['a']);
   assert.deepEqual(opened, [{ provider: 'deepseek-official', model: 'deepseek-flash' }]);
@@ -166,19 +161,6 @@ test('the agent preset is mounted, so that the skills of the machine can be read
   assert.equal(dsh.log.mounted, 2, 'mounted when the session is made and again when it is resumed');
   assert.deepEqual(dsh.log.access, ['read-only', 'read-only']);
   for (const setup of dsh.log.setups) assert.ok(setup.hooks.includes('system-prompt/assemble') && setup.hooks.includes('approval/request'));
-});
-
-test('another session takes over after MAX_RUNS collections, and the old one is folded away', async (t) => {
-  assert.ok(MAX_RUNS >= 10);
-  const dsh = world([records('a'), records('b'), records('c')]);
-  const collect = make(dsh.ctx, folder(t), { maxRuns: 2 });
-  await collect(SOURCE);
-  await collect(SOURCE);
-  assert.equal(dsh.log.created.length, 1);
-  await collect(SOURCE);
-  assert.equal(dsh.log.created.length, 2);
-  assert.notEqual(dsh.log.created[0], dsh.log.created[1]);
-  assert.deepEqual(dsh.log.archived, [dsh.log.created[0]]);
 });
 
 test('a connector has a session of its own', async (t) => {
@@ -197,10 +179,8 @@ test('a source that cannot be read keeps the session; a turn that failed does no
   await assert.rejects(collect(SOURCE), /not signed in/);
   await assert.rejects(collect(SOURCE), /The model call failed/);
   assert.equal(dsh.log.created.length, 1, 'the model answered the first time: the same session served the second');
-  assert.equal(dsh.log.archived.length, 0);
   await collect(SOURCE);
   assert.equal(dsh.log.created.length, 2, 'after a turn that failed, the next collection starts another session');
-  assert.deepEqual(dsh.log.archived, [dsh.log.created[0]]);
   await collect(SOURCE);
   assert.equal(dsh.log.created.length, 2);
 });
@@ -221,45 +201,16 @@ test('a collection that is stopped cancels its turn and is not used again', asyn
   assert.equal(dsh.log.disposed, 1);
   await collect(SOURCE);
   assert.equal(dsh.log.created.length, 2);
-  assert.deepEqual(dsh.log.archived, [dsh.log.created[0]]);
 });
 
 test('a session that cannot be opened again is replaced', async (t) => {
-  const dir = folder(t);
-  const first = world([records('a')]);
-  await make(first.ctx, dir)(SOURCE);
-  // DSH no longer has the session (it was removed): the file still names it
-  const second = world([records('b')]);
-  second.stored.set(first.log.created[0], []); // known to the persistence, but not resumable
-  second.ctx.agents.resume = async () => { throw new Error('damaged'); };
-  const result = await make(second.ctx, dir)(SOURCE);
-  assert.deepEqual(result.records.map((record: any) => record.id), ['b']);
-  assert.deepEqual(second.log.archived, [first.log.created[0]]);
-  assert.equal(second.log.created.length, 1);
-  assert.notEqual(second.log.created[0], first.log.created[0]);
-});
-
-test('the file remembers the session across restarts', async (t) => {
-  const dir = folder(t);
   const dsh = world([records('a'), records('b')]);
-  await make(dsh.ctx, dir)(SOURCE);
-  await make(dsh.ctx, dir)(SOURCE);
-  assert.equal(dsh.log.created.length, 1);
-  assert.equal(dsh.log.resumed.length, 1);
-});
-
-test('tidy folds away only the collection sessions made before, and leaves every other session alone', async (t) => {
-  const dsh = world([records('a')], {
-    listed: [`${INTAKE_PREFIX}old-1`, `${INTAKE_PREFIX}old-2`, `${INTAKE_PREFIX}old-3`, 'dudu-assistant-0000conversation', 'dsh-session', `${INTAKE_PREFIX}old-3b`],
-    folded: [`${INTAKE_PREFIX}old-3`],
-  });
+  const open = dsh.ctx.agents.createFromData;
+  dsh.ctx.agents.createFromData = async (data: any, options: any) => { if (options.mode === 'restore') throw new Error('damaged'); return open(data, options); };
   const collect = make(dsh.ctx, folder(t));
   await collect(SOURCE);
-  const kept = dsh.log.created[0];
-  assert.equal(await collect.tidy(), 3);
-  assert.deepEqual(dsh.log.archived.sort(), [`${INTAKE_PREFIX}old-1`, `${INTAKE_PREFIX}old-2`, `${INTAKE_PREFIX}old-3b`].sort());
-  assert.ok(!dsh.log.archived.includes(kept), 'the session of the connector stays where it is');
-  assert.equal(await collect.tidy(), 0, 'nothing is left to put away the second time');
+  assert.deepEqual((await collect(SOURCE) as any).records.map((record: any) => record.id), ['b']);
+  assert.equal(dsh.log.created.length, 2);
 });
 
 test('the question names the collector, the connector it reads through and what to collect', async (t) => {
@@ -336,30 +287,6 @@ test('a collection runs with the permission the owner chose for 嘟嘟\'s sessio
   assert.deepEqual(await run(() => 'a-preset-DSH-does-not-have'), ['read-only'], 'a name DSH does not offer is not used');
   assert.deepEqual(await run(() => 'danger-full-access', (ctx) => { ctx.permissionPresets.catalog = () => { throw new Error('no list'); }; }), ['read-only'], 'no list from DSH: read only');
   assert.deepEqual(await run(() => { throw new Error('settings are not open yet'); }), ['read-only'], 'settings that cannot be read: read only');
-});
-
-test('a session that was told the old way is not used again: the next collection starts another, and the file remembers which words a session was made with', async (t) => {
-  const dir = folder(t);
-  const first = world([records('a')]);
-  await make(first.ctx, dir)(SOURCE);
-  const file = join(dir, 'collect-sessions.json');
-  assert.equal(JSON.parse(readFileSync(file, 'utf8')).sessions.lark.v, PROMPT_VERSION);
-  // the file as an earlier plugin wrote it: no word of which question it asked, and a conversation that holds that question
-  const old = JSON.parse(readFileSync(file, 'utf8'));
-  delete old.sessions.lark.v;
-  writeFileSync(file, JSON.stringify(old));
-  const second = world([records('b'), records('c')]);
-  second.stored.set(first.log.created[0], []);
-  const collect = make(second.ctx, dir);
-  assert.deepEqual((await collect(SOURCE) as any).records.map((record: any) => record.id), ['b']);
-  assert.equal(second.log.resumed.length, 0, 'the old conversation is not opened');
-  assert.deepEqual(second.log.archived, [first.log.created[0]], 'and it is put away');
-  assert.equal(second.log.created.length, 1);
-  assert.equal(JSON.parse(readFileSync(file, 'utf8')).sessions.lark.v, PROMPT_VERSION);
-  // the new one is used again, as before
-  await collect(SOURCE);
-  assert.equal(second.log.created.length, 1);
-  assert.deepEqual(second.log.resumed, second.log.created);
 });
 
 test('which tools of an MCP server a collection may call: the annotation when DSH has it, otherwise a name that reads and says nothing of changing', () => {
@@ -442,14 +369,13 @@ test('submission errors reach the model for correction, success is a committed r
   assert.equal(JSON.parse(await tool.execute(JSON.parse(records('late')))).code, 'collection_stopped', 'released scopes cannot write later');
 });
 
-test('on hosts with createFromData, collections run in memory under a fixed per-collector slot and rotate in place without disk sessions', async (t) => {
+test('collections run in memory under a fixed per-collector slot and rotate in place without disk sessions', async (t) => {
   const dir = folder(t);
   let clock = 1_797_000_000_000;
   const dsh = world([records('a'), records('b'), records('c'), { error: 'boom' }, records('d')]);
   const modes: { id: string; mode: string; startLen: number; createdAt: number }[] = [];
   const projRows = new Map<string, any>();
   const deletedProj: string[] = [];
-  dsh.ctx.sessionData = { getState: () => undefined, getStates: () => ({ states: {}, meta: {} }) };
   dsh.ctx.storageDomain = {
     get: (name: string) => (name === 'session_projcache' ? {
       table: (tbl: string) => (tbl === 'sessions' ? {
@@ -464,7 +390,7 @@ test('on hosts with createFromData, collections run in memory under a fixed per-
     modes.push({ id, mode, startLen: data.seq, createdAt: data.header.createdAt });
     dsh.stored.set(id, data.events);
     projRows.set(id, { identity: { createdAt: data.header.createdAt }, rows: {} });
-    const handle = await dsh.ctx.agents.resume({ resumeSessionId: id, setup });
+    const handle = await dsh.open(id, setup);
     return {
       agent: handle.agent,
       dispose: async () => { await handle.dispose(); await data.close(); },
@@ -495,8 +421,6 @@ test('on hosts with createFromData, collections run in memory under a fixed per-
   await assert.rejects(run(), /boom/); // run 4: failed -> drops memory slot
   await run(); // run 5: fresh create after failure
 
-  assert.equal(dsh.log.created.length, 0, 'never creates persistent sessions via agents.create');
-  assert.equal(dsh.log.archived.length, 0, 'never archives sessions');
   assert.deepEqual(modes.map((m) => m.id), [slot, slot, slot, slot, slot]);
   assert.deepEqual(modes.map((m) => m.mode), ['create', 'restore', 'create', 'restore', 'create']);
   assert.equal(modes[0].startLen, 0);
@@ -513,6 +437,79 @@ test('on hosts with createFromData, collections run in memory under a fixed per-
   service.forget(SOURCE.id);
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(projRows.has(slot), false, 'forget removes the retired collector slot from projection cache');
+});
+
+test('a collection continues the one before it on DSH 0.4, which refuses to restore a session from memory', async (t) => {
+  const dir = folder(t);
+  const dsh = world([records('a'), records('b')]);
+  const starts: { mode: string; events: number }[] = [];
+  dsh.ctx.agents.createFromData = async (data: any, { mode, setup }: any) => {
+    if (mode === 'restore') throw Object.assign(new Error("Replace mode: 'restore'"), { code: 'AGENT_INVALID_OPTIONS' });
+    starts.push({ mode, events: data.seq });
+    dsh.stored.set(data.header.id, data.events);
+    return dsh.open(data.header.id, setup);
+  };
+  const warned: string[] = [];
+  const service = createSourceCollector(dsh.ctx, { folder: () => dir, file: join(dir, 'collect-sessions.json'), warn: (line: string) => { warned.push(line); } });
+  const submit = async (raw: any[]) => ({ ok: true, added: raw.length });
+  await service(SOURCE, { submit });
+  await service(SOURCE, { submit });
+  assert.deepEqual(starts.map((start) => start.mode), ['create', 'create']);
+  assert.ok(starts[1].events > 0, 'the second collection has what the first one said');
+  assert.deepEqual(warned, []);
+});
+
+/** A collection session that DSH still holds after its stop (the "session ... already exists" that kept the Lark collector failing until DSH was restarted). */
+function leakyWorld(letGoOnSecondDispose: boolean) {
+  const dsh = world([records('a'), records('b'), records('c')]);
+  const held = new Set<string>();
+  const disposals = new Map<string, number>();
+  const created: string[] = [];
+  dsh.ctx.sessions = { get: (id: string) => (held.has(id) ? { id } : undefined) };
+  dsh.ctx.agents.createFromData = async (data: any, { mode, setup }: any) => {
+    const id = data.header.id;
+    if (held.has(id)) throw new Error(`session "${id}" already exists`);
+    created.push(id);
+    dsh.stored.set(id, data.events);
+    const handle = await dsh.open(id, setup);
+    held.add(id);
+    return {
+      agent: handle.agent,
+      dispose: async () => {
+        await handle.dispose();
+        const count = (disposals.get(id) ?? 0) + 1;
+        disposals.set(id, count);
+        if (letGoOnSecondDispose && count >= 2) held.delete(id);
+      },
+    };
+  };
+  return { dsh, held, created };
+}
+
+test('a session that DSH still holds after a collection is let go of before the next one, and never keeps the collector failing', async (t) => {
+  const dir = folder(t);
+  const { dsh, held, created } = leakyWorld(true);
+  const service = createSourceCollector(dsh.ctx, { folder: () => dir, file: join(dir, 'collect-sessions.json'), warn: () => {} });
+  const submit = async (raw: any[]) => ({ ok: true, added: raw.length });
+  await service(SOURCE, { submit });
+  assert.equal(held.has(intakeSlotId(SOURCE.id)), true, 'the first stop left the session behind');
+  await service(SOURCE, { submit });
+  await service(SOURCE, { submit });
+  assert.deepEqual(created, Array(3).fill(intakeSlotId(SOURCE.id)), 'every collection got its session under the collector\'s own id');
+});
+
+test('when DSH will not let go of the session, the collection starts under another id instead of being refused', async (t) => {
+  const dir = folder(t);
+  const { dsh, held, created } = leakyWorld(false);
+  const warned: string[] = [];
+  const service = createSourceCollector(dsh.ctx, { folder: () => dir, file: join(dir, 'collect-sessions.json'), warn: (line: string) => { warned.push(line); } });
+  const submit = async (raw: any[]) => ({ ok: true, added: raw.length });
+  await service(SOURCE, { submit });
+  await service(SOURCE, { submit });
+  assert.equal(created[0], intakeSlotId(SOURCE.id));
+  assert.match(created[1], new RegExp(`^${intakeSlotId(SOURCE.id)}-[0-9a-f]{8}$`));
+  assert.ok(held.has(created[0]));
+  assert.ok(warned.some((line) => line.includes('another id')));
 });
 
 test('tidy purges only stale retired intake sessions from projection cache and disk while preserving active, live, recent, and non-intake sessions', async (t) => {
@@ -553,8 +550,6 @@ test('tidy purges only stale retired intake sessions from projection cache and d
 
   const dsh = world([]);
   dsh.ctx.sessions = { get: (id: string) => (id === liveOne.snap.header.id ? { id } : undefined) };
-  dsh.ctx.sessionData = { getState: () => undefined, getStates: () => ({ states: {}, meta: {} }) };
-  dsh.ctx.agents.createFromData = async () => { throw new Error('unused'); };
   dsh.ctx.sessionPersistence.list = async () => [
     stale1.snap, stale2.snap, recent.snap, liveOne.snap, activeSlot.snap, userSess.snap, mainDudu.snap, badPath.snap,
   ];

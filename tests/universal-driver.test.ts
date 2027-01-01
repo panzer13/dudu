@@ -82,7 +82,7 @@ const said = (text: string) => frame([{ kind: 'text_delta', text }]);
 const turnEnded = (outcome: any) => frame([{ kind: 'turn_ended', outcome }]);
 const request = (type: string) => ({ kind: 'request', direction: 'toApp', agentPath: [], body: { kind: 'native', type } });
 
-const normalizer = (id: string) => new UniversalNormalizer({ id, name: harnessName(id), login: 'Run it.' });
+const normalizer = (id: string) => new UniversalNormalizer({ ...UNIVERSAL_HARNESSES.find((harness: any) => harness.id === id) as any, name: harnessName(id), login: 'Run it.' });
 const run = (reading: any, records: any[]) => records.flatMap((record) => reading.feed(record));
 const types = (events: any[]) => events.map((event) => event.type);
 
@@ -114,6 +114,43 @@ test('a call that ends without ever being given an input is still a call', () =>
   assert.deepEqual(types(events), ['tool-call', 'step-end', 'tool-result', 'turn-end']);
   assert.equal(events[0].name, 'devin_other');
   assert.equal(events[0].input.tool, 'list_things');
+});
+
+// 2026-12-28: Kimi's card showed the terminal's id, CodeBuddy's its text block as JSON.
+test('a command\'s result is what it printed, also when the agent gives the terminal it ran in or one bare text block', () => {
+  const terminal = [
+    { kind: 'request', direction: 'toApp', id: 'r1', agentPath: [], body: { kind: 'native', type: 'terminal/output', native: { terminalId: 't1' } } },
+    { kind: 'response', requestId: 'r1', agentPath: [], body: { kind: 'answered', native: { output: 'kiwi\n', exitStatus: { exitCode: 3 } } } },
+  ];
+  const ended = (value: unknown) => frame([{ kind: 'tool_call_ended', callId: 'c1', content: [{ type: 'other', value }], result: 'ok' }]);
+  const result = (id: string, records: any[]) => run(normalizer(id), [callStarted('c1', 'Bash', { command: 'x' }), ...records]).find((event) => event.type === 'tool-result');
+  const kimi = result('kimi', [...terminal, ended({ type: 'terminal', terminalId: 't1' })]);
+  assert.deepEqual([kimi.output, kimi.data], ['kiwi\n', { exitCode: 3 }]);
+  assert.equal(result('codebuddy', [ended({ type: 'text', text: 'kiwi' })]).output, 'kiwi');
+});
+
+// 2026-12-29, real CLIs: Kimi's card of a server failed as the turn ended, CodeBuddy's showed the first letters of the command.
+test('a command Kimi runs in the background is over once it runs; a foreground one waits for its end', () => {
+  const update = (value: any) => frame([], { update: { sessionUpdate: 'tool_call_update', toolCallId: 'c1', content: [{ type: 'terminal', terminalId: 't1' }], ...value } });
+  const input = (background: boolean) => frame([{ kind: 'tool_call_input', callId: 'c1', input: JSON.stringify({ command: 'npm run dev', run_in_background: background }) }], { update: { toolCallId: 'c1' } });
+  const events = run(normalizer('kimi'), [callStarted('c1', 'Bash'), input(true), update({}), said('Started.'), turnEnded({ kind: 'completed' })]);
+  assert.deepEqual(types(events), ['tool-call', 'step-end', 'tool-result', 'text-delta', 'step-end', 'turn-end']);
+  assert.deepEqual([events[2].isError, events[2].data], [false, { background: true, processId: 't1' }]);
+  // One that reached its time limit runs on in the background too: nothing says so but Kimi writing on.
+  const limited = normalizer('kimi');
+  assert.deepEqual(types(run(limited, [callStarted('c1', 'Bash'), input(false), update({})])), ['tool-call']);
+  assert.deepEqual(types(run(limited, [said('It runs on.')])), ['step-end', 'tool-result', 'text-delta']);
+});
+
+test('a CodeBuddy call is shown with its whole input, not with the part the model has written so far', () => {
+  const part = (command: string, update: any = {}) => frame([{ kind: 'tool_call_input', callId: 'c1', input: JSON.stringify({ command }) }], { update: { toolCallId: 'c1', rawInput: { command }, ...update } });
+  const opened = frame([{ kind: 'tool_call_started', callId: 'c1', tool: 'Bash', input: '{}' }], { update: { toolCallId: 'c1', rawInput: {} } });
+  const whole = frame([], { update: { toolCallId: 'c1', rawInput: { command: 'npm run dev' }, _meta: { 'codebuddy.ai/toolArgumentsComplete': true } } });
+  const reading = normalizer('codebuddy');
+  assert.deepEqual(run(reading, [opened, part('npm'), part('npm run dev')]), []);
+  assert.deepEqual(run(reading, [whole]).map((event) => event.input.command), ['npm run dev']);
+  // Without the mark, the first word that the call goes on tells the same.
+  assert.deepEqual(run(normalizer('codebuddy'), [opened, part('npm run dev'), frame([], { update: { toolCallId: 'c1', status: 'in_progress' } })]).map((event) => event.input.command), ['npm run dev']);
 });
 
 test('the ACP call\'s own kind names a tool nobody mapped', () => {
@@ -237,6 +274,36 @@ test('a message written while the harness works is not steered into it', async (
   release();
   await collect(handle);
   await handle.close();
+});
+
+// 2026-12-28: these harnesses never say which message they took up. The next turn waited five seconds for that after its answer, and one sent right after a stop ended with the stopped turn.
+test('the next turn in the same process ends with its answer, and one sent right after a stop is not taken for the stopped one', { timeout: 8_000 }, async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const cwd = await workDirectory(t);
+  let working: () => void = () => {};
+  const started = new Promise<void>((resolve) => { working = resolve; });
+  const { runtime } = scripted(async (turn) => {
+    if (turn.input !== 'long') { turn.say(`answer to ${turn.input}`); return; }
+    working();
+    await new Promise<void>((resolve) => { turn.signal.addEventListener('abort', () => resolve()); });
+  });
+  // As the real ones do: the stop is accepted first, and the turn ends after it.
+  const driver = providerOver({ ...runtime, session: async (installation: any, given: any) => {
+    const session = await runtime.session(installation, given);
+    return { ...session, abort: async () => { setImmediate(() => { void session.abort(); }); return { kind: 'accepted' }; } };
+  } });
+  const options = { cwd, permission: 'danger-full-access' };
+  const first = await driver.start({ ...options, prompt: 'one' });
+  await collect(first);
+  const second = await driver.start({ ...options, prompt: 'two', previous: first, resume: first.nativeSessionId });
+  assert.equal((await collect(second)).at(-1).ok, true);
+  const stopped = await driver.start({ ...options, prompt: 'long', previous: second, resume: first.nativeSessionId });
+  await started;
+  await stopped.interrupt();
+  const next = await driver.start({ ...options, prompt: 'three', previous: stopped, resume: first.nativeSessionId });
+  const events = await collect(next);
+  assert.deepEqual([next.resident === first.resident, events.at(-1).ok, events.find((event) => event.type === 'text-delta')?.text], [true, true, 'answer to three']);
+  await next.close();
 });
 
 test('stopping Antigravity during ACP resume releases the next queued turn', { timeout: 8_000 }, async (t) => {

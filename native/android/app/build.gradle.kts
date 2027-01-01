@@ -20,7 +20,7 @@ android {
         // Match iOS's YYDDDHHmm build number in Shanghai time for local and release builds.
         versionCode = ZonedDateTime.now(ZoneId.of("Asia/Shanghai"))
             .format(DateTimeFormatter.ofPattern("uuDDDHHmm", Locale.ROOT)).toInt()
-        versionName = "0.6.0"
+        versionName = "0.7.2"
         testInstrumentationRunner = "app.dudu.android.DuduTestRunner"
     }
     signingConfigs {
